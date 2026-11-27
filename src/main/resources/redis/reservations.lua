@@ -220,25 +220,22 @@ end
 if state == 'ABSENT' or state == 'UNTRUSTED' then
     return 'UNTRUSTED'
 end
-if op == 'check-ready' then
+if op == 'check-ready' or op == 'enable' then
     if server ~= ARGV[4] then
         return 'UNTRUSTED'
     end
-    if state == 'READY' then
-        local quota, startAt, endAt = unpack(redis.call('HMGET', meta, 'quota', 'start', 'end'))
-        return quota == ARGV[5] and startAt == ARGV[6] and endAt == ARGV[7] and 'READY' or 'UNTRUSTED'
+    if state ~= 'READY' then
+        return state
     end
-    return state
-end
-if op == 'enable' then
-    if server ~= ARGV[4] then
+    local quota, startAt, endAt = unpack(redis.call('HMGET', meta, 'quota', 'start', 'end'))
+    if quota ~= ARGV[5] or startAt ~= ARGV[6] or endAt ~= ARGV[7] then
         return 'UNTRUSTED'
     end
-    if state == 'READY' then
+    if op == 'enable' then
         redis.call('HSET', meta, 'state', 'ENABLED')
         return 'ENABLED'
     end
-    return state
+    return 'READY'
 end
 if op == 'zero' then
     if server ~= ARGV[4] or state ~= 'ENABLED' then

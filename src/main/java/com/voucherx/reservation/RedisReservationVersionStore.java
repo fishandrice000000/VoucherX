@@ -80,14 +80,18 @@ public interface RedisReservationVersionStore {
             throws ResultUnavailableException;
 
     /**
-     * 调用方确认主库同版开放后，仅对同版就绪数据启用新预占。重复启用保留名额与占用。
+     * 调用方确认主库同版开放后，由 Lua 在启用就绪数据时同时核对实例、版本、初始名额和领取窗口。
+     * 同版已启用时保留实时名额与占用。
      *
      * @param version 已核实主库开放的目标版本
      * @param serverId 主库已确认开放的版本所绑定的 Redis 实例标识
-     * @return 同版已启用时为真，已换版或前提不满足时为假
+     * @param available 主库授权的初始名额
+     * @param window 主库授权使用的活动领取窗口
+     * @return 同版已启用时为真，已换版或授权与就绪数据不一致时为假
      * @throws ResultUnavailableException 无法确认该版启用结果
      */
-    boolean enableIfReady(ActivityVersion version, String serverId) throws ResultUnavailableException;
+    boolean enableIfReady(ActivityVersion version, String serverId, long available, TimeWindow window)
+            throws ResultUnavailableException;
 
     /**
      * 指定 Redis 版本的数据状态。

@@ -184,7 +184,7 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
     }
 
     /**
-     * 核查已提交的版本和基线，排清并回收旧版后准备，最终凭主库同版开放记录启用 Redis。
+     * 核查已提交的版本和基线，排清并回收旧版后准备。窗口截止后仍核查旧占用，停止新版本启用。
      * @param version 当前主库发现的版本
      * @throws ResultUnavailableException 各步骤的主库或 Redis 结果无法确认
      */
@@ -194,14 +194,22 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
         if (entry == null || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
             return;
         }
-        Instant now = clock.instant();
-        boolean expired = !now.isBefore(entry.claimWindow().end());
-        if (expired && (entry.entryState() == ActivityEntryState.OPEN || version.reservationVersion() == 1)) {
-            zeroQuota.forget(version);
+        boolean needsFirstBinding = entry.redisServerId() == null
+                && entry.entryState() == ActivityEntryState.REBUILDING && !entry.prepareAuthorized();
+        if (entry.redisServerId() == null && !needsFirstBinding) {
+            invalidateContinuity(version);
             return;
         }
+        boolean expired = !clock.instant().isBefore(entry.claimWindow().end());
+        if (expired) {
+            zeroQuota.forget(version);
+            // 从未绑定的首版没有 Redis 旧数据。其余活动截止后仍需核查并回收旧占用。
+            if (needsFirstBinding && version.reservationVersion() == 1) {
+                return;
+            }
+        }
         String server = versions.serverId();
-        if (entry.redisServerId() == null && entry.entryState() == ActivityEntryState.REBUILDING) {
+        if (needsFirstBinding) {
             activities.bindRedisServer(version, server);
             entry = currentEntry(version);
             if (entry == null || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
@@ -366,7 +374,7 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
     }
 
     /**
-     * 按同版开放事实补启用。状态已启用时直接保留当前余额与占用。
+     * 按同版开放事实补启用。Redis 启用时原子复核准备授权，领取截止后仍处理连续性异常。
      * @param version 主库已开放的活动版本
      * @param entry 最近一次确认的主库开放记录
      * @param server 此版本的可信实例
@@ -375,13 +383,14 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
      */
     private void finishOpening(ActivityVersion version, ClaimEntry entry, String server, State state)
             throws ResultUnavailableException {
-        if (!clock.instant().isBefore(entry.claimWindow().end()) || state == State.ENABLED) {
+        if (state == State.ENABLED) {
             return;
         }
-        if (state == State.READY && entry.prepareAuthorized()
-                && versions.matchesPreparation(version, server, entry.prepareQuota(), entry.claimWindow())
-                && versions.enableIfReady(version, server)) {
-            return;
+        if (state == State.READY && entry.prepareAuthorized()) {
+            if (!clock.instant().isBefore(entry.claimWindow().end())
+                    || versions.enableIfReady(version, server, entry.prepareQuota(), entry.claimWindow())) {
+                return;
+            }
         }
         if (state == State.PAUSED || versions.readState(version) == State.PAUSED) {
             pauseForInspection(version);

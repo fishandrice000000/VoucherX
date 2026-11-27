@@ -444,15 +444,19 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     }
 
     /**
-     * 用主库已经确认开放的实例和版本授权启用。
+     * 在启用的同一次脚本调用中核对主库授权。重复启用沿用实时数据。
      * @param version 已确认开放的版本
      * @param serverId 主库版本绑定的 Redis 实例
+     * @param available 主库授权的初始名额
+     * @param window 活动固定的领取窗口
      * @return 同版已启用时为真
      * @throws ResultUnavailableException Redis 未确认启用
      */
     @Override
-    public boolean enableIfReady(ActivityVersion version, String serverId) throws ResultUnavailableException {
-        return "ENABLED".equals(versionCall("enable", version, serverId));
+    public boolean enableIfReady(ActivityVersion version, String serverId, long available, TimeWindow window)
+            throws ResultUnavailableException {
+        return "ENABLED".equals(versionCall("enable", version, serverId, Long.toString(available),
+                timeKey(window.start()), timeKey(window.end())));
     }
 
     /**

@@ -3,6 +3,7 @@ package com.voucherx.claim;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -139,6 +140,9 @@ final class ClaimDeliveryIT {
     /** 测试自行决定到期巡检时刻。 */
     @Autowired
     private ReservationInspectionJob inspection;
+    /** 独立读取主库准备授权并直接检验绑定条件。 */
+    @Autowired
+    private CouponActivityMapper activityRows;
     /** 在真实 MySQL 更新之后模拟丢失应用可见的回执。 */
     @Autowired
     private ClaimSqlProbe sqlProbe;
@@ -320,7 +324,8 @@ final class ClaimDeliveryIT {
         UUID id = UUID.randomUUID();
         String oldServer = versions.serverId();
         String metadata = "voucherx:activity:" + activity + ":1";
-        doReturn(true).when(versions).enableIfReady(eq(new ActivityVersion(activity, 1)), anyString());
+        doReturn(true).when(versions).enableIfReady(eq(new ActivityVersion(activity, 1)), anyString(), anyLong(),
+                any());
         redis("HSET", metadata, "state", "READY");
         assertThat(redis("SAVE")).isEqualTo("OK");
         redis("HSET", metadata, "state", "ENABLED");
@@ -591,7 +596,8 @@ final class ClaimDeliveryIT {
         assertThat(versions.prepareIfAbsent(second, server, 2L,
                 new TimeWindow(Instant.now().minusSeconds(60), Instant.now().plusSeconds(60))))
                 .isTrue();
-        assertThat(versions.enableIfReady(second, server)).isTrue();
+        var opened = activityRows.findClaimEntry(activity).orElseThrow();
+        assertThat(versions.enableIfReady(second, server, opened.prepareQuota(), opened.claimWindow())).isTrue();
         assertThat(redis("HGET", active, orphanId.toString())).isEqualTo(activity + ":2:902");
         assertThat(redis("HGET", newMeta + ":holders", "902")).isEqualTo(orphanId.toString());
         assertThat(redis("HGET", newMeta, "quota")).isEqualTo("1");
@@ -641,7 +647,7 @@ final class ClaimDeliveryIT {
                 throw new ResultUnavailableException(new IllegalStateException("丢失启用回执"));
             }
             return outcome;
-        }).when(versions).enableIfReady(second, server);
+        }).when(versions).enableIfReady(eq(second), eq(server), eq(3L), any());
         recovery.recover(second);
         assertThat(lostEnable).isTrue();
         assertThat(entryState(activity)).isEqualTo("OPEN");
@@ -824,6 +830,154 @@ final class ClaimDeliveryIT {
     }
 
     /**
+     * 新版本仍可首次绑定。已经授权且就绪的版本丢失基线时，SQL 和恢复任务均禁止重新绑定。
+     * @throws Exception 无法读取两库状态或执行真实抢券
+     */
+    @Test
+    void refusesToRebindAuthorizedReadyVersionAfterBaselineLoss() throws Exception {
+        long activity = publish(3);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        var third = new ActivityVersion(activity, 3);
+        String server = versions.serverId();
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+        recovery.recover(second);
+
+        var bound = activityRows.findClaimEntry(activity).orElseThrow();
+        assertThat(bound.redisServerId()).isEqualTo(server);
+        assertThat(bound.prepareQuota()).isNull();
+        doAnswer(invocation -> {
+            assertThat(invocation.callRealMethod()).isEqualTo(true);
+            throw new ResultUnavailableException(new IllegalStateException("停在已准备、尚未开放"));
+        }).when(versions).prepareIfAbsent(eq(second), eq(server), eq(3L), any());
+        await().atMost(Duration.ofSeconds(8)).until(() -> {
+            recovery.recover(second);
+            return versions.readState(second) == RedisReservationVersionStore.State.READY;
+        });
+
+        clearBaseline(activity);
+        assertThat(activityRows.findClaimEntry(activity).orElseThrow().prepareQuota()).isEqualTo(3L);
+        assertThat(activityRows.bindRedisServer(second, server)).isZero();
+        recovery.recover(second);
+        var paused = activityRows.findClaimEntry(activity).orElseThrow();
+        assertThat(paused.reservationVersion()).isEqualTo(2L);
+        assertThat(paused.redisServerId()).isNull();
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.PAUSED);
+        UUID id = UUID.randomUUID();
+        Reply rejected = submit(activity, id, "user-fixture", false);
+        assertThat(rejected.status()).isEqualTo(503);
+        assertThat(rejected.body().path("code").asString()).isEqualTo("ENTRY_NOT_READY");
+        assertThat(queries.findForUser(901, id)).isEmpty();
+
+        recovery.recover(second);
+        await().atMost(Duration.ofSeconds(10)).until(() -> {
+            recovery.recover(third);
+            return versions.readState(third) == RedisReservationVersionStore.State.ENABLED;
+        });
+        assertThat(activityRows.findClaimEntry(activity).orElseThrow().reservationVersion()).isEqualTo(3L);
+        assertThat(submit(activity, id, "user-fixture", false).status()).isEqualTo(202);
+    }
+
+    /**
+     * 在主库开放且 READY 校验完成后篡改测试 Redis 额度，实际启用脚本必须拦住两个用户的新预占。
+     * @throws Exception 无法在实际启用边界注入或读取两库结果
+     */
+    @Test
+    void revalidatesAuthorizationInsideTheEnablingScript() throws Exception {
+        long activity = publish(1);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        String server = versions.serverId();
+        String meta = "voucherx:activity:" + activity + ":2";
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+
+        var injected = new AtomicBoolean();
+        doAnswer(invocation -> {
+            assertThat(entryState(activity)).isEqualTo("OPEN");
+            assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.READY);
+            assertThat(redis("HGET", meta, "quota")).isEqualTo("1");
+            redis("HSET", meta, "quota", "3");
+            Object enabled = invocation.callRealMethod();
+            assertThat(enabled).isEqualTo(false);
+            assertThat(redis("HGET", meta, "state")).isEqualTo("READY");
+            injected.set(true);
+            return enabled;
+        }).when(versions).enableIfReady(eq(second), eq(server), eq(1L), any());
+        await().atMost(Duration.ofSeconds(8)).until(() -> {
+            recovery.recover(second);
+            return injected.get();
+        });
+
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(activityRows.findClaimEntry(activity).orElseThrow().redisServerId()).isNull();
+        UUID firstId = UUID.randomUUID();
+        UUID secondId = UUID.randomUUID();
+        assertThat(submit(activity, firstId, "user-fixture", false).body().path("code").asString())
+                .isEqualTo("ENTRY_NOT_READY");
+        assertThat(submit(activity, secondId, "other-fixture", false).body().path("code").asString())
+                .isEqualTo("ENTRY_NOT_READY");
+        assertThat(queries.findForUser(901, firstId)).isEmpty();
+        assertThat(queries.findForUser(902, secondId)).isEmpty();
+        assertThat(redis("HLEN", meta + ":holders")).isEqualTo("0");
+        assertThat(redis("HGET", meta, "quota")).isEqualTo("3");
+    }
+
+    /**
+     * 领取截止后巡检目录缺项时，活动扫描仍发现原版异常并回收 Redis 占用，原号可用于其他活动。
+     * @throws Exception 无法等待真实截止或核对两库和 HTTP
+     */
+    @Test
+    void cleansExpiredReservationWhenItsDirectoryEntryIsMissing() throws Exception {
+        long other = publish(1);
+        long expired = publish(1, Duration.ofSeconds(5));
+        var first = new ActivityVersion(expired, 1);
+        var second = new ActivityVersion(expired, 2);
+        String server = versions.serverId();
+        String active = "voucherx:active-claims:" + server;
+        String ledger = "voucherx:reservation-ledger:" + server;
+        String directory = "voucherx:versions-with-holds:" + server;
+        String meta = "voucherx:activity:" + expired + ":1";
+        UUID id = UUID.randomUUID();
+        assertThat(reserve(command(expired, 901, id))).isInstanceOf(ClaimReservationResult.Held.class);
+        Instant deadline = activityRows.findClaimEntry(expired).orElseThrow().claimWindow().end();
+        await().atMost(Duration.ofSeconds(8)).until(() -> !Instant.now().isBefore(deadline));
+        assertThat(submit(expired, UUID.randomUUID(), "other-fixture", false).body().path("code").asString())
+                .isEqualTo("OUTSIDE_CLAIM_WINDOW");
+        assertThat(redis("SREM", directory, expired + ":1")).isEqualTo("1");
+        assertThat(redis("HGET", active, id.toString())).isEqualTo(expired + ":1:901");
+        assertThat(redis("HGET", meta + ":holders", "901")).isEqualTo(id.toString());
+        assertThat(versions.readState(first)).isEqualTo(RedisReservationVersionStore.State.UNTRUSTED);
+        assertThat(submit(other, id, "user-fixture", false).body().path("code").asString())
+                .isEqualTo("ENTRY_NOT_READY");
+
+        inspection.inspectDue(Instant.now().plusSeconds(30), 64);
+        assertThat(entryState(expired)).isEqualTo("OPEN");
+        recovery.recover(first);
+        assertThat(entryState(expired)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(queries.findForUser(901, id)).isEmpty();
+        recovery.recover(first);
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            recovery.recover(second);
+            assertThat(redis("HGET", active, id.toString())).isEmpty();
+            assertThat(redis("HLEN", meta + ":holders")).isEqualTo("0");
+        });
+        assertThat(redis("HGET", ledger, "count")).isEqualTo(redis("HLEN", active));
+        assertThat(entryState(expired)).isEqualTo("REBUILDING");
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
+        assertThat(submit(expired, UUID.randomUUID(), "other-fixture", false).body().path("code").asString())
+                .isEqualTo("ENTRY_NOT_READY");
+        assertThat(queries.findForUser(901, id)).isEmpty();
+
+        assertThat(submit(other, id, "user-fixture", false).status()).isEqualTo(202);
+        assertThat(awaitCoupon(id)).isPositive();
+        assertThat(queries.findForUser(901, id).orElseThrow().activityId()).isEqualTo(other);
+        assertThat(redis("HGET", ledger, "count")).isEqualTo(redis("HLEN", active));
+    }
+
+    /**
      * 活动在旧申请排清期间截止时，旧申请仍通过 MQ 发券，活动保持截止。
      * @throws Exception 无法构造实际待处理申请或核对消息消费
      */
@@ -925,11 +1079,22 @@ final class ClaimDeliveryIT {
      * @throws Exception 发布或开启失败
      */
     private long publish(long quantity) throws Exception {
+        return publish(quantity, Duration.ofHours(1));
+    }
+
+    /**
+     * 发布在指定间隔后实际到达领取截止的活动，并等待首版开放。
+     * @param quantity 活动券数
+     * @param untilClaimEnd 距活动领取截止的时间
+     * @return 已成功开放的活动号
+     * @throws Exception 发布或开启失败
+     */
+    private long publish(long quantity, Duration untilClaimEnd) throws Exception {
         Instant now = Instant.now();
         String body = """
                 {"publishRequestNo":"%s","name":"第三批活动","faceValueCents":500,"totalQuantity":%d,
                  "claimWindow":{"start":"%s","end":"%s"},"useWindow":{"start":"%s","end":"%s"}}
-                """.formatted(UUID.randomUUID(), quantity, now.minusSeconds(60), now.plusSeconds(3600),
+                """.formatted(UUID.randomUUID(), quantity, now.minusSeconds(60), now.plus(untilClaimEnd),
                 now.minusSeconds(60), now.plusSeconds(7200));
         Reply reply = request("POST", "/api/merchant/activities", "merchant-fixture", body);
         assertThat(reply.status()).as(reply.body().toString()).isEqualTo(201);

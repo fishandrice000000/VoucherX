@@ -20,7 +20,7 @@ public interface CouponActivityMapper {
     Optional<String> findRedisServer(@Param("version") ActivityVersion version);
 
     /**
-     * 只为尚在重建且从未绑定的目标版记录准备所用 Redis 实例。
+     * 仅在目标版仍处于重建，且实例基线与准备授权均为空时记录首次绑定。
      * @param version 正在准备的活动版本
      * @param serverId 当前 Redis 进程标识
      * @return 成功绑定时为一

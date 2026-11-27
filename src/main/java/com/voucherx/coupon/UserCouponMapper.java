@@ -3,9 +3,13 @@ package com.voucherx.coupon;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+
 /**
  * 普通池访问用户券的契约。来源申请号和活动与用户组合两条唯一约束共同保护幂等发券及限领。
  */
+@Mapper
 public interface UserCouponMapper {
 
     /**
@@ -14,7 +18,7 @@ public interface UserCouponMapper {
      * @param requestId 申请的全局原号
      * @return 该号对应的唯一用户券，查无时为空
      */
-    Optional<UserCoupon> findByClaimRequest(UUID requestId);
+    Optional<UserCoupon> findByClaimRequest(@Param("requestId") UUID requestId);
 
     /**
      * 核对该账号是否曾领到本活动的券，查询包含已经核销的券。
@@ -23,12 +27,12 @@ public interface UserCouponMapper {
      * @param userId 申请所属账号
      * @return 该账号在本活动已获的券，查无时为空
      */
-    Optional<UserCoupon> findForUser(long activityId, long userId);
+    Optional<UserCoupon> findForUser(@Param("activityId") long activityId, @Param("userId") long userId);
 
     /**
-     * 在单桶发券事务中插入用户券，来源号或限领唯一键冲突时由上层回滚整笔尝试并重新读取主库。
+     * 在单桶发券事务中插入用户券，发券时刻取 MySQL 当前时间。来源号或限领唯一键冲突时由上层回滚整笔尝试并重新读取主库。
      *
      * @param coupon 已分配券号并与原申请归属相同的券
      */
-    void insert(UserCoupon coupon);
+    void insert(@Param("coupon") UserCoupon coupon);
 }

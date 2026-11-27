@@ -8,11 +8,12 @@ import java.time.Instant;
  *
  * @param reservation 这笔申请号绑定的活动、用户与原版本，关闭时取自原占用
  * @param arrivedAt 已受理调用在服务端的到达时刻，受理前关闭时为空
+ * @param acceptedAt 首次写入待处理行时的 MySQL 时刻，此后保留，受理前关闭时为空
  * @param status 申请当前已提交的状态
  * @param nextRetryAt 待处理行按 MySQL 时钟安排的下次补发检查时刻，终态为空
  * @param completedAt 发券终态提交或受理前关闭的记录时刻，待处理时为空
  * @param failureReason 仅业务失败时携带终结原因
  */
-public record ClaimRequest(ClaimReservation reservation, Instant arrivedAt, ClaimStatus status, Instant nextRetryAt,
-        Instant completedAt, ClaimFailureReason failureReason) {
+public record ClaimRequest(ClaimReservation reservation, Instant arrivedAt, Instant acceptedAt, ClaimStatus status,
+        Instant nextRetryAt, Instant completedAt, ClaimFailureReason failureReason) {
 }

@@ -1,15 +1,20 @@
 package com.voucherx.claim;
 
-import com.voucherx.reservation.ClaimReservation;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+
+import com.voucherx.reservation.ClaimReservation;
+
 /**
  * 普通池访问全局申请号和补发索引。锁及唯一键冲突由事务服务处理，主库异常不能折算为查无或条件未命中。
  */
+@Mapper
 public interface ClaimRequestMapper {
 
     /**
@@ -18,7 +23,7 @@ public interface ClaimRequestMapper {
      * @param requestId 客户端申请号
      * @return 主库中的同号事实，读取完成且未命中时为空
      */
-    Optional<ClaimRequest> findById(UUID requestId);
+    Optional<ClaimRequest> findById(@Param("requestId") UUID requestId);
 
     /**
      * 在单桶发券事务中按申请号取排他锁，持有至事务结束。
@@ -26,16 +31,17 @@ public interface ClaimRequestMapper {
      * @param requestId 消费者收到的申请号
      * @return 已锁定的原记录，确无记录时为空
      */
-    Optional<ClaimRequest> lockById(UUID requestId);
+    Optional<ClaimRequest> lockById(@Param("requestId") UUID requestId);
 
     /**
-     * 在受理事务中插入待处理行，首次检查时间等于数据库当前时间加等待间隔。与关闭行争用同一申请号唯一键。
+     * 在受理事务中插入待处理行，固定受理时间取数据库当前时间，首次检查时间在此基础上加等待间隔。与关闭行争用同一申请号唯一键。
      *
      * @param reservation 已通过活动共享锁下状态与版本校验的占用
      * @param arrivedAt 本次已满足领取窗口的入口到达时刻
      * @param firstCheckDelay 距离首次补发检查的正间隔
      */
-    void insertPending(ClaimReservation reservation, Instant arrivedAt, Duration firstCheckDelay);
+    void insertPending(@Param("reservation") ClaimReservation reservation, @Param("arrivedAt") Instant arrivedAt,
+            @Param("firstCheckDelay") Duration firstCheckDelay);
 
     /**
      * 在关闭事务中直接插入同号关闭行，完成时间取主库时钟，补发时间为空。已存在行须由外层处理唯一键冲突。
@@ -50,7 +56,7 @@ public interface ClaimRequestMapper {
      * @param requestId 刚刚成功创建来源券的申请号
      * @return 成功转换一行时为一，未匹配待处理时为零
      */
-    int markSucceeded(UUID requestId);
+    int markSucceeded(@Param("requestId") UUID requestId);
 
     /**
      * 仅将仍待处理的行置为业务失败，记录原因和完成时间并清除补发时间。
@@ -59,7 +65,7 @@ public interface ClaimRequestMapper {
      * @param reason 已经过主库复核的失败原因
      * @return 成功转换一行时为一，未匹配待处理时为零
      */
-    int markFailed(UUID requestId, ClaimFailureReason reason);
+    int markFailed(@Param("requestId") UUID requestId, @Param("reason") ClaimFailureReason reason);
 
     /**
      * 按数据库当前时钟扫描到期的待处理行，按下次检查时刻、申请号升序返回。读取本身保留检查时间。
@@ -67,16 +73,16 @@ public interface ClaimRequestMapper {
      * @param limit 本轮串行处理的正整数批量上限
      * @return 本轮到期申请号
      */
-    List<UUID> findDue(int limit);
+    List<UUID> findDue(@Param("limit") int limit);
 
     /**
-     * 仅对仍待处理且仍到期的申请推迟下一次检查。基准为 MySQL 当前时间，补发方须确认调用方的事务提交后才可发送。
+     * 仅对仍待处理且仍到期的申请推迟下一次检查。基准为 MySQL 当前时间，首次受理时刻保持原值。补发方须确认调用方的事务提交后才可发送。
      *
      * @param requestId 已经取得 MQ 发送许可的申请号
      * @param delay 距下次到期检查的正间隔
      * @return 成功推迟时为一，条件未命中时为零
      */
-    int postponeIfDue(UUID requestId, Duration delay);
+    int postponeIfDue(@Param("requestId") UUID requestId, @Param("delay") Duration delay);
 
     /**
      * 统计一场活动在目标版本之前所有已受理但未处理完的申请，供换版排清判断。

@@ -134,7 +134,7 @@ final class ActivityPublicationIT {
     }
 
     /**
-     * 核对空库启动产生的三个业务表，以及再次迁移时保留已有迁移记录。
+     * 核对当前版本从空库迁移后保留第一批业务表，再次执行迁移仍保留两条已成功的记录。
      */
     @Test
     void startsWithRepeatableMigration() {
@@ -143,7 +143,7 @@ final class ActivityPublicationIT {
                 .contains("merchant", "coupon_activity", "stock_bucket");
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE success = TRUE", Long.class))
-                .isEqualTo(1);
+                .isEqualTo(2);
     }
 
     /**

@@ -4,7 +4,7 @@ import com.voucherx.admission.CircuitBreaker;
 import java.time.Duration;
 
 /**
- * 业务计量边界。标签限于操作、阶段等有界值。申请号、券号和追踪标识进入逐笔日志，后续可从同一调用边界接入 OpenTelemetry。
+ * 业务计量边界。标签限于操作、阶段等有界值。申请号、券号和追踪标识进入逐笔日志，运行指标供本地采集，业务日志保留逐笔确认事实。
  */
 public interface VoucherMetrics {
 
@@ -19,7 +19,7 @@ public interface VoucherMetrics {
      * 仅在首次提交发券终态时计数并记录受理到终态的耗时。重复消费沿用原业务结果。
      *
      * @param granted 成功产生新券时为真，提交业务失败时为假
-     * @param sinceAcceptance 从确认受理提交至确认发券终态的间隔
+     * @param sinceAcceptance 从确认受理提交至确认发券终态的间隔，缺少受理确认时为空
      */
     void recordGrant(boolean granted, Duration sinceAcceptance);
 

@@ -13,11 +13,13 @@ import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.voucherx.claim.ClaimRequestMapper;
+import com.voucherx.observation.ClaimPipelineMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics.OperationalEvent;
 
 /** 串行扫描已受理的到期申请，在确认推迟检查后才重发原号。 */
 @Component
 final class MySqlPendingClaimRetryJob implements PendingClaimRetryJob {
-    /** 补发事务和超龄告警的日志。 */
+    /** 补发事务的结构化日志。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(MySqlPendingClaimRetryJob.class);
     /** 申请索引和到期更新。 */
     private final ClaimRequestMapper requests;
@@ -27,6 +29,8 @@ final class MySqlPendingClaimRetryJob implements PendingClaimRetryJob {
     private final GrantDeliveryProperties properties;
     /** 普通池中单独确认的延期事务。 */
     private final TransactionTemplate writes;
+    /** 补发步骤及故障的计量入口。 */
+    private final ClaimPipelineMetrics metrics;
 
     /**
      * 装配普通池和已有发券发送方。
@@ -34,12 +38,14 @@ final class MySqlPendingClaimRetryJob implements PendingClaimRetryJob {
      * @param producer 发送许可和投递
      * @param properties 恢复配置
      * @param manager 普通池事务管理器
+     * @param metrics 补发指标
      */
     MySqlPendingClaimRetryJob(ClaimRequestMapper requests, CouponGrantProducer producer,
-            GrantDeliveryProperties properties, PlatformTransactionManager manager) {
+            GrantDeliveryProperties properties, PlatformTransactionManager manager, ClaimPipelineMetrics metrics) {
         this.requests = requests;
         this.producer = producer;
         this.properties = properties;
+        this.metrics = metrics;
         writes = new TransactionTemplate(manager);
         writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
@@ -60,11 +66,9 @@ final class MySqlPendingClaimRetryJob implements PendingClaimRetryJob {
     public synchronized void retryDue(int limit) {
         for (UUID id : requests.findDue(limit)) {
             try {
-                if (requests.isPendingOverdue(id, properties.pendingAlertAge())) {
-                    LOGGER.atWarn().addKeyValue("claim_request_id", id).log("抢券申请已超过待处理告警时间");
-                }
                 retry(id);
             } catch (DataAccessException | TransactionException failure) {
+                metrics.recordEvent(OperationalEvent.RETRY_UPDATE_UNCONFIRMED);
                 LOGGER.atWarn().addKeyValue("claim_request_id", id).setCause(failure)
                         .log("补发延期未确认，本次保留原号待下一轮");
             }
@@ -80,6 +84,9 @@ final class MySqlPendingClaimRetryJob implements PendingClaimRetryJob {
             try (permit) {
                 Integer changed = writes.execute(status -> requests.postponeIfDue(id, properties.retryInterval()));
                 if (Integer.valueOf(1).equals(changed)) {
+                    metrics.recordEvent(OperationalEvent.RETRY_SCHEDULED);
+                    LOGGER.atInfo().addKeyValue("event", "claim_retry_scheduled").addKeyValue("claim_request_id", id)
+                            .log("已确认推进下次检查时间，开始发券补发");
                     permit.send();
                 }
             }

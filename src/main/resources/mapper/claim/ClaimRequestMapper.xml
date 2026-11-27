@@ -114,13 +114,17 @@
         SELECT COUNT(*) AS accepted, COUNT(CASE WHEN status IN ('SUCCEEDED', 'FAILED') THEN 1 END) AS completed
         FROM claim_request WHERE status IN ('PENDING', 'SUCCEEDED', 'FAILED')
     </select>
-    <select id="isPendingOverdue" resultType="boolean">
-        SELECT EXISTS (
-            SELECT 1 FROM claim_request
-            WHERE request_id = #{requestId,jdbcType=BINARY,typeHandler=com.voucherx.claim.ClaimRequestIdTypeHandler}
-              AND status = 'PENDING'
-              AND accepted_at + #{age.seconds} + #{age.nano} * 0.000000001
-                   &lt;= <include refid="com.voucherx.common.MySqlTime.nowEpochSeconds"/>
-        )
+    <resultMap id="pendingAge" type="com.voucherx.claim.ClaimRequestMapper$PendingAge">
+        <constructor>
+            <arg name="requestId" column="request_id" javaType="java.util.UUID"
+                 typeHandler="com.voucherx.claim.ClaimRequestIdTypeHandler"/>
+            <arg name="ageMillis" column="age_millis" javaType="_long"/>
+        </constructor>
+    </resultMap>
+    <select id="findOldestPending" resultMap="pendingAge">
+        SELECT request_id, FLOOR(GREATEST(0,
+            <include refid="com.voucherx.common.MySqlTime.nowEpochSeconds"/> - accepted_at) * 1000) AS age_millis
+        FROM claim_request WHERE status = 'PENDING'
+        ORDER BY accepted_at, request_id LIMIT 1
     </select>
 </mapper>

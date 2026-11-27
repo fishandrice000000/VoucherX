@@ -8,10 +8,6 @@ end
 local active = prefix .. 'active-claims:' .. server
 local ledger = prefix .. 'reservation-ledger:' .. server
 local directory = prefix .. 'versions-with-holds:' .. server
-local activityKey = prefix .. 'activity:' .. activity
-local pointer = activityKey .. ':current'
-local floorKey = activityKey .. ':min-version'
-local clearedKey = activityKey .. ':cleared-before'
 local function typeIs(key, expected)
     local kind = redis.call('TYPE', key).ok
     return kind == expected or kind == 'none'
@@ -33,6 +29,54 @@ local function globalValid()
     end
     local e, count = unpack(redis.call('HMGET', ledger, 'server', 'count'))
     return e == server and count == tostring(redis.call('HLEN', active))
+end
+-- A rate change settles elapsed time at the previous rate before switching the clock.
+local function refill(capacity, rate, credit, previous, now)
+    local effectiveNow = math.max(previous or now, now)
+    local elapsed = effectiveNow - (previous or now)
+    return math.min(capacity * 1000, (credit or capacity * 1000)
+        + math.min(elapsed, math.ceil(capacity * 1000 / rate)) * rate), effectiveNow
+end
+local function nowMillis()
+    local time = redis.call('TIME')
+    return tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+end
+local function bucketState()
+    local round, rate, credit, previous = unpack(redis.call('HMGET', ledger,
+        'rate-round', 'rate', 'credit', 'last'))
+    if (not round) ~= (not rate) or (round and (not positiveLong(round) or not positiveLong(rate)
+            or #rate > 10 or tonumber(rate) > 2147483647))
+            or (not credit) ~= (not previous)
+            or (credit and (not string.match(credit, '^%d+$') or #credit > 13 or not positiveLong(previous)
+                or #previous > 15)) then
+        return false
+    end
+    return true, round, tonumber(rate), tonumber(credit), tonumber(previous)
+end
+if op == 'rate-current' or op == 'rate-apply' then
+    if redis.call('EXISTS', ledger, active, directory) == 0 then
+        return op == 'rate-current' and 'ABSENT' or 'UNTRUSTED'
+    end
+    if not globalValid() then
+        return 'UNTRUSTED'
+    end
+    local valid, round, rate, credit, previous = bucketState()
+    if not valid then
+        return 'UNTRUSTED'
+    end
+    if op == 'rate-current' then
+        return round and round .. ':' .. rate or 'ABSENT'
+    end
+    local targetRound, targetRate, capacity, configuredRate = ARGV[2], ARGV[3], tonumber(ARGV[4]), tonumber(ARGV[5])
+    if round and not older(round, targetRound) then
+        return round .. ':' .. rate
+    end
+    if credit then
+        local balance, updated = refill(capacity, rate or configuredRate, credit, previous, nowMillis())
+        redis.call('HSET', ledger, 'credit', balance, 'last', updated)
+    end
+    redis.call('HSET', ledger, 'rate-round', targetRound, 'rate', targetRate)
+    return targetRound .. ':' .. targetRate
 end
 local function requestId(value)
     return #value == 36 and string.match(value,
@@ -77,6 +121,10 @@ end
 if op == 'server' then
     return server or 'UNTRUSTED'
 end
+local activityKey = prefix .. 'activity:' .. activity
+local pointer = activityKey .. ':current'
+local floorKey = activityKey .. ':min-version'
+local clearedKey = activityKey .. ':cleared-before'
 if not typeIs(pointer, 'string') or not typeIs(floorKey, 'string') then
     return 'UNTRUSTED'
 end
@@ -189,7 +237,7 @@ if op == 'prepare' then
         return 'UNTRUSTED'
     end
     if redis.call('EXISTS', ledger, active, directory) == 0 then
-        redis.call('HSET', ledger, 'server', server, 'count', 0)
+        redis.call('HSET', ledger, 'server', server, 'count', 0, 'rate-round', '1', 'rate', ARGV[8])
     elseif not globalValid() then
         return 'UNTRUSTED'
     end
@@ -355,24 +403,23 @@ end
 if owner then
     return 'OTHER:' .. owner
 end
-if ARGV[8] ~= 'true' then
-    return 'OVERLOADED'
-end
 if redis.call('HGET', meta, 'quota') == '0' then
     return 'NO_QUOTA_AVAILABLE'
 end
-local rate, capacity, delay = tonumber(ARGV[9]), tonumber(ARGV[10]), tonumber(ARGV[11])
-local time = redis.call('TIME')
-local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
-local credit, previous = unpack(redis.call('HMGET', ledger, 'credit', 'last'))
-if (credit and not tonumber(credit)) or (previous and not tonumber(previous)) or (not credit) ~= (not previous) then
+if ARGV[8] ~= 'true' then
+    return 'OVERLOADED'
+end
+local capacity, delay = tonumber(ARGV[9]), tonumber(ARGV[10])
+local valid, _, rate, credit, previous = bucketState()
+if not valid then
     return 'UNTRUSTED'
 end
-previous = tonumber(previous) or now
-local effectiveNow = math.max(previous, now)
--- Bound replenishment arithmetic and keep fractional tokens as integer thousandths.
-credit = math.min(capacity * 1000, (tonumber(credit) or capacity * 1000)
-    + math.min(effectiveNow - previous, math.ceil(capacity * 1000 / rate)) * rate)
+if not rate then
+    return 'OVERLOADED'
+end
+local now = nowMillis()
+local effectiveNow
+credit, effectiveNow = refill(capacity, rate, credit, previous, now)
 if credit < 1000 then
     return 'OVERLOADED'
 end

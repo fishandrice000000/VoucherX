@@ -441,9 +441,11 @@ final class RedemptionIT {
             source.setUsername("test");
             var config = new RedemptionDatabaseConfig();
             var limits = new RedemptionDatabaseProperties(2, Duration.ofMillis(600), 2, 4);
-            try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits)) {
+            try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits, false)) {
                 var service = new MySqlRedemptionService(config.redemptionMapper(pool, limits),
-                        config.redemptionTransactionManager(pool));
+                        config.redemptionTransactionManager(pool), new com.voucherx.observation.ClaimPipelineMetrics(
+                                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
+                                java.time.Clock.systemUTC()));
                 long start = System.nanoTime();
                 assertThat(service.redeem(new RedeemCouponCommand(101, 1, "cold-first", DURING)))
                         .isEqualTo(RedemptionResult.Problem.UNAVAILABLE);
@@ -472,7 +474,7 @@ final class RedemptionIT {
             source.setPassword(MYSQL.getPassword());
             var config = new RedemptionDatabaseConfig();
             var limits = new RedemptionDatabaseProperties(2, Duration.ofSeconds(1), 2, 4);
-            try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits);
+            try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits, false);
                     var redemption = pool.getConnection()) {
                 var driver = redemption.unwrap(JdbcConnection.class).getPropertySet();
                 assertThat(driver.getIntegerProperty("connectTimeout").getValue()).isEqualTo(4000);

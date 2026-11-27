@@ -18,14 +18,6 @@ import com.voucherx.reservation.ClaimReservation;
 public interface ClaimRequestMapper {
 
     /**
-     * 按数据库当前时间判断待处理申请是否已超过告警年龄。
-     * @param requestId 本轮到期扫描读出的申请号
-     * @param age 待处理告警阈值
-     * @return 仍待处理且达到该年龄时为真
-     */
-    boolean isPendingOverdue(@Param("requestId") UUID requestId, @Param("age") Duration age);
-
-    /**
      * 按全局原号读取申请归属、状态和原预占版本。
      *
      * @param requestId 客户端申请号
@@ -107,6 +99,20 @@ public interface ClaimRequestMapper {
      * @return 同一快照内的两项累计数
      */
     Totals readTotals();
+
+    /**
+     * 一次从主库按固定受理时刻查最老待处理，年龄取 MySQL 当前时间。
+     * @return 最老一笔及年龄，无待处理时为空
+     */
+    Optional<PendingAge> findOldestPending();
+
+    /**
+     * 一笔最老待处理申请的主库证据。
+     * @param requestId 供超龄告警定位的原号
+     * @param ageMillis MySQL 当前时间减首次受理时刻，单位为毫秒
+     */
+    record PendingAge(UUID requestId, long ageMillis) {
+    }
 
     /**
      * 全平台申请的同一快照计数。

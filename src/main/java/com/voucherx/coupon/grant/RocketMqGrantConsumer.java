@@ -1,6 +1,7 @@
 package com.voucherx.coupon.grant;
 
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashSet;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 
@@ -16,6 +17,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import com.voucherx.common.ResultUnavailableException;
+import com.voucherx.observation.ClaimPipelineMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics.OperationalEvent;
 import com.voucherx.reservation.ReservationSettlementService;
 
 import jakarta.annotation.PreDestroy;
@@ -33,6 +36,12 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
     private final CouponGrantService grants;
     /** 按该事实处理 Redis 原版占用。 */
     private final ReservationSettlementService settlements;
+    /** 消费重投、耗尽和恢复指标。 */
+    private final ClaimPipelineMetrics metrics;
+    /** 进程内保留最近的重投耗尽原号，跨重启由业务日志关联。 */
+    private final LinkedHashSet<UUID> exhausted = new LinkedHashSet<>();
+    /** 进程内重投耗尽告警的原号保留上限。 */
+    private static final int EXHAUSTION_LIMIT = 4096;
     /** 当前应用已启动的消费客户端。 */
     private DefaultMQPushConsumer consumer;
     /** 应用是否已经停止接收交付。 */
@@ -43,12 +52,14 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
      * @param properties Broker 路由与消费设置
      * @param grants 主库发券服务
      * @param settlements 原预占结清服务
+     * @param metrics 消费交付的计量入口
      */
     RocketMqGrantConsumer(GrantDeliveryProperties properties, CouponGrantService grants,
-            ReservationSettlementService settlements) {
+            ReservationSettlementService settlements, ClaimPipelineMetrics metrics) {
         this.properties = properties;
         this.grants = grants;
         this.settlements = settlements;
+        this.metrics = metrics;
         this.slots = new Semaphore(properties.consumerConcurrency());
     }
 
@@ -113,6 +124,9 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
      */
     private ConsumeConcurrentlyStatus onDelivery(MessageExt delivery) {
         UUID requestId = null;
+        if (delivery.getReconsumeTimes() > 0) {
+            metrics.recordEvent(OperationalEvent.MESSAGE_REDELIVERED);
+        }
         try {
             String raw = new String(delivery.getBody(), StandardCharsets.UTF_8);
             requestId = UUID.fromString(raw);
@@ -120,17 +134,57 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
                 throw new IllegalArgumentException("发券消息原号不合法");
             }
             if (consume(new CouponGrantMessage(requestId)) == Acknowledgement.ACKNOWLEDGE) {
-                LOGGER.atInfo().addKeyValue("claim_request_id", requestId).log("确认发券消息消费");
+                resolveExhaustion(requestId);
+                LOGGER.atInfo().addKeyValue("event", "claim_message_ack").addKeyValue("claim_request_id", requestId)
+                        .log("确认发券消息消费");
                 return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
             }
         } catch (RuntimeException failure) {
             LOGGER.atWarn().addKeyValue("message_id", delivery.getMsgId()).setCause(failure).log("发券消息处理未完成");
         }
+        metrics.recordEvent(OperationalEvent.MESSAGE_RETRY);
         if (delivery.getReconsumeTimes() >= properties.maxRedeliveries()) {
-            LOGGER.atError().addKeyValue("message_id", delivery.getMsgId()).addKeyValue("claim_request_id", requestId)
-                    .addKeyValue("consumer_group", properties.consumerGroup()).log("发券消息已达到死信重投上限");
+            recordExhaustion(requestId, delivery.getMsgId());
         }
         return ConsumeConcurrentlyStatus.RECONSUME_LATER;
+    }
+
+    /**
+     * 记录客户端看见的重投耗尽。Broker 死信落队列由 Broker 监测证实。
+     * @param requestId 已解析的申请号，无效消息时为空
+     * @param messageId Broker 消息标识
+     */
+    private void recordExhaustion(UUID requestId, String messageId) {
+        if (requestId != null) {
+            synchronized (exhausted) {
+                if (!exhausted.add(requestId)) {
+                    return;
+                }
+                if (exhausted.size() > EXHAUSTION_LIMIT) {
+                    exhausted.removeFirst();
+                }
+            }
+        }
+        metrics.recordEvent(OperationalEvent.MESSAGE_REDELIVERY_EXHAUSTED);
+        LOGGER.atError().addKeyValue("event", "claim_message_exhausted").addKeyValue("message_id", messageId)
+                .addKeyValue("claim_request_id", requestId).addKeyValue("consumer_group", properties.consumerGroup())
+                .log("发券消息已达到死信重投上限");
+    }
+
+    /**
+     * 终态确认后消除同原号的重投耗尽告警。
+     * @param requestId 已确认终态的申请号
+     */
+    private void resolveExhaustion(UUID requestId) {
+        boolean recovered;
+        synchronized (exhausted) {
+            recovered = exhausted.remove(requestId);
+        }
+        if (recovered) {
+            metrics.recordEvent(OperationalEvent.MESSAGE_EXHAUSTION_RECOVERED);
+            LOGGER.atInfo().addKeyValue("event", "claim_message_exhaustion_recovered")
+                    .addKeyValue("claim_request_id", requestId).log("达到重投上限的申请已取得主库终态");
+        }
     }
 
     /** 关闭 Broker 的交付入口。 */

@@ -23,6 +23,7 @@ import com.voucherx.activity.ActivityVersion;
 import com.voucherx.activity.TimeWindow;
 import com.voucherx.admission.CircuitBreaker;
 import com.voucherx.admission.DependencyCircuitBreaker;
+import com.voucherx.admission.RedisRateLimitStore;
 import com.voucherx.claim.ClaimRequestConflictException;
 import com.voucherx.claim.SubmitClaimCommand;
 import com.voucherx.common.ResultUnavailableException;
@@ -43,7 +44,7 @@ import jakarta.annotation.PreDestroy;
 
 /** 在同一个 Redis 脚本内完成版本核对、预占和按原归属结清。 */
 @Component
-final class LuaReservationStore implements RedisReservationStore, RedisReservationVersionStore {
+final class LuaReservationStore implements RedisReservationStore, RedisReservationVersionStore, RedisRateLimitStore {
     /** 记录不能定位归属的残留 Redis 条目。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(LuaReservationStore.class);
     /** Redis 旧数据逐段扫描所用的 COUNT 提示。 */
@@ -139,7 +140,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
                 String result = execute(commands, "reserve", Long.toString(version.activityId()),
                         Long.toString(version.reservationVersion()), Long.toString(command.userId()),
                         command.requestId().toString(), redisServerId, timeKey(command.arrivedAt()),
-                        Boolean.toString(allowNewReservation), Integer.toString(properties.tokensPerSecond()),
+                        Boolean.toString(allowNewReservation),
                         Integer.toString(properties.tokenCapacity()),
                         Long.toString(properties.inspectionDelay().toMillis()));
                 report(permit, started, CallOutcome.RESPONDED);
@@ -170,6 +171,52 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
         metrics.recordCall(Operation.NEW_RESERVATION, permit.phaseAtAcquisition(), outcome,
                 java.time.Duration.ofNanos(System.nanoTime() - started));
         metrics.recordBreakerState(Operation.NEW_RESERVATION, breaker.state());
+    }
+
+    /**
+     * 从当前 Redis 实例读取预占脚本实际使用的轮次和速率。
+     * @return 已应用值，尚未设置轮次时为空
+     * @throws ResultUnavailableException Redis 调用或令牌账本检查失败
+     */
+    @Override
+    public Optional<AppliedRate> current() throws ResultUnavailableException {
+        String answer = call("rate-current");
+        return "ABSENT".equals(answer) ? Optional.empty() : Optional.of(readAppliedRate(answer));
+    }
+
+    /**
+     * 原子应用较新的绝对速率，旧轮及同轮只读现值。
+     * @param target 本轮的绝对目标
+     * @return Redis 确认的轮次及速率
+     * @throws IllegalArgumentException 轮次或速率超出有效范围
+     * @throws ResultUnavailableException Redis 未确认应用结果或令牌账本检查失败
+     */
+    @Override
+    public AppliedRate apply(AppliedRate target) throws ResultUnavailableException {
+        if (target.round() < 1 || target.tokensPerSecond() < 1 || target.tokensPerSecond() > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("无效的调速目标");
+        }
+        return readAppliedRate(
+                call("rate-apply", Long.toString(target.round()), Long.toString(target.tokensPerSecond()),
+                        Integer.toString(properties.tokenCapacity()), Integer.toString(properties.tokensPerSecond())));
+    }
+
+    /**
+     * 把可信的 Redis 轮次答复转换为 Java 值。
+     * @param answer 脚本的轮次和速率答复
+     * @return 解析后的生效值
+     * @throws ResultUnavailableException 脚本返还不可用状态或无法解析的值
+     */
+    private AppliedRate readAppliedRate(String answer) throws ResultUnavailableException {
+        String[] fields = answer.split(":", -1);
+        if (fields.length != 2) {
+            throw untrusted(answer);
+        }
+        try {
+            return new AppliedRate(Long.parseLong(fields[0]), Long.parseLong(fields[1]));
+        } catch (NumberFormatException failure) {
+            throw new ResultUnavailableException(failure);
+        }
     }
 
     /**
@@ -349,7 +396,8 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     public boolean prepareIfAbsent(ActivityVersion version, String serverId, long available, TimeWindow claimWindow)
             throws ResultUnavailableException {
         String answer = versionCall("prepare", version, serverId, Long.toString(available),
-                timeKey(claimWindow.start()), timeKey(claimWindow.end()));
+                timeKey(claimWindow.start()), timeKey(claimWindow.end()),
+                Integer.toString(properties.tokensPerSecond()));
         return "READY".equals(answer) || "ENABLED".equals(answer);
     }
 

@@ -23,6 +23,8 @@ import com.voucherx.claim.ClaimRequestMapper;
 import com.voucherx.coupon.grant.CouponGrantResult.Retry;
 import com.voucherx.coupon.grant.CouponGrantResult.Terminal;
 import com.voucherx.observation.ClaimProcessingMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics.OperationalEvent;
 import com.voucherx.reservation.ClaimReservation;
 
 /**
@@ -58,6 +60,9 @@ final class MySqlCouponGrantService implements CouponGrantService {
     /** 在发券结果确认后记录本进程的业务计数。 */
     private final ClaimProcessingMetrics metrics;
 
+    /** 发券重试与提交确认异常计数。 */
+    private final ClaimPipelineMetrics operations;
+
     /** 每次候选查询重新建立独立只读事务和新的主库视图。 */
     private final TransactionTemplate reads;
 
@@ -72,11 +77,13 @@ final class MySqlCouponGrantService implements CouponGrantService {
      * @param transactions 短事务发券入口
      * @param properties 确定一次调用尝试上限的配置
      * @param metrics 首次完成和发券重放的计数
+     * @param operations 发券故障计数
      * @param manager 管理普通池的事务管理器
      */
     MySqlCouponGrantService(ClaimRequestMapper requests, CouponActivityMapper activities, StockBucketMapper buckets,
             BucketPlan bucketPlan, CouponGrantRecords records, CouponGrantTransaction transactions,
-            ClaimProcessingProperties properties, ClaimProcessingMetrics metrics, PlatformTransactionManager manager) {
+            ClaimProcessingProperties properties, ClaimProcessingMetrics metrics, ClaimPipelineMetrics operations,
+            PlatformTransactionManager manager) {
         this.requests = requests;
         this.activities = activities;
         this.buckets = buckets;
@@ -85,6 +92,7 @@ final class MySqlCouponGrantService implements CouponGrantService {
         this.transactions = transactions;
         this.properties = properties;
         this.metrics = metrics;
+        this.operations = operations;
         this.reads = new TransactionTemplate(manager);
         this.reads.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -110,6 +118,10 @@ final class MySqlCouponGrantService implements CouponGrantService {
         }
         if (result instanceof Terminal terminal) {
             metrics.recordGrant(terminal);
+        } else if (result == Retry.CONTENTION) {
+            operations.recordEvent(OperationalEvent.GRANT_CONTENTION);
+        } else if (result == Retry.COMMIT_UNKNOWN) {
+            operations.recordEvent(OperationalEvent.GRANT_UNKNOWN);
         }
         return result;
     }

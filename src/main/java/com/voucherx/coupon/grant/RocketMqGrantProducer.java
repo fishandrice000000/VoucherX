@@ -208,7 +208,9 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
             metrics.recordCall(Operation.GRANT_MESSAGE_SEND, permit.phaseAtAcquisition(), outcome,
                     Duration.ofNanos(System.nanoTime() - started));
             metrics.recordBreakerState(Operation.GRANT_MESSAGE_SEND, breaker.state());
-            LOGGER.atInfo().addKeyValue("claim_request_id", message.claimRequestId()).addKeyValue("send_result", result)
+            LOGGER.atInfo().addKeyValue("event", "claim_message_sent")
+                    .addKeyValue("claim_request_id", message.claimRequestId())
+                    .addKeyValue("send_result", result)
                     .log("发券消息发送结束");
             return result;
         }

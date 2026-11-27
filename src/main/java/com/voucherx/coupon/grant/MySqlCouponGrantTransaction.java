@@ -29,6 +29,8 @@ import com.voucherx.coupon.grant.CouponGrantResult.Failed;
 import com.voucherx.coupon.grant.CouponGrantResult.Granted;
 import com.voucherx.coupon.grant.CouponGrantResult.Retry;
 import com.voucherx.coupon.grant.CouponGrantResult.Terminal;
+import com.voucherx.observation.ClaimPipelineMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics.OperationalEvent;
 import com.voucherx.reservation.ClaimReservation;
 
 /**
@@ -67,6 +69,9 @@ final class MySqlCouponGrantTransaction implements CouponGrantTransaction {
     /** 为每次尝试与回滚后复查开启独立普通池事务。 */
     private final TransactionTemplate writes;
 
+    /** 已明确识别的 MySQL 锁故障计数。 */
+    private final ClaimPipelineMetrics metrics;
+
     /**
      * 装配一次发券尝试共享的主库事务及 SQL 操作。
      *
@@ -76,14 +81,17 @@ final class MySqlCouponGrantTransaction implements CouponGrantTransaction {
      * @param coupons 用户券 Mapper
      * @param records 已有发券结果核实组件
      * @param manager 管理普通池的事务管理器
+     * @param metrics 锁故障计量入口
      */
     MySqlCouponGrantTransaction(ClaimRequestMapper requests, CouponActivityMapper activities, StockBucketMapper buckets,
-            UserCouponMapper coupons, CouponGrantRecords records, PlatformTransactionManager manager) {
+            UserCouponMapper coupons, CouponGrantRecords records, PlatformTransactionManager manager,
+            ClaimPipelineMetrics metrics) {
         this.requests = requests;
         this.activities = activities;
         this.buckets = buckets;
         this.coupons = coupons;
         this.records = records;
+        this.metrics = metrics;
         this.writes = new TransactionTemplate(manager);
         this.writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.writes.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -146,6 +154,9 @@ final class MySqlCouponGrantTransaction implements CouponGrantTransaction {
                     return execute(requestId, ignored -> Optional.of(Retry.CONTENTION), false);
                 }
                 return Optional.of(Retry.CONTENTION);
+            }
+            if (MySqlFailures.isContention(failure)) {
+                metrics.recordEvent(OperationalEvent.GRANT_LOCK_FAILURE);
             }
             if (failure instanceof UnexpectedRollbackException || MySqlFailures.isContention(failure)) {
                 LOGGER.atWarn().addKeyValue("claim_request_id", requestId).setCause(failure)

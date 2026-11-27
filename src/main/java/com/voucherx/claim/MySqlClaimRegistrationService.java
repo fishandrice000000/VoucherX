@@ -20,6 +20,8 @@ import com.voucherx.activity.TimeWindow;
 import com.voucherx.common.MySqlFailures;
 import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.observation.ClaimProcessingMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics.OperationalEvent;
 import com.voucherx.reservation.ClaimReservation;
 
 /**
@@ -45,6 +47,8 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
 
     /** 记录提交已确认的受理事实与重放次数。 */
     private final ClaimProcessingMetrics metrics;
+    /** 受理结果未知等运行事件。 */
+    private final ClaimPipelineMetrics operations;
 
     /** 将资格复核及新申请写入绑定在同一普通池事务。 */
     private final TransactionTemplate writes;
@@ -56,17 +60,20 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
      * @param requests 申请表 Mapper
      * @param queries 原号查询服务
      * @param properties 主库受理与发券配置
+     * @param operations 受理故障计数
      * @param metrics 本进程的受理计数
      * @param manager 管理普通池的事务管理器
      */
     MySqlClaimRegistrationService(CouponActivityMapper activities, ClaimRequestMapper requests,
             ClaimQueryService queries, ClaimProcessingProperties properties, ClaimProcessingMetrics metrics,
+            ClaimPipelineMetrics operations,
             PlatformTransactionManager manager) {
         this.activities = activities;
         this.requests = requests;
         this.queries = queries;
         this.properties = properties;
         this.metrics = metrics;
+        this.operations = operations;
         this.writes = new TransactionTemplate(manager);
         this.writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
@@ -87,7 +94,7 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
         }
         Acceptance accepted = register(command, reservation, redisServerId);
         if (accepted instanceof Registered confirmed) {
-            metrics.recordAcceptance(confirmed);
+            metrics.recordAcceptance(confirmed, command.arrivedAt());
         }
         return accepted;
     }
@@ -113,6 +120,7 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
             if (readyToCommit.get() && !(failure instanceof UnexpectedRollbackException)) {
                 LOGGER.atWarn().addKeyValue("claim_request_id", command.requestId()).setCause(failure)
                         .log("无法确认受理事务提交结果");
+                operations.recordEvent(OperationalEvent.ACCEPTANCE_UNKNOWN);
                 return Problem.OUTCOME_UNKNOWN;
             }
             // 申请表只有一个唯一键，重复键事务已回滚后才能查原号。

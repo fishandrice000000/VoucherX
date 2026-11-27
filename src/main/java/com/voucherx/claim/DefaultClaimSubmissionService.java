@@ -167,7 +167,6 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
         return switch (registration.accept(command, reservation, redisServerId)) {
             case ClaimRegistrationService.Registered registered -> {
                 if (registered.firstAcceptance()) {
-                    metrics.recordClaim(ClaimEvent.FIRST_ACCEPTANCE);
                     producer.enqueueFirst(new CouponGrantMessage(command.requestId()));
                 }
                 yield new ClaimSubmissionResult.Recorded(registered.claim());

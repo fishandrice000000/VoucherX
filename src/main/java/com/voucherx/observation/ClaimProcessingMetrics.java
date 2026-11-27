@@ -1,5 +1,10 @@
 package com.voucherx.observation;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.UUID;
 import java.util.concurrent.atomic.LongAdder;
 
 import org.slf4j.Logger;
@@ -35,26 +40,79 @@ public final class ClaimProcessingMetrics {
     /** 当前进程查回已经提交的发券终态的次数。 */
     private final LongAdder grantReplays = new LongAdder();
 
+    /** 本进程按原号关联的最大待配对数。 */
+    private static final int PAIR_LIMIT = 10_000;
+    /** 同一进程的首次受理确认时刻，跨重启由日志核实。 */
+    private final LinkedHashMap<UUID, Instant> pendingConfirmations = new LinkedHashMap<>();
+    /** 提供已经确认提交时的 UTC 时刻。 */
+    private final Clock clock;
+    /** 对外采集的业务计数和计时。 */
+    private final ClaimPipelineMetrics metrics;
+
     /**
      * 创建进程内的受理与发券观察计数。
+     * @param clock 记录两端确认时所用的时钟
+     * @param metrics 采集用指标注册入口
      */
-    public ClaimProcessingMetrics() {
+    public ClaimProcessingMetrics(Clock clock, ClaimPipelineMetrics metrics) {
+        this.clock = clock;
+        this.metrics = metrics;
     }
 
     /**
      * 在事务结束后记录首次受理确认或原号查回。
      *
      * @param accepted 已确认提交或查回的申请事实
+     * @param arrivedAt 本次调用的入口到达时刻
      */
-    public void recordAcceptance(Registered accepted) {
+    public void recordAcceptance(Registered accepted, Instant arrivedAt) {
+        Instant confirmedAt = clock.instant();
+        UUID requestId = accepted.claim().requestId();
+        var event = LOGGER.atInfo().addKeyValue("event", "claim_acceptance_confirmed")
+                .addKeyValue("claim_request_id", requestId).addKeyValue("confirmed_at", confirmedAt)
+                .addKeyValue("first_acceptance", accepted.firstAcceptance())
+                .addKeyValue("status", accepted.claim().status());
         if (accepted.firstAcceptance()) {
             firstAcceptances.increment();
+            rememberConfirmation(requestId, confirmedAt);
+            metrics.recordClaim(VoucherMetrics.ClaimEvent.FIRST_ACCEPTANCE);
+            Duration elapsed = Duration.between(arrivedAt, confirmedAt);
+            if (!elapsed.isNegative()) {
+                event.addKeyValue("acceptance_elapsed_nanos", elapsed.toNanos());
+                metrics.recordAcceptance(elapsed);
+            }
         } else {
             acceptanceReplays.increment();
         }
-        LOGGER.atInfo().addKeyValue("claim_request_id", accepted.claim().requestId())
-                .addKeyValue("first_acceptance", accepted.firstAcceptance())
-                .addKeyValue("status", accepted.claim().status()).log("已核实抢券受理");
+        event.log("已核实抢券受理");
+    }
+
+    /**
+     * 保存首次受理确认给本进程的发券终态配对。
+     * @param requestId 客户端原号
+     * @param confirmedAt 首次提交确认时刻
+     */
+    private void rememberConfirmation(UUID requestId, Instant confirmedAt) {
+        synchronized (pendingConfirmations) {
+            pendingConfirmations.put(requestId, confirmedAt);
+            if (pendingConfirmations.size() > PAIR_LIMIT) {
+                pendingConfirmations.pollFirstEntry();
+            }
+        }
+    }
+
+    /**
+     * 取走已结束申请的受理时刻，并用两端确认计算耗时。
+     * @param requestId 客户端原号
+     * @param confirmedAt 发券终态确认时刻
+     * @return 两端齐全且时间可比较时的时长，否则为空
+     */
+    private Duration consumeConfirmation(UUID requestId, Instant confirmedAt) {
+        Instant accepted;
+        synchronized (pendingConfirmations) {
+            accepted = pendingConfirmations.remove(requestId);
+        }
+        return accepted == null || accepted.isAfter(confirmedAt) ? null : Duration.between(accepted, confirmedAt);
     }
 
     /**
@@ -63,16 +121,21 @@ public final class ClaimProcessingMetrics {
      * @param terminal 本次已提交或读回的发券终态
      */
     public void recordGrant(Terminal terminal) {
+        Instant confirmedAt = clock.instant();
+        UUID requestId = terminal.reservation().requestId();
         boolean granted = terminal instanceof Granted;
         if (terminal.firstCompletion()) {
+            Duration elapsed = consumeConfirmation(requestId, confirmedAt);
             firstCompletions.increment();
+            metrics.recordGrant(granted, elapsed);
             if (granted) {
                 firstGrants.increment();
             }
         } else {
             grantReplays.increment();
         }
-        var event = LOGGER.atInfo().addKeyValue("claim_request_id", terminal.reservation().requestId())
+        var event = LOGGER.atInfo().addKeyValue("event", "claim_terminal_confirmed")
+                .addKeyValue("claim_request_id", requestId).addKeyValue("confirmed_at", confirmedAt)
                 .addKeyValue("first_completion", terminal.firstCompletion()).addKeyValue("granted", granted);
         switch (terminal) {
             case Granted success -> event.addKeyValue("coupon_id", success.couponId());

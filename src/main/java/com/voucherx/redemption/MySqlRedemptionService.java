@@ -1,5 +1,6 @@
 package com.voucherx.redemption;
 
+import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -16,6 +17,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import com.voucherx.common.MySqlFailures;
 import com.voucherx.common.ResultUnavailableException;
+import com.voucherx.observation.ClaimPipelineMetrics;
+import com.voucherx.observation.ClaimPipelineMetrics.OperationalEvent;
 import com.voucherx.redemption.RedemptionResult.Problem;
 import com.voucherx.redemption.RedemptionResult.Succeeded;
 
@@ -41,15 +44,21 @@ final class MySqlRedemptionService implements RedemptionService {
     /** 按原号查询和重复键复查各使用新的专用池只读事务。 */
     private final TransactionTemplate reads;
 
+    /** 核销首次提交、重放及故障计数。 */
+    private final ClaimPipelineMetrics metrics;
+
     /**
      * 为核销提交和原号查询建立专用池事务。
      *
      * @param redemptions 核销专用 Mapper
+     * @param metrics 核销计量入口
      * @param manager 核销专用事务管理器
      */
     MySqlRedemptionService(RedemptionMapper redemptions,
-            @Qualifier("redemptionTransactionManager") PlatformTransactionManager manager) {
+            @Qualifier("redemptionTransactionManager") PlatformTransactionManager manager,
+            ClaimPipelineMetrics metrics) {
         this.redemptions = redemptions;
+        this.metrics = metrics;
         writes = new TransactionTemplate(manager);
         writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         writes.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -71,6 +80,7 @@ final class MySqlRedemptionService implements RedemptionService {
         long started = System.nanoTime();
         RedemptionResult result = attempt(command);
         if (result instanceof Succeeded success) {
+            metrics.recordRedemption(success.firstRedemption(), Duration.ofNanos(System.nanoTime() - started));
             LOGGER.atInfo().addKeyValue("merchant_id", command.merchantId())
                     .addKeyValue("redemption_request_no", command.requestNo())
                     .addKeyValue("coupon_id", command.couponId())
@@ -113,6 +123,7 @@ final class MySqlRedemptionService implements RedemptionService {
                 LOGGER.atWarn().addKeyValue("merchant_id", command.merchantId())
                         .addKeyValue("redemption_request_no", command.requestNo())
                         .setCause(failure).log("无法确认核销提交结果");
+                metrics.recordEvent(OperationalEvent.REDEMPTION_UNKNOWN);
                 return Problem.OUTCOME_UNKNOWN;
             }
             RuntimeException first = callbackFailure.get() == null ? failure : callbackFailure.get();
@@ -125,6 +136,9 @@ final class MySqlRedemptionService implements RedemptionService {
                     && (MySqlFailures.isDuplicateKey(duplicate, COUPON_KEY)
                             || MySqlFailures.isDuplicateKey(duplicate, REQUEST_KEY))) {
                 return replay(command);
+            }
+            if (MySqlFailures.isContention(first)) {
+                metrics.recordEvent(OperationalEvent.REDEMPTION_LOCK_FAILURE);
             }
             if (first instanceof UnexpectedRollbackException || MySqlFailures.isTemporary(first)
                     || MySqlFailures.isContention(first)) {

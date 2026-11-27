@@ -7,11 +7,13 @@ import javax.sql.DataSource;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.jdbc.DataSourceBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
@@ -35,11 +37,16 @@ class RedemptionDatabaseConfig {
      *
      * @param ordinary 普通业务实际使用的数据源，提供生效的 JDBC 地址与凭据
      * @param properties 核销独立预算和等待上限
-     * @return 仅供核销借用的 Hikari 数据源
+     * @param shared 评测时是否让核销借用同一个普通池
+     * @return 核销实际使用的连接来源
      * @throws SQLException 普通数据源没有可读取的 Hikari 连接配置
      */
-    @Bean(defaultCandidate = false, destroyMethod = "close")
-    DataSource redemptionDataSource(DataSource ordinary, RedemptionDatabaseProperties properties) throws SQLException {
+    @Bean(defaultCandidate = false)
+    DataSource redemptionDataSource(DataSource ordinary, RedemptionDatabaseProperties properties,
+            @Value("${voucherx.redemption.database.shared}") boolean shared) throws SQLException {
+        if (shared) {
+            return new DelegatingDataSource(ordinary);
+        }
         HikariDataSource primary = ordinary.unwrap(HikariDataSource.class);
         HikariDataSource pool = DataSourceBuilder.derivedFrom(primary).type(HikariDataSource.class).build();
         pool.setDataSourceProperties(primary.getDataSourceProperties());

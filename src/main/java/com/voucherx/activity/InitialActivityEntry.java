@@ -2,56 +2,78 @@ package com.voucherx.activity;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import com.voucherx.activity.CouponActivityMapper.ClaimEntry;
+import com.voucherx.claim.ClaimRequestMapper;
 import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.reservation.RedisClaimProperties;
 import com.voucherx.reservation.RedisReservationVersionStore;
 import com.voucherx.reservation.RedisReservationVersionStore.State;
 
-/** 从主库活动与同版售罄事实出发，接续首版准备、开放、启用与暂停。 */
+/** 从活动行恢复入口进度，条件写封住旧版，在旧申请排清后接续 Redis 准备和开放。 */
 @Service
 final class InitialActivityEntry implements ActivityEntryService, ActivityEntryRecoveryJob {
-    /** 记录入口恢复依据和失败位置。 */
+    /** 记录同版连续性与恢复步骤的证据。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(InitialActivityEntry.class);
-    /** 每次调度读取的活动数上限。 */
+    /** 每轮最多访问的活动行数。 */
     private static final int PAGE_SIZE = 64;
-    /** 主库活动和售罄查询。 */
+    /** 活动行和恢复时的库存查询。 */
     private final CouponActivityMapper activities;
-    /** 主库名额来源。 */
-    private final StockBucketMapper stock;
-    /** Redis 原版入口操作。 */
+    /** 原号补发仍由自己的任务负责；这里仅检查旧版是否排清。 */
+    private final ClaimRequestMapper requests;
+    /** Redis 入口的准备、封版及启用。 */
     private final RedisReservationVersionStore versions;
-    /** 用于开放窗口判断的服务时钟。 */
+    /** 判断是否仍可准备或启用的应用时钟。 */
     private final Clock clock;
-    /** 是否已经配置真正的 Redis。 */
+    /** Redis 开关。 */
     private final RedisClaimProperties properties;
-    /** 单任务顺序扫描的上次活动编号。 */
+    /** 核对持续零名额时的主库余额和在途占用。 */
+    private final ZeroQuotaReview zeroQuota;
+    /** 排清和余额使用同一主库只读视图。 */
+    private final TransactionTemplate reads;
+    /** 每个活动在当前版本上的旧数据扫描进度。 */
+    private final ConcurrentHashMap<Long, CleanupProgress> cleanup = new ConcurrentHashMap<>();
+    /** 已授权目标在上轮读到的数据缺失，供下一轮复查。 */
+    private final ConcurrentHashMap<Long, ActivityVersion> absent = new ConcurrentHashMap<>();
+    /** 活动主键轮转位置。 */
     private long cursor;
 
     /**
-     * 装配活动入口的持久数据和 Redis 适配器。
-     * @param activities 主库活动 Mapper
-     * @param stock 主库桶 Mapper
-     * @param versions Redis 版本操作
-     * @param clock 判断领取窗口的时钟
-     * @param properties Redis 启用配置
+     * 装配活动状态、普通池快照和 Redis 入口。
+     * @param activities 活动 Mapper
+     * @param requests 抢券申请 Mapper
+     * @param versions Redis 版本维护
+     * @param clock 服务时钟
+     * @param properties Redis 连接与开关
+     * @param zeroQuota 活动零名额核查
+     * @param manager 普通池事务管理器
      */
-    InitialActivityEntry(CouponActivityMapper activities, StockBucketMapper stock,
-            RedisReservationVersionStore versions,
-            Clock clock, RedisClaimProperties properties) {
+    InitialActivityEntry(CouponActivityMapper activities, ClaimRequestMapper requests,
+            RedisReservationVersionStore versions, Clock clock, RedisClaimProperties properties,
+            ZeroQuotaReview zeroQuota, PlatformTransactionManager manager) {
         this.activities = activities;
-        this.stock = stock;
+        this.requests = requests;
         this.versions = versions;
         this.clock = clock;
         this.properties = properties;
+        this.zeroQuota = zeroQuota;
+        this.reads = new TransactionTemplate(manager);
+        reads.setReadOnly(true);
+        reads.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
-    /** 上次调度结束后，再扫描一页已发布的活动。 */
+    /** 启动后及每轮间隔到达时轮转一页，Redis 重连后由同一任务核实实例并接续。 */
     @Scheduled(fixedDelayString = "${voucherx.claim.entry-scan-delay}")
     void scanPublished() {
         if (!properties.enabled()) {
@@ -68,142 +90,322 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
     }
 
     /**
-     * 补做售罄后缺失的暂停，或接续同版首轮开放。
-     * @param version 主库扫描得到的活动与版本
+     * 按持久状态执行当前版本可推进的一步。失败时保留活动行和原号事实，由下一轮重新读取。
+     * @param version 本轮发现的活动和版本
      */
     @Override
     public void recover(ActivityVersion version) {
         try {
-            CouponActivity activity = activities.findById(version.activityId()).orElse(null);
-            if (activity == null || activity.reservationVersion() != version.reservationVersion()) {
+            ClaimEntry entry = currentEntry(version);
+            if (entry == null) {
                 return;
             }
-            if (activity.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
-                State state = versions.readState(version);
-                if (state == State.UNTRUSTED || state == State.ABSENT) {
-                    invalidateContinuity(version);
-                } else if (state == State.ENABLED || state == State.READY) {
-                    versions.pauseIfCurrent(version);
+            switch (entry.entryState()) {
+                case PAUSED_FOR_INSPECTION -> review(version);
+                case REBUILDING -> prepareAndOpen(version);
+                case OPEN -> {
+                    if (activities.hasSoldOut(version)) {
+                        pauseForInspection(version);
+                    } else {
+                        prepareAndOpen(version);
+                        if (zeroQuota.hasUnexplainedQuota(version, entry)) {
+                            pauseForInspection(version);
+                        }
+                    }
                 }
-            } else if (activities.hasSoldOut(version)) {
-                pauseForInspection(version);
-            } else {
-                prepareAndOpen(version);
             }
-        } catch (ResultUnavailableException | org.springframework.dao.DataAccessException failure) {
-            LOGGER.atWarn().addKeyValue("activity_id", version.activityId())
-                    .addKeyValue("reservation_version", version.reservationVersion())
-                    .setCause(failure).log("活动入口等待下一轮核对");
+        } catch (ResultUnavailableException | DataAccessException failure) {
+            absent.remove(version.activityId(), version);
+            LOGGER.atWarn().addKeyValue("version", version).setCause(failure).log("活动入口等待下一轮核对");
         }
     }
 
     /**
-     * 暂停 Redis 仍匹配的原版，并把主库同版持久地置为待核查。
-     * @param version 原预占或待接续的活动版本
-     * @throws ResultUnavailableException Redis 暂停或主库更新无法确认
+     * 记录一次可信 Redis 零额度拒绝，供同活动版本的后台核查合并。
+     * @param version 返回零额度的活动版本
+     */
+    @Override
+    public void observeZeroQuota(ActivityVersion version) {
+        zeroQuota.observe(version);
+    }
+
+    /**
+     * 尝试暂停 Redis 原版并持久暂停主库同版。Redis 正常完成暂停时保留可信基线。
+     * @param version 发现差异时的原版本
+     * @throws ResultUnavailableException Redis 或 MySQL 暂停结果未知
      */
     @Override
     public void pauseForInspection(ActivityVersion version) throws ResultUnavailableException {
         try {
             versions.pauseIfCurrent(version);
             if (activities.pauseVersion(version) == 1) {
-                LOGGER.atWarn().addKeyValue("activity_id", version.activityId())
-                        .addKeyValue("reservation_version", version.reservationVersion()).log("活动已暂停新预占");
+                zeroQuota.forget(version);
+                LOGGER.atWarn().addKeyValue("version", version).log("活动已暂停新预占");
             }
-        } catch (org.springframework.dao.DataAccessException failure) {
+        } catch (DataAccessException failure) {
             throw new ResultUnavailableException(failure);
         }
     }
 
     /**
-     * 为第一个活动版本建立 Redis 实例基线，确认主库开放后才允许同版放号。
-     * @param version 等待准备或启用的活动版本
-     * @throws ResultUnavailableException 无法确认 Redis 或数据库的操作结果
-     */
-    @Override
-    public void prepareAndOpen(ActivityVersion version) throws ResultUnavailableException {
-        CouponActivity activity = activities.findById(version.activityId()).orElse(null);
-        if (activity == null || activity.reservationVersion() != version.reservationVersion()
-                || activity.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
-            return;
-        }
-        TimeWindow window = activity.configuration().claimWindow();
-        Instant now = clock.instant();
-        if (!now.isBefore(window.end())) {
-            return;
-        }
-        String server = versions.serverId();
-        String baseline = activities.findRedisServer(version).orElse(null);
-        if (baseline == null && activity.entryState() == ActivityEntryState.REBUILDING
-                && version.reservationVersion() == 1) {
-            activities.bindRedisServer(version, server);
-            baseline = activities.findRedisServer(version).orElse(null);
-        }
-        if (!server.equals(baseline)) {
-            invalidateContinuity(version);
-            return;
-        }
-        State state = versions.readState(version);
-        if (activity.entryState() == ActivityEntryState.REBUILDING && state == State.ABSENT
-                && version.reservationVersion() == 1) {
-            if (!versions.prepareIfAbsent(version, server, stock.sumRemaining(activity.id()), window)) {
-                invalidateContinuity(version);
-                return;
-            }
-            state = versions.readState(version);
-        }
-        if (state == State.PAUSED) {
-            pauseForInspection(version);
-            return;
-        }
-        if (state != State.READY && state != State.ENABLED) {
-            invalidateContinuity(version);
-            return;
-        }
-        if (activity.entryState() == ActivityEntryState.OPEN && state == State.ENABLED) {
-            return;
-        }
-        now = clock.instant();
-        if (now.isBefore(window.start()) || !now.isBefore(window.end())) {
-            return;
-        }
-        if (activity.entryState() == ActivityEntryState.REBUILDING) {
-            activities.changeEntryState(version, ActivityEntryState.REBUILDING, ActivityEntryState.OPEN,
-                    version.reservationVersion());
-        }
-        CouponActivity confirmed = activities.findById(activity.id()).orElse(null);
-        if (confirmed != null && confirmed.reservationVersion() == version.reservationVersion()
-                && confirmed.entryState() == ActivityEntryState.OPEN && clock.instant().isBefore(window.end())
-                && !versions.enableIfReady(version, server)) {
-            // 先区分可信的暂停状态和在开启期间丢失的实例或原版数据。
-            if (versions.readState(version) == State.PAUSED && server.equals(versions.serverId())) {
-                pauseForInspection(version);
-            } else {
-                invalidateContinuity(version);
-            }
-        }
-    }
-
-    /**
-     * 在主库同一次更新中暂停受理并撤销基线，再尽力停住 Redis 原版入口。
+     * 撤销可疑版本的基线和开放状态，再尽力停住 Redis 原版入口。
      * @param version 缺失可信基础的活动版本
      * @throws ResultUnavailableException 无法确认 Redis 侧暂停是否完成
      */
-    private void invalidateContinuity(ActivityVersion version) throws ResultUnavailableException {
+    @Override
+    public void invalidateContinuity(ActivityVersion version) throws ResultUnavailableException {
         if (activities.invalidateRedisContinuity(version) == 1) {
-            LOGGER.atWarn().addKeyValue("activity_id", version.activityId())
-                    .addKeyValue("reservation_version", version.reservationVersion()).log("活动连续性证据已撤销");
+            zeroQuota.forget(version);
+            LOGGER.atWarn().addKeyValue("version", version).log("活动连续性证据已撤销");
             versions.pauseIfCurrent(version);
         }
     }
 
     /**
-     * 对账和换版在完整恢复批次启用。
+     * 为已经持久暂停的活动只推进一次版本。普通连接不会跨 Redis 调用或等待旧申请。
      * @param version 待核查的活动版本
-     * @throws UnsupportedOperationException 当前批次只持久化暂停和恢复证据
+     * @throws ResultUnavailableException 无法确认 Redis 目前可访问，或无法确认换版条件写
      */
     @Override
-    public void review(ActivityVersion version) {
-        throw new UnsupportedOperationException("整场核查由完整恢复批次接入");
+    public void review(ActivityVersion version) throws ResultUnavailableException {
+        versions.serverId();
+        try {
+            if (activities.changeEntryState(version, ActivityEntryState.PAUSED_FOR_INSPECTION,
+                    ActivityEntryState.REBUILDING, Math.incrementExact(version.reservationVersion())) == 1) {
+                zeroQuota.forget(version);
+                absent.remove(version.activityId(), version);
+                cleanup.computeIfPresent(version.activityId(),
+                        (id, progress) -> progress.version().equals(version) ? null : progress);
+                LOGGER.atInfo().addKeyValue("version", version).log("旧版已封住，等待排清后重建");
+            }
+        } catch (DataAccessException failure) {
+            throw new ResultUnavailableException(failure);
+        }
+    }
+
+    /**
+     * 核查已提交的版本和基线，排清并回收旧版后准备，最终凭主库同版开放记录启用 Redis。
+     * @param version 当前主库发现的版本
+     * @throws ResultUnavailableException 各步骤的主库或 Redis 结果无法确认
+     */
+    @Override
+    public void prepareAndOpen(ActivityVersion version) throws ResultUnavailableException {
+        ClaimEntry entry = currentEntry(version);
+        if (entry == null || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
+            return;
+        }
+        Instant now = clock.instant();
+        boolean expired = !now.isBefore(entry.claimWindow().end());
+        if (expired && (entry.entryState() == ActivityEntryState.OPEN || version.reservationVersion() == 1)) {
+            zeroQuota.forget(version);
+            return;
+        }
+        String server = versions.serverId();
+        if (entry.redisServerId() == null && entry.entryState() == ActivityEntryState.REBUILDING) {
+            activities.bindRedisServer(version, server);
+            entry = currentEntry(version);
+            if (entry == null || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
+                return;
+            }
+        }
+        if (!server.equals(entry.redisServerId())) {
+            invalidateContinuity(version);
+            return;
+        }
+        State state = versions.readState(version);
+        if (entry.entryState() == ActivityEntryState.OPEN) {
+            finishOpening(version, entry, server, state);
+        } else if (entry.prepareAuthorized()) {
+            resumePreparation(version, entry, server, state, expired);
+        } else if (state == State.ABSENT) {
+            prepareNewVersion(version, entry, server, expired);
+        } else {
+            // 另一恢复线程可能已提交授权和 Redis 准备，先核实持久状态。
+            ClaimEntry confirmed = currentEntry(version);
+            if (confirmed != null && !confirmed.prepareAuthorized()) {
+                invalidateContinuity(version);
+            }
+        }
+    }
+
+    /**
+     * 核对已授权版本。一次可信查无给在途准备或回执丢失留出复查机会。
+     * @param version 已授权准备的版本
+     * @param entry 主库同版入口
+     * @param server 该版的实例基线
+     * @param state 当前 Redis 状态
+     * @param expired 领取已经截止时为真
+     * @throws ResultUnavailableException 无法确认开放、启用或暂停
+     */
+    private void resumePreparation(ActivityVersion version, ClaimEntry entry, String server, State state,
+            boolean expired) throws ResultUnavailableException {
+        if (state == State.ABSENT) {
+            if (version.equals(absent.put(version.activityId(), version))) {
+                invalidateContinuity(version);
+            }
+            return;
+        }
+        absent.remove(version.activityId(), version);
+        if (state == State.READY) {
+            if (!expired) {
+                openReady(version, entry, server, entry.prepareQuota());
+            }
+        } else if (state == State.ENABLED) {
+            ClaimEntry confirmed = currentEntry(version);
+            if (confirmed != null && confirmed.entryState() == ActivityEntryState.REBUILDING) {
+                invalidateContinuity(version);
+            }
+        } else if (state == State.PAUSED) {
+            pauseForInspection(version);
+        } else {
+            invalidateContinuity(version);
+        }
+    }
+
+    /**
+     * 排清后从同一快照核实库存，分步清理旧版，再由条件更新授予唯一一次 Redis 准备权限。
+     * @param version 尚未授权准备的目标版
+     * @param entry 主库目标窗口与基线
+     * @param server 目标实例
+     * @param expired 领取已经截止时为真
+     * @throws ResultUnavailableException 无法确认旧版回收或新版本准备
+     */
+    private void prepareNewVersion(ActivityVersion version, ClaimEntry entry, String server, boolean expired)
+            throws ResultUnavailableException {
+        Long remaining = remainingAfterDrain(version, server);
+        if (remaining == null) {
+            return;
+        }
+        if (version.reservationVersion() > 1 && !cleanRetired(version, server)) {
+            return;
+        }
+        if (expired || activities.authorizeRedisPrepare(version, server, remaining) == 0) {
+            return;
+        }
+        if (versions.prepareIfAbsent(version, server, remaining, entry.claimWindow())) {
+            openReady(version, entry, server, remaining);
+        } else {
+            invalidateContinuity(version);
+        }
+    }
+
+    /**
+     * 用主库同一快照核对活动版本、较早待处理记录、桶数及库存守恒。
+     * @param version 当前正在重建的目标版
+     * @param server 目标版实例基线
+     * @return 排清并核实后的总余量，前提仍待核实时为 null
+     */
+    private Long remainingAfterDrain(ActivityVersion version, String server) {
+        return reads.execute(status -> {
+            ClaimEntry current = currentEntry(version);
+            if (current == null || current.entryState() != ActivityEntryState.REBUILDING || current.prepareAuthorized()
+                    || !server.equals(current.redisServerId())
+                    || requests.countPendingBeforeVersion(version.activityId(), version.reservationVersion()) != 0) {
+                return null;
+            }
+            var configuration = activities.findById(version.activityId()).orElseThrow().configuration();
+            var stock = activities.readRecoveryStock(version.activityId());
+            if (stock.buckets() != configuration.bucketCount() || stock.available() > configuration.totalQuantity()
+                    || stock.granted() != configuration.totalQuantity() - stock.available()) {
+                LOGGER.atError().addKeyValue("version", version).addKeyValue("stock", stock)
+                        .addKeyValue("issued", configuration.totalQuantity()).log("主库库存核对不一致，暂缓恢复活动");
+                return null;
+            }
+            return stock.available();
+        });
+    }
+
+    /**
+     * Redis 先阻止旧写入，再清理一页已有旧数据。命令结果未知时保留上一游标重做。
+     * @param version 主库已排清的目标版
+     * @param server 目标实例
+     * @return 所有较早版本的数据均已清理时为真
+     * @throws ResultUnavailableException Redis 封版或清理结果没有确认
+     */
+    private boolean cleanRetired(ActivityVersion version, String server) throws ResultUnavailableException {
+        if (!versions.fenceBefore(version, server)) {
+            return false;
+        }
+        CleanupProgress previous = cleanup.get(version.activityId());
+        String from = previous != null && previous.version().equals(version) && server.equals(previous.server())
+                ? previous.cursor()
+                : "H:0";
+        String next = versions.cleanBefore(version, server, from);
+        if ("DONE".equals(next)) {
+            cleanup.remove(version.activityId());
+            return true;
+        }
+        cleanup.put(version.activityId(), new CleanupProgress(version, server, next));
+        return false;
+    }
+
+    /**
+     * 校验窗口后尝试主库开放。更新失败或回执未知由后续新读确认，Redis 只接收已证实开放的授权。
+     * @param version Redis 已就绪的版本
+     * @param entry 活动固定领取窗口
+     * @param server 可信实例基线
+     * @param quota 主库已经授权写入的初始名额
+     * @throws ResultUnavailableException 未确认 Redis 启用结果
+     */
+    private void openReady(ActivityVersion version, ClaimEntry entry, String server, long quota)
+            throws ResultUnavailableException {
+        Instant now = clock.instant();
+        if (now.isBefore(entry.claimWindow().start()) || !now.isBefore(entry.claimWindow().end())) {
+            return;
+        }
+        if (!versions.matchesPreparation(version, server, quota, entry.claimWindow())) {
+            invalidateContinuity(version);
+            return;
+        }
+        activities.openPreparedVersion(version, server);
+        ClaimEntry confirmed = currentEntry(version);
+        if (confirmed != null && confirmed.entryState() == ActivityEntryState.OPEN
+                && server.equals(confirmed.redisServerId())) {
+            finishOpening(version, confirmed, server, versions.readState(version));
+        }
+    }
+
+    /**
+     * 按同版开放事实补启用。状态已启用时直接保留当前余额与占用。
+     * @param version 主库已开放的活动版本
+     * @param entry 最近一次确认的主库开放记录
+     * @param server 此版本的可信实例
+     * @param state 同版 Redis 当前状态
+     * @throws ResultUnavailableException 无法确认启用或暂停
+     */
+    private void finishOpening(ActivityVersion version, ClaimEntry entry, String server, State state)
+            throws ResultUnavailableException {
+        if (!clock.instant().isBefore(entry.claimWindow().end()) || state == State.ENABLED) {
+            return;
+        }
+        if (state == State.READY && entry.prepareAuthorized()
+                && versions.matchesPreparation(version, server, entry.prepareQuota(), entry.claimWindow())
+                && versions.enableIfReady(version, server)) {
+            return;
+        }
+        if (state == State.PAUSED || versions.readState(version) == State.PAUSED) {
+            pauseForInspection(version);
+        } else {
+            invalidateContinuity(version);
+        }
+    }
+
+    /**
+     * 以主库当前版本判断迟到的恢复线程是否还有推进资格。
+     * @param version 尝试推进的版本
+     * @return 原版本仍是当前时的主库入口信息，否则为 null
+     */
+    private ClaimEntry currentEntry(ActivityVersion version) {
+        return activities.findClaimEntry(version.activityId())
+                .filter(entry -> entry.reservationVersion() == version.reservationVersion()).orElse(null);
+    }
+
+    /**
+     * 一个进程已经确认的旧数据分页位置。重启后从头扫描，删除操作按原归属幂等。
+     * @param version 目标活动版本
+     * @param server 扫描的实际 Redis 实例
+     * @param cursor 下一次扫描的位置
+     */
+    private record CleanupProgress(ActivityVersion version, String server, String cursor) {
     }
 }

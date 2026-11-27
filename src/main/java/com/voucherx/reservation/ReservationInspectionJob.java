@@ -8,7 +8,7 @@ import java.time.Instant;
 public interface ReservationInspectionJob {
 
     /**
-     * 分批读取到期条目并核对申请归属。查无时尝试按原版关闭，不能确认主库时保留原占用。已封住的旧版无法新建关闭记录。
+     * 分批取得同次 Lua 核实的到期占用和实例基线，再核对主库原号。主库查无时尝试按原版和可信基线关闭；未确认时保留原占用。
      *
      * @param now 本轮巡检到期截止时刻
      * @param limit 本轮最多检查的原占用数，须为正数

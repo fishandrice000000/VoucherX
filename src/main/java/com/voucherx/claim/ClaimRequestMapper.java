@@ -56,7 +56,7 @@ public interface ClaimRequestMapper {
      *
      * @param reservation 同一活动版本下经巡检核实的原占用
      */
-    void insertClosed(ClaimReservation reservation);
+    void insertClosed(@Param("reservation") ClaimReservation reservation);
 
     /**
      * 仅将仍待处理的行置为成功并记录完成时间、清除下次补发时间，未命中时发券服务回滚本次扣桶和建券。
@@ -99,7 +99,7 @@ public interface ClaimRequestMapper {
      * @param targetVersion 已递增并封住旧受理的版本
      * @return 该活动所有较早版本的待处理总数
      */
-    long countPendingBeforeVersion(long activityId, long targetVersion);
+    long countPendingBeforeVersion(@Param("activityId") long activityId, @Param("targetVersion") long targetVersion);
 
     /**
      * 从同一主库一致性视图读累计新受理与累计完成数，调速任务取两者之差得到积压。

@@ -16,10 +16,17 @@ public interface ActivityEntryService {
     void pauseForInspection(ActivityVersion version) throws ResultUnavailableException;
 
     /**
-     * 核对活动桶余额和在途预占，区别待发、已发待清和无法解释的差异。需换版时以同一事务递增版本并置为重建中，封住旧版登记。
+     * 按原版持久撤销 Redis 基线并暂停，接续原号时需要重新核实证据。
+     * @param version 连续性已经存疑的活动版本
+     * @throws ResultUnavailableException 未能确认暂停结果
+     */
+    void invalidateContinuity(ActivityVersion version) throws ResultUnavailableException;
+
+    /**
+     * Redis 可访问且主库仍为同版暂停时，条件递增版本并置为重建中，封住原版登记。后续轮次排清旧申请并核实主库余量。
      *
      * @param version 由恢复任务按活动合并得到的待核查版本
-     * @throws ResultUnavailableException 余额、归属或换版提交结果无法确认
+     * @throws ResultUnavailableException Redis 不可访问或换版提交结果无法确认
      */
     void review(ActivityVersion version) throws ResultUnavailableException;
 

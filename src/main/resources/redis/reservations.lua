@@ -8,10 +8,20 @@ end
 local active = prefix .. 'active-claims:' .. server
 local ledger = prefix .. 'reservation-ledger:' .. server
 local directory = prefix .. 'versions-with-holds:' .. server
-local pointer = prefix .. 'activity:' .. activity .. ':current'
+local activityKey = prefix .. 'activity:' .. activity
+local pointer = activityKey .. ':current'
+local floorKey = activityKey .. ':min-version'
+local clearedKey = activityKey .. ':cleared-before'
 local function typeIs(key, expected)
     local kind = redis.call('TYPE', key).ok
     return kind == expected or kind == 'none'
+end
+local function positiveLong(value)
+    return value and string.match(value, '^[1-9]%d*$')
+        and (#value < 19 or (#value == 19 and value <= '9223372036854775807'))
+end
+local function older(left, right)
+    return #left < #right or (#left == #right and left < right)
 end
 local function keys(id, v)
     local base = prefix .. 'activity:' .. id .. ':' .. v
@@ -22,7 +32,20 @@ local function globalValid()
         return false
     end
     local e, count = unpack(redis.call('HMGET', ledger, 'server', 'count'))
-    return e == server and tonumber(count) == redis.call('HLEN', active)
+    return e == server and count == tostring(redis.call('HLEN', active))
+end
+local function requestId(value)
+    return #value == 36 and string.match(value,
+        '^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$')
+end
+local function validMember(id, v, member)
+    local user, request = string.match(member, '^([1-9][0-9]*):([0-9a-f%-]+)$')
+    if not positiveLong(user) or not requestId(request) then
+        return false
+    end
+    local _, owners = keys(id, v)
+    return redis.call('HGET', owners, user) == request
+        and redis.call('HGET', active, request) == id .. ':' .. v .. ':' .. user
 end
 local function versionState(id, v)
     local meta, holders, due, claimed = keys(id, v)
@@ -35,14 +58,17 @@ local function versionState(id, v)
     if not state and redis.call('EXISTS', meta, holders, due, claimed) == 0 then
         return 'ABSENT'
     end
+    local revision = redis.call('HGET', meta, 'hold-revision')
     if e ~= server or not globalValid()
+            or (revision and revision ~= '0' and (not positiveLong(revision) or revision == '9223372036854775807'))
             or (state ~= 'READY' and state ~= 'ENABLED' and state ~= 'PAUSED')
             or not quota or not string.match(quota, '^%d+$')
             or #quota > 19 or (#quota == 19 and quota > '9223372036854775807')
             or (#quota > 1 and string.sub(quota, 1, 1) == '0')
             or not startAt or not endAt or #startAt ~= 26 or #endAt ~= 26 or startAt >= endAt
-            or tonumber(claimedCount) ~= redis.call('SCARD', claimed)
-            or tonumber(count) ~= redis.call('HLEN', holders) or tonumber(count) ~= redis.call('ZCARD', due)
+            or claimedCount ~= tostring(redis.call('SCARD', claimed))
+            or count ~= tostring(redis.call('HLEN', holders)) or count ~= tostring(redis.call('ZCARD', due))
+            or (state == 'READY' and (count ~= '0' or claimedCount ~= '0'))
             or (redis.call('SISMEMBER', directory, id .. ':' .. v) == 1) ~= (tonumber(count) > 0) then
         return 'UNTRUSTED'
     end
@@ -51,10 +77,14 @@ end
 if op == 'server' then
     return server or 'UNTRUSTED'
 end
-if not server or not typeIs(pointer, 'string') then
+if not typeIs(pointer, 'string') or not typeIs(floorKey, 'string') then
     return 'UNTRUSTED'
 end
 local current = redis.call('GET', pointer)
+local floor = redis.call('GET', floorKey)
+if (current and not positiveLong(current)) or (floor and not positiveLong(floor)) then
+    return 'UNTRUSTED'
+end
 -- Bind the request to the MySQL authorization on the Redis instance that actually executes it.
 if (op == 'find' or op == 'reserve') and server ~= ARGV[6] then
     return 'UNTRUSTED'
@@ -62,16 +92,100 @@ end
 if not version then
     return 'ABSENT'
 end
+if op == 'directory' then
+    if not typeIs(directory, 'set') then
+        return 'UNTRUSTED'
+    end
+    local page = redis.call('SSCAN', directory, ARGV[4], 'COUNT', ARGV[5])
+    return page[1] .. '|' .. table.concat(page[2], '|')
+end
+if op == 'fence' then
+    if server ~= ARGV[4] or (floor and older(version, floor)) or (current and older(version, current)) then
+        return 'UNTRUSTED'
+    end
+    redis.call('SET', floorKey, version)
+    return 'FENCED'
+end
+if op == 'cleanup' then
+    if server ~= ARGV[4] or floor ~= version or not typeIs(clearedKey, 'string')
+            or (redis.call('EXISTS', ledger, active, directory) > 0 and not globalValid()) then
+        return 'UNTRUSTED'
+    end
+    if redis.call('GET', clearedKey) == version then
+        return 'DONE|0'
+    end
+    local kind, cursor = string.match(ARGV[5], '^([HS]):(%d+)$')
+    local batch, malformed = ARGV[6], 0
+    if kind == 'H' then
+        local page = redis.call('HSCAN', active, cursor, 'COUNT', batch)
+        for i = 1, #page[2], 2 do
+            local request, tuple = page[2][i], page[2][i + 1]
+            local a, v, u = string.match(tuple, '^(%d+):(%d+):(%d+)$')
+            if not positiveLong(a) or not positiveLong(v) or not positiveLong(u) or not requestId(request) then
+                malformed = malformed + 1
+            elseif a == activity and older(v, version) and redis.call('HGET', active, request) == tuple then
+                if redis.call('HDEL', active, request) == 1 then
+                    redis.call('HINCRBY', ledger, 'count', -1)
+                end
+            end
+        end
+        local next = page[1] == '0' and 'S:0' or ('H:' .. page[1])
+        return next .. '|' .. malformed
+    end
+    if kind ~= 'S' then
+        return 'UNTRUSTED'
+    end
+    local page = redis.call('SSCAN', directory, cursor, 'COUNT', batch)
+    for _, entry in ipairs(page[2]) do
+        local a, v = string.match(entry, '^(%d+):(%d+)$')
+        if not positiveLong(a) or not positiveLong(v) then
+            malformed = malformed + 1
+        elseif a == activity and older(v, version) then
+            redis.call('UNLINK', keys(activity, v))
+            redis.call('SREM', directory, entry)
+        end
+    end
+    if current and older(current, version) then
+        redis.call('UNLINK', keys(activity, current))
+    end
+    if page[1] == '0' then
+        redis.call('SET', clearedKey, version)
+        return 'DONE|' .. malformed
+    end
+    return 'S:' .. page[1] .. '|' .. malformed
+end
+if floor and older(version, floor) then
+    if op == 'due' or op == 'settle' or op == 'postpone' then
+        return 'ABSENT'
+    end
+    return 'UNTRUSTED'
+end
 local meta, holders, due, claimed = keys(activity, version)
 local state = versionState(activity, version)
+if op == 'due' then
+    if state == 'ABSENT' and redis.call('SISMEMBER', directory, activity .. ':' .. version) == 0 then
+        return 'ABSENT'
+    end
+    if current ~= version or (state ~= 'ENABLED' and state ~= 'PAUSED') then
+        return 'UNTRUSTED'
+    end
+    local members = redis.call('ZRANGEBYSCORE', due, '-inf', ARGV[4], 'LIMIT', 0, ARGV[5])
+    for _, member in ipairs(members) do
+        if not validMember(activity, version, member) then
+            return 'UNTRUSTED'
+        end
+    end
+    return server .. '|' .. table.concat(members, '|')
+end
 if op == 'prepare' then
-    if server ~= ARGV[4] or (current and current ~= version) then
+    if server ~= ARGV[4] or (current and older(version, current))
+            or (version ~= '1' and (floor ~= version or redis.call('GET', clearedKey) ~= version)) then
         return 'UNTRUSTED'
     end
     if state ~= 'ABSENT' then
-        return state
+        return current == version and state or 'UNTRUSTED'
     end
-    if current or not typeIs(ledger, 'hash') or not typeIs(active, 'hash') or not typeIs(directory, 'set') then
+    if current == version or not typeIs(ledger, 'hash') or not typeIs(active, 'hash') or not typeIs(directory, 'set') then
         return 'UNTRUSTED'
     end
     if redis.call('EXISTS', ledger, active, directory) == 0 then
@@ -85,8 +199,11 @@ if op == 'prepare' then
     return 'READY'
 end
 if current ~= version then
-    if not current and state == 'ABSENT' then
+    if state == 'ABSENT' and (not current or older(current, version)) then
         return 'ABSENT'
+    end
+    if op == 'settle' or op == 'postpone' then
+        return 'NOT_FOUND'
     end
     return 'UNTRUSTED'
 end
@@ -103,16 +220,65 @@ end
 if state == 'ABSENT' or state == 'UNTRUSTED' then
     return 'UNTRUSTED'
 end
+if op == 'check-ready' then
+    if server ~= ARGV[4] then
+        return 'UNTRUSTED'
+    end
+    if state == 'READY' then
+        local quota, startAt, endAt = unpack(redis.call('HMGET', meta, 'quota', 'start', 'end'))
+        return quota == ARGV[5] and startAt == ARGV[6] and endAt == ARGV[7] and 'READY' or 'UNTRUSTED'
+    end
+    return state
+end
 if op == 'enable' then
-    if state == 'READY' and server == ARGV[4] then
+    if server ~= ARGV[4] then
+        return 'UNTRUSTED'
+    end
+    if state == 'READY' then
         redis.call('HSET', meta, 'state', 'ENABLED')
         return 'ENABLED'
     end
     return state
 end
+if op == 'zero' then
+    if server ~= ARGV[4] or state ~= 'ENABLED' then
+        return 'UNTRUSTED'
+    end
+    if redis.call('HGET', meta, 'quota') ~= '0' then
+        return 'RETRY'
+    end
+    local redisTime = redis.call('TIME')
+    local millis = tonumber(redisTime[1]) * 1000 + math.floor(tonumber(redisTime[2]) / 1000)
+    if redis.call('ZCOUNT', due, '-inf', millis) > 0 then
+        return 'RETRY'
+    end
+    local revision = redis.call('HGET', meta, 'hold-revision') or '0'
+    if ARGV[7] ~= '' and ARGV[7] ~= revision then
+        return 'RETRY'
+    end
+    local first, size = tonumber(ARGV[5]), tonumber(ARGV[6])
+    local members = redis.call('ZRANGE', due, first, first + size - 1)
+    for _, member in ipairs(members) do
+        if not validMember(activity, version, member) then
+            return 'UNTRUSTED'
+        end
+    end
+    return revision .. '|' .. tostring(redis.call('ZCARD', due)) .. '|' .. table.concat(members, '|')
+end
 local user, request = ARGV[4], ARGV[5]
 local tuple = activity .. ':' .. version .. ':' .. user
 local member = user .. ':' .. request
+if op == 'postpone' then
+    local scheduled = redis.call('ZSCORE', due, member)
+    if server ~= ARGV[6] or not scheduled or not validMember(activity, version, member) then
+        return 'NOT_FOUND'
+    end
+    if tonumber(ARGV[7]) > tonumber(scheduled) then
+        redis.call('ZADD', due, 'XX', ARGV[7], member)
+        redis.call('HINCRBY', meta, 'hold-revision', 1)
+    end
+    return 'POSTPONED'
+end
 local mapped = redis.call('HGET', active, request)
 local owner = redis.call('HGET', holders, user)
 if mapped then
@@ -169,6 +335,7 @@ if op == 'settle' then
     redis.call('HDEL', holders, user)
     redis.call('HDEL', active, request)
     redis.call('ZREM', due, member)
+    redis.call('HINCRBY', meta, 'hold-revision', 1)
     redis.call('HINCRBY', ledger, 'count', -1)
     if redis.call('HINCRBY', meta, 'count', -1) == 0 then
         redis.call('SREM', directory, activity .. ':' .. version)
@@ -219,5 +386,6 @@ redis.call('HINCRBY', meta, 'count', 1)
 redis.call('HINCRBY', ledger, 'count', 1)
 redis.call('HSET', ledger, 'credit', credit - 1000, 'last', effectiveNow)
 redis.call('ZADD', due, now + delay, member)
+redis.call('HINCRBY', meta, 'hold-revision', 1)
 redis.call('SADD', directory, activity .. ':' .. version)
 return 'NEW:' .. version

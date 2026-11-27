@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
+import com.voucherx.activity.ActivityEntryRecoveryJob;
 import com.voucherx.activity.ActivityEntryState;
 import com.voucherx.activity.ActivityVersion;
 import com.voucherx.activity.CouponActivityMapper;
@@ -35,6 +36,8 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
     private final RedisReservationStore reservations;
     /** 从主库读取活动当前入口和 Redis 实例基线。 */
     private final CouponActivityMapper activities;
+    /** 合并可信 Redis 零名额拒绝，供活动后台核查。 */
+    private final ActivityEntryRecoveryJob recovery;
     /** 已确认受理后的首投入口。 */
     private final CouponGrantProducer producer;
     /** 积压保护的最新样本。 */
@@ -50,18 +53,21 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      * @param registration 主库受理服务
      * @param reservations Redis 操作
      * @param activities 主库活动入口查询
+     * @param recovery 活动级恢复任务
      * @param producer 首投服务
      * @param admission 积压保护
      * @param clock 服务时钟
      * @param metrics 入口计数
      */
     DefaultClaimSubmissionService(ClaimQueryService queries, ClaimRegistrationService registration,
-            RedisReservationStore reservations, CouponActivityMapper activities, CouponGrantProducer producer,
+            RedisReservationStore reservations, CouponActivityMapper activities, ActivityEntryRecoveryJob recovery,
+            CouponGrantProducer producer,
             ClaimRateControlJob admission, Clock clock, ClaimPipelineMetrics metrics) {
         this.queries = queries;
         this.registration = registration;
         this.reservations = reservations;
         this.activities = activities;
+        this.recovery = recovery;
         this.producer = producer;
         this.admission = admission;
         this.clock = clock;
@@ -120,7 +126,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
             }
             case ClaimReservationResult.OtherRequestInProgress other ->
                 new ClaimSubmissionResult.OtherRequestInProgress(other.existingRequestId());
-            case ClaimReservationResult.Problem problem -> reject(problem);
+            case ClaimReservationResult.Problem problem -> reject(version, problem);
         };
     }
 
@@ -181,10 +187,11 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
 
     /**
      * 将 Redis 的拒绝映射为入口结果并记录本地计数。
+     * @param version 本次操作的入口版本
      * @param problem Redis 操作的结果
      * @return 面向入口的结果
      */
-    private ClaimSubmissionResult.Problem reject(ClaimReservationResult.Problem problem) {
+    private ClaimSubmissionResult.Problem reject(ActivityVersion version, ClaimReservationResult.Problem problem) {
         return switch (problem) {
             case OVERLOADED -> {
                 metrics.recordClaim(ClaimEvent.OVERLOAD_REJECTION);
@@ -192,6 +199,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
             }
             case NO_QUOTA_AVAILABLE -> {
                 metrics.recordClaim(ClaimEvent.NO_QUOTA);
+                recovery.observeZeroQuota(version);
                 yield ClaimSubmissionResult.Problem.NO_QUOTA_AVAILABLE;
             }
             case BREAKER_OPEN -> {

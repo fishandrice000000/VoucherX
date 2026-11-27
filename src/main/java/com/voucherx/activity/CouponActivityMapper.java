@@ -28,6 +28,40 @@ public interface CouponActivityMapper {
     int bindRedisServer(@Param("version") ActivityVersion version, @Param("serverId") String serverId);
 
     /**
+     * 仅让一个恢复调用获得向 Redis 发出准备命令的资格。此标记在发命令前提交。
+     * @param version 正在重建的目标版
+     * @param serverId 目标版已绑定的实例基线
+     * @param quota 同一主库视图核实的初始名额
+     * @return 首次获得准备授权时为一
+     */
+    int authorizeRedisPrepare(@Param("version") ActivityVersion version, @Param("serverId") String serverId,
+            @Param("quota") long quota);
+
+    /**
+     * 只在 MySQL 当前时间位于领取窗口、且目标版和准备基线仍一致时开放入口。
+     * @param version 已核实 Redis 就绪的目标版
+     * @param serverId Redis 就绪数据对应的实例
+     * @return 成功开放一行时为一
+     */
+    int openPreparedVersion(@Param("version") ActivityVersion version, @Param("serverId") String serverId);
+
+    /**
+     * 在调用方的同一个主库快照中读取库存桶数量、余额以及该活动累计发券数。
+     * @param activityId 正在核查的活动
+     * @return 该活动同一快照中的数量
+     */
+    RecoveryStock readRecoveryStock(@Param("activityId") long activityId);
+
+    /**
+     * 活动库存与已发券的同一主库观察结果。
+     * @param buckets 存在的库存桶数
+     * @param available 全部桶余额之和
+     * @param granted 累计已发数，包含已经核销的券
+     */
+    record RecoveryStock(int buckets, long available, long granted) {
+    }
+
+    /**
      * 暂停仍为目标版本的主库受理，已有发券结果不受影响。
      * @param version 已有停放依据的活动版本
      * @return 活动状态实际变化时为一
@@ -122,8 +156,16 @@ public interface CouponActivityMapper {
      * @param entryState 当前版本的主库受理状态
      * @param redisServerId 当前版本的 Redis 实例基线，为空表示无可信基线
      * @param claimWindow 首次登记所需的活动领取时段
+     * @param prepareQuota 主库授权写入的初始名额，为空表示尚未授予准备资格
      */
     record ClaimEntry(long reservationVersion, ActivityEntryState entryState, String redisServerId,
-            TimeWindow claimWindow) {
+            TimeWindow claimWindow, Long prepareQuota) {
+        /**
+         * 判断是否已持久授权准备。
+         * @return 初始名额已有持久记录时为真，零也属于授权
+         */
+        boolean prepareAuthorized() {
+            return prepareQuota != null;
+        }
     }
 }

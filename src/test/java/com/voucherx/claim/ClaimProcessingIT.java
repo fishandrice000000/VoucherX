@@ -156,7 +156,7 @@ final class ClaimProcessingIT {
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         assertThat(jdbc.queryForList(
                 "SELECT version FROM flyway_schema_history WHERE success = TRUE ORDER BY installed_rank",
-                String.class)).containsExactly("1", "2", "3", "4");
+                String.class)).containsExactly("1", "2", "3", "4", "5");
         var configuration = new ActivityConfiguration("升级前活动", 500, 10, 3,
                 new TimeWindow(WINDOW_START, WINDOW_END), new TimeWindow(WINDOW_START, WINDOW_END));
         assertThat(publications.publish(new PublishActivityCommand(MERCHANT, "P1", configuration, ARRIVED_AT)))
@@ -397,6 +397,128 @@ final class ClaimProcessingIT {
         assertThat(accept(rolledBack, ARRIVED_AT)).isEqualTo(Problem.OUTCOME_UNKNOWN);
         assertThat(queries.findForUser(101, rolledBack.requestId())).isEmpty();
         assertThat(accept(rolledBack, ARRIVED_AT)).isEqualTo(registered(rolledBack, true));
+    }
+
+    /**
+     * 使真实 MySQL 接受、回滚或关闭分别先持有同号唯一键，核对每次只留下一个首行。
+     * @throws Exception 竞争同步点或独立连接无法读取事实
+     */
+    @Test
+    void closesOrAcceptsExactlyOneFirstRowAcrossBothCommitOrdersAndRollback() throws Exception {
+        for (boolean rollbackFirstAcceptance : List.of(false, true)) {
+            long activityId = publishOpen(2, 1, WINDOW_END);
+            ClaimReservation request = reservation(activityId, 100);
+            try (var workers = Executors.newVirtualThreadPerTaskExecutor();
+                    Connection holder = independentConnection()) {
+                holder.setAutoCommit(false);
+                try (var statement = holder.prepareStatement("""
+                        INSERT INTO claim_request
+                        (request_id, activity_id, user_id, reservation_version, status,
+                         arrived_at, accepted_at, next_retry_at)
+                        VALUES (UNHEX(?), ?, 100, 1, 'PENDING', 1, 2, 3)
+                        """)) {
+                    statement.setString(1, request.requestId().toString().replace("-", ""));
+                    statement.setLong(2, activityId);
+                    assertThat(statement.executeUpdate()).isEqualTo(1);
+                }
+                var closing = workers.submit(() -> registration.closeIfAbsent(request, REDIS_SERVER_ID));
+                awaitStatement("insert into claim_request", "closed");
+                assertThat(closing.isDone()).isFalse();
+                if (rollbackFirstAcceptance) {
+                    holder.rollback();
+                } else {
+                    holder.commit();
+                }
+                ClaimRequest result = closing.get(8, TimeUnit.SECONDS).orElseThrow();
+                assertThat(result.status())
+                        .isEqualTo(rollbackFirstAcceptance ? ClaimStatus.CLOSED : ClaimStatus.PENDING);
+                assertThat(requests.findById(request.requestId())).contains(result);
+            }
+        }
+
+        long activityId = publishOpen(2, 1, WINDOW_END);
+        ClaimReservation request = reservation(activityId, 101);
+        CountDownLatch hasClosed = new CountDownLatch(1);
+        CountDownLatch commit = new CountDownLatch(1);
+        probe.on(ClaimRequestMapper.class, "insertClosed", operation -> {
+            Object result = operation.proceed();
+            hasClosed.countDown();
+            assertThat(commit.await(8, TimeUnit.SECONDS)).isTrue();
+            return result;
+        });
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var closing = workers.submit(() -> registration.closeIfAbsent(request, REDIS_SERVER_ID));
+            assertThat(hasClosed.await(5, TimeUnit.SECONDS)).isTrue();
+            var accepting = workers.submit(() -> accept(request, ARRIVED_AT));
+            try {
+                awaitStatement("insert into claim_request", "pending");
+                assertThat(accepting.isDone()).isFalse();
+            } finally {
+                commit.countDown();
+            }
+            assertThat(closing.get(8, TimeUnit.SECONDS).orElseThrow().status()).isEqualTo(ClaimStatus.CLOSED);
+            assertThat(accepting.get(8, TimeUnit.SECONDS)).isEqualTo(new Registered(
+                    new ClaimDetails(request.requestId(), activityId, ClaimStatus.CLOSED, null, null), false));
+        }
+    }
+
+    /**
+     * 撤销基线先提交时拒绝迟到关闭；可信暂停下已经提交的关闭结果在撤销和换版后仍能查回。
+     * @throws Exception 无法读取两种次序下的主库事实
+     */
+    @Test
+    void usesCommittedBaselineAndKeepsEarlierClosedResult() throws Exception {
+        long activity = publishOpen(4, 1, Instant.parse("2026-02-01T00:00:00Z"));
+        ClaimReservation closed = reservation(activity, 100);
+        ClaimReservation late = reservation(activity, 101);
+        jdbc.update("UPDATE coupon_activity SET entry_state = 'PAUSED_FOR_INSPECTION' WHERE id = ?", activity);
+        ClaimRequest first = registration.closeIfAbsent(closed, REDIS_SERVER_ID).orElseThrow();
+        assertThat(first.status()).isEqualTo(ClaimStatus.CLOSED);
+        assertThat(first.arrivedAt()).isNull();
+        assertThat(first.acceptedAt()).isNull();
+        assertThat(first.nextRetryAt()).isNull();
+        assertThat(first.completedAt()).isNotNull();
+
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor(); Connection holder = independentConnection()) {
+            holder.setAutoCommit(false);
+            try (var statement = holder
+                    .prepareStatement("UPDATE coupon_activity SET redis_server_id = NULL WHERE id = ?")) {
+                statement.setLong(1, activity);
+                assertThat(statement.executeUpdate()).isEqualTo(1);
+            }
+            var closing = workers.submit(() -> registration.closeIfAbsent(late, REDIS_SERVER_ID));
+            awaitStatement("coupon_activity", "for share");
+            holder.commit();
+            assertThat(closing.get(8, TimeUnit.SECONDS)).isEmpty();
+        }
+        assertThat(requests.findById(late.requestId())).isEmpty();
+        jdbc.update("UPDATE coupon_activity SET reservation_version = 2, entry_state = 'REBUILDING' WHERE id = ?",
+                activity);
+        assertThat(registration.closeIfAbsent(closed, REDIS_SERVER_ID)).contains(first);
+        assertThat(registration.closeIfAbsent(late, REDIS_SERVER_ID)).isEmpty();
+    }
+
+    /**
+     * 关闭实际提交或回滚后均可能丢失确认，后续复查才给出最终事实。
+     * @throws Exception 在恢复后未能查实关闭
+     */
+    @Test
+    void verifiesBothActualCloseOutcomesAfterCommitReplyIsLost() throws Exception {
+        long activity = publishOpen(2, 1, WINDOW_END);
+        ClaimReservation committed = reservation(activity, 100);
+        ClaimReservation rolledBack = reservation(activity, 101);
+        dataSource.faultOnNextTransaction(Fault.COMMITTED_WITHOUT_ACK);
+        assertThatThrownBy(() -> registration.closeIfAbsent(committed, REDIS_SERVER_ID))
+                .isInstanceOf(ResultUnavailableException.class);
+        assertThat(registration.closeIfAbsent(committed, REDIS_SERVER_ID).orElseThrow().status())
+                .isEqualTo(ClaimStatus.CLOSED);
+
+        dataSource.faultOnNextTransaction(Fault.ROLLED_BACK_WITHOUT_ACK);
+        assertThatThrownBy(() -> registration.closeIfAbsent(rolledBack, REDIS_SERVER_ID))
+                .isInstanceOf(ResultUnavailableException.class);
+        assertThat(requests.findById(rolledBack.requestId())).isEmpty();
+        assertThat(registration.closeIfAbsent(rolledBack, REDIS_SERVER_ID).orElseThrow().status())
+                .isEqualTo(ClaimStatus.CLOSED);
     }
 
     /**

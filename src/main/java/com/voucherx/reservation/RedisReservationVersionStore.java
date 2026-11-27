@@ -49,6 +49,37 @@ public interface RedisReservationVersionStore {
     boolean pauseIfCurrent(ActivityVersion version) throws ResultUnavailableException;
 
     /**
+     * 依据主库已经提交的目标版阻止 Redis 接受更早版本的新占用、初始化和启用。
+     * @param version 主库正在重建的版本
+     * @param serverId 当前目标版的可信实例
+     * @return 对应版本已在 Redis 封住更早版本时为真
+     * @throws ResultUnavailableException 未确认封版
+     */
+    boolean fenceBefore(ActivityVersion version, String serverId) throws ResultUnavailableException;
+
+    /**
+     * 在旧申请排清后，推进一页旧全局映射或已封版本目录的清理。只移除精确命中的旧数据。
+     * @param version 主库已排清的目标版
+     * @param serverId 目标版对应的 Redis 实例
+     * @param cursor 上一页给出的游标，初始为 H:0
+     * @return 下一步游标，DONE 表示旧数据已清理
+     * @throws ResultUnavailableException 无法核实清理或全局映射计数
+     */
+    String cleanBefore(ActivityVersion version, String serverId, String cursor) throws ResultUnavailableException;
+
+    /**
+     * 核对尚未启用的版本数据是否符合主库准备授权。若另一个恢复调用已经启用，保留其运行数据。
+     * @param version 已获准备授权的目标版
+     * @param serverId 目标版的 Redis 基线
+     * @param available 主库授权的初始名额
+     * @param window 主库固定的领取窗口
+     * @return 已就绪且与授权一致，或同版已启用时为真
+     * @throws ResultUnavailableException 未能核实 Redis 数据
+     */
+    boolean matchesPreparation(ActivityVersion version, String serverId, long available, TimeWindow window)
+            throws ResultUnavailableException;
+
+    /**
      * 调用方确认主库同版开放后，仅对同版就绪数据启用新预占。重复启用保留名额与占用。
      *
      * @param version 已核实主库开放的目标版本

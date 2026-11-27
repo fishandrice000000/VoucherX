@@ -20,13 +20,15 @@ public interface ClaimRegistrationService {
     Acceptance accept(SubmitClaimCommand command, ClaimReservation reservation, String redisServerId);
 
     /**
-     * 巡检在同一活动版本上尝试插入永久关闭行，遇到重复键后在新事务读取胜者。调用方须核对返回行的完整归属，才可结清原预占。
+     * 巡检持活动共享锁核实原版及实例基线后，尝试插入永久关闭行，遇到重复键后在新事务读取胜者。调用方须核对返回行的完整归属，才可结清原预占。
      *
      * @param reservation 到期条目携带的活动、原版本、用户及申请号
-     * @return 已提交的关闭行或同号胜者，旧版已封住且无原行时为空
+     * @param redisServerId 与占用在同一次 Redis 读取中核实的实例基线
+     * @return 已提交的关闭行或同号胜者，关闭资格已失效且无原行时为空
      * @throws ResultUnavailableException 主库锁等待、提交或复查未能给出确定结果，此时保留占用
      */
-    Optional<ClaimRequest> closeIfAbsent(ClaimReservation reservation) throws ResultUnavailableException;
+    Optional<ClaimRequest> closeIfAbsent(ClaimReservation reservation, String redisServerId)
+            throws ResultUnavailableException;
 
     /**
      * 登记事务结束后交给提交服务的结果。

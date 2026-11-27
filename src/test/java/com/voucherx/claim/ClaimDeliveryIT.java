@@ -31,7 +31,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Bean;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -46,7 +49,10 @@ import org.testcontainers.mysql.MySQLContainer;
 
 import com.voucherx.VoucherXApplication;
 import com.voucherx.activity.ActivityEntryRecoveryJob;
+import com.voucherx.activity.ActivityEntryService;
 import com.voucherx.activity.ActivityVersion;
+import com.voucherx.activity.CouponActivityMapper;
+import com.voucherx.activity.TimeWindow;
 import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.coupon.grant.CouponGrantConsumer;
 import com.voucherx.coupon.grant.CouponGrantMessage;
@@ -56,6 +62,7 @@ import com.voucherx.reservation.ClaimReservation;
 import com.voucherx.reservation.ClaimReservationResult;
 import com.voucherx.reservation.RedisReservationStore;
 import com.voucherx.reservation.RedisReservationVersionStore;
+import com.voucherx.reservation.ReservationInspectionJob;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -63,26 +70,29 @@ import tools.jackson.databind.ObjectMapper;
 /** 用真实 HTTP、MySQL、Redis 和 RocketMQ 验证抢券链路与故障边界。 */
 @Testcontainers
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "spring.profiles.active=test",
-        "voucherx.dev-auth.credentials[0].token=merchant-fixture",
-        "voucherx.dev-auth.credentials[0].role=MERCHANT",
-        "voucherx.dev-auth.credentials[0].merchant-id=900",
-        "voucherx.dev-auth.credentials[1].token=user-fixture",
-        "voucherx.dev-auth.credentials[1].role=USER",
-        "voucherx.dev-auth.credentials[1].user-id=901",
-        "voucherx.dev-auth.credentials[2].token=other-fixture",
-        "voucherx.dev-auth.credentials[2].role=USER",
-        "voucherx.dev-auth.credentials[2].user-id=902",
-        "voucherx.claim.first-check-delay=2s",
-        "voucherx.claim.delivery.scan-delay=200ms",
-        "voucherx.claim.delivery.retry-interval=2s",
-        "voucherx.claim.delivery.send-timeout=3s",
-        "voucherx.claim.entry-scan-delay=1h",
-        "voucherx.claim.admission.sample-delay=250ms",
-        "voucherx.claim.redis.token-capacity=64",
-        "voucherx.claim.redis.tokens-per-second=1"
-})
+@SpringBootTest(classes = { VoucherXApplication.class,
+        ClaimDeliveryIT.Fixtures.class }, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+                "spring.profiles.active=test",
+                "voucherx.dev-auth.credentials[0].token=merchant-fixture",
+                "voucherx.dev-auth.credentials[0].role=MERCHANT",
+                "voucherx.dev-auth.credentials[0].merchant-id=900",
+                "voucherx.dev-auth.credentials[1].token=user-fixture",
+                "voucherx.dev-auth.credentials[1].role=USER",
+                "voucherx.dev-auth.credentials[1].user-id=901",
+                "voucherx.dev-auth.credentials[2].token=other-fixture",
+                "voucherx.dev-auth.credentials[2].role=USER",
+                "voucherx.dev-auth.credentials[2].user-id=902",
+                "voucherx.claim.first-check-delay=2s",
+                "voucherx.claim.delivery.scan-delay=200ms",
+                "voucherx.claim.delivery.retry-interval=2s",
+                "voucherx.claim.delivery.send-timeout=3s",
+                "voucherx.claim.entry-scan-delay=1h",
+                "voucherx.claim.inspection-scan-delay=1h",
+                "voucherx.claim.zero-quota-sustained=100ms",
+                "voucherx.claim.admission.sample-delay=250ms",
+                "voucherx.claim.redis.token-capacity=64",
+                "voucherx.claim.redis.tokens-per-second=1"
+        })
 final class ClaimDeliveryIT {
     /** 真实受理与发券事务的数据源。 */
     @Container
@@ -123,6 +133,15 @@ final class ClaimDeliveryIT {
     /** 由用例显式控制扫描时点，在恢复用例中另启应用验证后台扫描。 */
     @Autowired
     private ActivityEntryRecoveryJob recovery;
+    /** 主库条件写和 Redis 售罄暂停由生产服务执行。 */
+    @Autowired
+    private ActivityEntryService entries;
+    /** 测试自行决定到期巡检时刻。 */
+    @Autowired
+    private ReservationInspectionJob inspection;
+    /** 在真实 MySQL 更新之后模拟丢失应用可见的回执。 */
+    @Autowired
+    private ClaimSqlProbe sqlProbe;
     /** 核对两次主库点查均未命中。 */
     @Autowired
     private ClaimQueryService queries;
@@ -360,7 +379,8 @@ final class ClaimDeliveryIT {
                         "--spring.datasource.username=" + MYSQL.getUsername(),
                         "--spring.datasource.password=" + MYSQL.getPassword(),
                         "--voucherx.claim.redis.uri=redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379),
-                        "--voucherx.claim.entry-scan-delay=100ms")) {
+                        "--voucherx.claim.entry-scan-delay=1h",
+                        "--voucherx.claim.inspection-scan-delay=1h")) {
             await().atMost(Duration.ofSeconds(10))
                     .untilAsserted(() -> assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION"));
             assertThat(restarted.getBean(RedisReservationVersionStore.class).readState(version))
@@ -476,6 +496,379 @@ final class ClaimDeliveryIT {
         redis("HSET", metadata, "state", "PAUSED");
         assertUnknown(submit(activity, id, "user-fixture", true));
         assertThat(redis("HGET", metadata, "quota")).isEqualTo("1");
+    }
+
+    /**
+     * 巡检以真实到期条目关闭原号。结清丢回执后的重试不会返还第二次。
+     * @throws Exception 无法读取真实 Redis、MySQL 或用户答复
+     */
+    @Test
+    void inspectionClosesAndReturnsAtMostOnceAfterRedisReplyIsLost() throws Exception {
+        long activity = publish(1);
+        String meta = "voucherx:activity:" + activity + ":1";
+        UUID id = UUID.randomUUID();
+        var held = (ClaimReservationResult.Held) reserve(command(activity, 901, id));
+        redis("ZADD", meta + ":due", "0", "901:" + id);
+        doAnswer(invocation -> {
+            assertThat(invocation.callRealMethod()).isEqualTo(true);
+            throw new ResultUnavailableException(new IllegalStateException("结清已执行，丢失 Redis 回执"));
+        }).when(reservations).settleIfHeld(eq(held.reservation()), eq(RedisReservationStore.Settlement.CLOSED));
+
+        inspection.inspectDue(Instant.now(), 64);
+        inspection.inspectDue(Instant.now(), 64);
+        assertThat(queries.findForUser(901, id).orElseThrow().status()).isEqualTo(ClaimStatus.CLOSED);
+        assertThat(redis("HGET", meta, "quota")).isEqualTo("1");
+        assertThat(redis("ZSCORE", meta + ":due", "901:" + id)).isEmpty();
+        assertThat(redis("HGET", "voucherx:active-claims:" + versions.serverId(), id.toString())).isEmpty();
+        assertThat(submit(activity, id, "user-fixture", false).body().path("status").asString()).isEqualTo("CLOSED");
+    }
+
+    /**
+     * 等到旧申请经真实 MQ 到终态才重开。旧全局映射仅剩索引时也可清理，迟到重跑保留新版同号占用。
+     * @throws Exception 无法核对真实组件的排清或重开进度
+     */
+    @Test
+    void drainsOldRequestsAndClearsOrphanWithoutRemovingNewSameNumber() throws Exception {
+        long activity = publish(3);
+        long otherActivity = publish(1);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        String server = versions.serverId();
+        String active = "voucherx:active-claims:" + server;
+        String oldMeta = "voucherx:activity:" + activity + ":1";
+        String newMeta = "voucherx:activity:" + activity + ":2";
+        UUID acceptedId = UUID.randomUUID();
+        UUID orphanId = UUID.randomUUID();
+        var accepted = (ClaimReservationResult.Held) reserve(command(activity, 901, acceptedId));
+        assertThat(registration.accept(command(activity, 901, acceptedId), accepted.reservation(), server))
+                .isInstanceOf(ClaimRegistrationService.Registered.class);
+        jdbc.update("UPDATE claim_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
+                acceptedId.toString().replace("-", ""));
+        var orphan = (ClaimReservationResult.Held) reserve(command(activity, 902, orphanId));
+        redis("HDEL", oldMeta + ":holders", "902");
+        redis("ZREM", oldMeta + ":due", "902:" + orphanId);
+        entries.invalidateContinuity(first);
+        recovery.recover(first);
+        recovery.recover(second);
+        assertThat(entryState(activity)).isEqualTo("REBUILDING");
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
+        assertThat(registration.closeIfAbsent(orphan.reservation(), server)).isEmpty();
+        UUID otherId = UUID.randomUUID();
+        assertThat(submit(otherActivity, otherId, "other-fixture", false).status()).isEqualTo(202);
+        long otherCoupon = awaitCoupon(otherId);
+        Reply redeemed = request("POST", "/api/merchant/redemptions", "merchant-fixture",
+                "{\"requestNo\":\"redeem-during-rebuild-%s\",\"couponId\":%d}".formatted(otherId, otherCoupon));
+        assertThat(redeemed.status()).isEqualTo(200);
+        assertThat(entryState(activity)).isEqualTo("REBUILDING");
+        assertThat(request("GET", "/api/claims/" + acceptedId, "user-fixture", "").body().path("status").asString())
+                .isEqualTo("PENDING");
+
+        try (var permit = producer.tryAcquireSend(new CouponGrantMessage(acceptedId)).orElseThrow()) {
+            assertThat(permit.send()).isEqualTo(CouponGrantProducer.SendResult.CONFIRMED);
+        }
+        assertThat(awaitCoupon(acceptedId)).isPositive();
+        var lost = new AtomicBoolean();
+        doAnswer(invocation -> {
+            Object reply = invocation.callRealMethod();
+            if (lost.compareAndSet(false, true)) {
+                throw new ResultUnavailableException(new IllegalStateException("丢失旧映射清理回执"));
+            }
+            return reply;
+        }).when(versions).cleanBefore(eq(second), eq(server), eq("H:0"));
+        await().atMost(Duration.ofSeconds(10)).until(() -> {
+            recovery.recover(second);
+            return versions.readState(second) == RedisReservationVersionStore.State.ENABLED;
+        });
+        assertThat(lost).isTrue();
+        assertThat(redis("HGET", active, orphanId.toString())).isEmpty();
+        assertThat(redis("HGET", newMeta, "quota")).isEqualTo("2");
+        assertThat(reservations.reserveOrReuse(command(activity, 902, orphanId), second, server, true))
+                .isInstanceOf(ClaimReservationResult.Held.class);
+        assertThat(versions.cleanBefore(second, server, "H:0")).isEqualTo("DONE");
+        assertThat(reservations.postponeIfHeld(new RedisReservationStore.DueReservation(orphan.reservation(), server),
+                Instant.now().plusSeconds(30))).isFalse();
+        assertThat(reservations.settleIfHeld(orphan.reservation(), RedisReservationStore.Settlement.CLOSED)).isFalse();
+        assertThat(versions.prepareIfAbsent(second, server, 2L,
+                new TimeWindow(Instant.now().minusSeconds(60), Instant.now().plusSeconds(60))))
+                .isTrue();
+        assertThat(versions.enableIfReady(second, server)).isTrue();
+        assertThat(redis("HGET", active, orphanId.toString())).isEqualTo(activity + ":2:902");
+        assertThat(redis("HGET", newMeta + ":holders", "902")).isEqualTo(orphanId.toString());
+        assertThat(redis("HGET", newMeta, "quota")).isEqualTo("1");
+        assertThat(redis("HGET", "voucherx:reservation-ledger:" + server, "count"))
+                .isEqualTo(redis("HLEN", active));
+    }
+
+    /**
+     * 真实准备成功但回执丢失、暂不可读或启用回执丢失时，恢复任务接续同一个版本。
+     * @throws Exception 无法注入故障或观察真实 Redis
+     */
+    @Test
+    void resumesSameReadyVersionAfterTransientAndLostReplies() throws Exception {
+        long activity = publish(3);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        String server = versions.serverId();
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+        var lostPrepare = new AtomicBoolean();
+        doAnswer(invocation -> {
+            assertThat(invocation.callRealMethod()).isEqualTo(true);
+            lostPrepare.set(true);
+            throw new ResultUnavailableException(new IllegalStateException("丢失准备回执"));
+        }).when(versions).prepareIfAbsent(eq(second), eq(server), eq(3L), any());
+        await().atMost(Duration.ofSeconds(8)).until(() -> {
+            recovery.recover(second);
+            return lostPrepare.get();
+        });
+        assertThat(entryState(activity)).isEqualTo("REBUILDING");
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.READY);
+
+        var transientRead = new AtomicBoolean();
+        doAnswer(invocation -> {
+            if (transientRead.compareAndSet(false, true)) {
+                throw new ResultUnavailableException(new IllegalStateException("Redis 暂时不可读"));
+            }
+            return invocation.callRealMethod();
+        }).when(versions).readState(second);
+        recovery.recover(second);
+        assertThat(entryState(activity)).isEqualTo("REBUILDING");
+
+        var lostEnable = new AtomicBoolean();
+        doAnswer(invocation -> {
+            Object outcome = invocation.callRealMethod();
+            if (lostEnable.compareAndSet(false, true)) {
+                throw new ResultUnavailableException(new IllegalStateException("丢失启用回执"));
+            }
+            return outcome;
+        }).when(versions).enableIfReady(second, server);
+        recovery.recover(second);
+        assertThat(lostEnable).isTrue();
+        assertThat(entryState(activity)).isEqualTo("OPEN");
+        UUID id = UUID.randomUUID();
+        assertThat(reservations.reserveOrReuse(command(activity, 901, id), second, server, true))
+                .isInstanceOf(ClaimReservationResult.Held.class);
+        recovery.recover(second);
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ENABLED);
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":2", "quota")).isEqualTo("2");
+    }
+
+    /**
+     * 真实 Redis 实例替换使已就绪但尚未开放的目标版失去连续性，只推进一次新版本。
+     * @throws Exception 无法重启 Redis 或核查重开结果
+     */
+    @Test
+    void replacesReadyVersionAfterConfirmedRedisRestart() throws Exception {
+        long activity = publish(3);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        var third = new ActivityVersion(activity, 3);
+        String server = versions.serverId();
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+        doAnswer(invocation -> {
+            assertThat(invocation.callRealMethod()).isEqualTo(true);
+            throw new ResultUnavailableException(new IllegalStateException("暂停在目标版就绪后"));
+        }).when(versions).prepareIfAbsent(eq(second), eq(server), eq(3L), any());
+        await().atMost(Duration.ofSeconds(8)).until(() -> {
+            recovery.recover(second);
+            return versions.readState(second) == RedisReservationVersionStore.State.READY;
+        });
+        redis("SAVE");
+        redis("SHUTDOWN", "NOSAVE");
+        await().atMost(Duration.ofSeconds(12)).ignoreExceptions().until(() -> !versions.serverId().equals(server));
+        recovery.recover(second);
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var left = workers.submit(() -> recovery.recover(second));
+            var right = workers.submit(() -> recovery.recover(second));
+            left.get(5, TimeUnit.SECONDS);
+            right.get(5, TimeUnit.SECONDS);
+        }
+        assertThat(jdbc.queryForObject("SELECT reservation_version FROM coupon_activity WHERE id = ?", Long.class,
+                activity)).isEqualTo(3L);
+        await().atMost(Duration.ofSeconds(10)).until(() -> {
+            recovery.recover(third);
+            return versions.readState(third) == RedisReservationVersionStore.State.ENABLED;
+        });
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":3", "quota")).isEqualTo("3");
+    }
+
+    /**
+     * 单次零额度保留业务拒绝。确认持续异常后核查主库余额并以新版本重开。
+     * @throws Exception 无法发出用户请求或读取主库与 Redis
+     */
+    @Test
+    void rebuildsOnlyAfterRepeatedUnexplainedZeroQuota() throws Exception {
+        long activity = publish(3);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        redis("HSET", "voucherx:activity:" + activity + ":1", "quota", "0");
+        UUID id = UUID.randomUUID();
+        assertThat(submit(activity, id, "user-fixture", false).body().path("code").asString())
+                .isEqualTo("NO_QUOTA_AVAILABLE");
+        recovery.recover(first);
+        assertThat(entryState(activity)).isEqualTo("OPEN");
+        await().pollDelay(Duration.ofMillis(150)).atMost(Duration.ofSeconds(5)).untilAsserted(
+                () -> assertThat(submit(activity, id, "user-fixture", false).body().path("code").asString())
+                        .isEqualTo("NO_QUOTA_AVAILABLE"));
+        recovery.recover(first);
+        assertThat(entryState(activity)).isEqualTo("OPEN");
+        recovery.recover(first);
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+        recovery.recover(first);
+        await().atMost(Duration.ofSeconds(10)).until(() -> {
+            recovery.recover(second);
+            return versions.readState(second) == RedisReservationVersionStore.State.ENABLED;
+        });
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":2", "quota")).isEqualTo("3");
+    }
+
+    /**
+     * 同实例 READY 额度与主库准备授权冲突时持久暂停，后续按新版本重建。
+     * @throws Exception 无法修改隔离 Redis 或读取主库状态
+     */
+    @Test
+    void invalidatesReadyQuotaThatDisagreesWithDurableAuthorization() throws Exception {
+        long activity = publish(3);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        String server = versions.serverId();
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+        doAnswer(invocation -> {
+            assertThat(invocation.callRealMethod()).isEqualTo(true);
+            throw new ResultUnavailableException(new IllegalStateException("停在目标版就绪后"));
+        }).when(versions).prepareIfAbsent(eq(second), eq(server), eq(3L), any());
+        await().atMost(Duration.ofSeconds(8)).until(() -> {
+            recovery.recover(second);
+            return versions.readState(second) == RedisReservationVersionStore.State.READY;
+        });
+        redis("HSET", "voucherx:activity:" + activity + ":2", "quota", "1");
+        recovery.recover(second);
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(jdbc.queryForObject("SELECT redis_server_id FROM coupon_activity WHERE id = ?", String.class,
+                activity)).isNull();
+    }
+
+    /**
+     * 主库已经开放但应用没收到确认时，后续只启用 Redis 并保留后来消耗的名额。
+     * @throws Exception 无法核对主库已提交状态或实际预占
+     */
+    @Test
+    void rechecksDatabaseAfterLostOpeningReplyBeforeEnabling() throws Exception {
+        long activity = publish(3);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+        sqlProbe.on(CouponActivityMapper.class, "openPreparedVersion", operation -> {
+            assertThat(operation.proceed()).isEqualTo(1);
+            throw new DataAccessResourceFailureException("主库开放已提交，应用未收到回执");
+        });
+        try {
+            await().atMost(Duration.ofSeconds(10)).until(() -> {
+                recovery.recover(second);
+                return "OPEN".equals(entryState(activity));
+            });
+            assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.READY);
+            assertThat(submit(activity, UUID.randomUUID(), "user-fixture", false).body().path("code").asString())
+                    .isEqualTo("ENTRY_NOT_READY");
+            recovery.recover(second);
+            assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ENABLED);
+            UUID id = UUID.randomUUID();
+            assertThat(reservations.reserveOrReuse(command(activity, 901, id), second, versions.serverId(), true))
+                    .isInstanceOf(ClaimReservationResult.Held.class);
+            recovery.recover(second);
+            assertThat(redis("HGET", "voucherx:activity:" + activity + ":2", "quota")).isEqualTo("2");
+        } finally {
+            sqlProbe.clear();
+        }
+    }
+
+    /**
+     * 尚未准备授权时可以接续目标版；授权后的查无须复查，仍无可信版本才封住它。
+     * @throws Exception 无法读取 Redis 或 MySQL 的准备边界
+     */
+    @Test
+    void distinguishesMissingBeforeAndAfterPreparationAuthorization() throws Exception {
+        long activity = publish(3);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+        recovery.recover(second);
+        String server = versions.serverId();
+        assertThat(jdbc.queryForObject("SELECT redis_server_id FROM coupon_activity WHERE id = ?", String.class,
+                activity)).isEqualTo(server);
+        assertThat(jdbc.queryForObject("SELECT redis_prepare_quota FROM coupon_activity WHERE id = ?", Long.class,
+                activity)).isNull();
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
+
+        var interrupted = new AtomicBoolean();
+        doAnswer(invocation -> {
+            interrupted.set(true);
+            throw new ResultUnavailableException(new IllegalStateException("授权已经提交，准备尚未发出"));
+        }).when(versions).prepareIfAbsent(eq(second), eq(server), eq(3L), any());
+        await().atMost(Duration.ofSeconds(8)).until(() -> {
+            recovery.recover(second);
+            return interrupted.get();
+        });
+        assertThat(jdbc.queryForObject("SELECT redis_prepare_quota FROM coupon_activity WHERE id = ?", Long.class,
+                activity)).isEqualTo(3L);
+        recovery.recover(second);
+        assertThat(entryState(activity)).isEqualTo("REBUILDING");
+        recovery.recover(second);
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
+    }
+
+    /**
+     * 活动在旧申请排清期间截止时，旧申请仍通过 MQ 发券，活动保持截止。
+     * @throws Exception 无法构造实际待处理申请或核对消息消费
+     */
+    @Test
+    void drainsAcceptedRequestWithoutReopeningExpiredActivity() throws Exception {
+        long activity = publish(2);
+        var first = new ActivityVersion(activity, 1);
+        var second = new ActivityVersion(activity, 2);
+        UUID id = UUID.randomUUID();
+        var held = (ClaimReservationResult.Held) reserve(command(activity, 901, id));
+        assertThat(registration.accept(command(activity, 901, id), held.reservation(), versions.serverId()))
+                .isInstanceOf(ClaimRegistrationService.Registered.class);
+        jdbc.update("UPDATE claim_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
+                id.toString().replace("-", ""));
+        entries.pauseForInspection(first);
+        recovery.recover(first);
+        jdbc.update("UPDATE coupon_activity SET claim_end = UNIX_TIMESTAMP() - 1 WHERE id = ?", activity);
+        recovery.recover(second);
+        assertThat(queries.findForUser(901, id).orElseThrow().status()).isEqualTo(ClaimStatus.PENDING);
+        try (var permit = producer.tryAcquireSend(new CouponGrantMessage(id)).orElseThrow()) {
+            assertThat(permit.send()).isEqualTo(CouponGrantProducer.SendResult.CONFIRMED);
+        }
+        assertThat(awaitCoupon(id)).isPositive();
+        recovery.recover(second);
+        recovery.recover(second);
+        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
+        assertThat(entryState(activity)).isEqualTo("REBUILDING");
+        assertThat(submit(activity, id, "user-fixture", false).body().path("status").asString()).isEqualTo("SUCCEEDED");
+    }
+
+    /** 联合组件测试使用的真实 SQL 同步点。 */
+    @TestConfiguration(proxyBeanMethods = false)
+    static class Fixtures {
+        /** 由 Spring 初始化测试配置。 */
+        Fixtures() {
+        }
+
+        /**
+         * 注册测试专用 MyBatis 拦截器。
+         * @return 可按真实 SQL 设置回执故障的探针
+         */
+        @Bean
+        ClaimSqlProbe deliverySqlProbe() {
+            return new ClaimSqlProbe();
+        }
     }
 
     /**

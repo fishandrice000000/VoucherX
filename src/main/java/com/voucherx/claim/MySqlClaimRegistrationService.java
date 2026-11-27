@@ -9,6 +9,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -181,14 +182,51 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
     }
 
     /**
-     * 受理前关闭由预占巡检批次接入。
+     * 持活动共享锁核对原版及实例基线，提交关闭后从新事务读取原号。重复键回滚后用同样的方式查询胜者。
      *
      * @param reservation 到期占用的原始归属
-     * @return 接入巡检后可查回的关闭行或同号胜者
-     * @throws UnsupportedOperationException 当前批次尚未接入预占巡检
+     * @param redisServerId 与到期条目一起核实的实例基线
+     * @return 已提交原申请或关闭记录，确认查无且失去关闭资格时为空
+     * @throws ResultUnavailableException 关闭或复查结果仍待确认
      */
     @Override
-    public Optional<ClaimRequest> closeIfAbsent(ClaimReservation reservation) {
-        throw new UnsupportedOperationException("受理前关闭由预占巡检批次接入");
+    public Optional<ClaimRequest> closeIfAbsent(ClaimReservation reservation, String redisServerId)
+            throws ResultUnavailableException {
+        try {
+            writes.executeWithoutResult(status -> {
+                ClaimEntry entry = activities.findForShare(reservation.activityId()).orElse(null);
+                if (entry != null && entry.reservationVersion() == reservation.reservationVersion()
+                        && entry.entryState() != ActivityEntryState.REBUILDING && redisServerId != null
+                        && !redisServerId.isBlank()
+                        && redisServerId.equals(entry.redisServerId())) {
+                    requests.insertClosed(reservation);
+                }
+            });
+        } catch (RuntimeException failure) {
+            Throwable original = failure instanceof TransactionSystemException transaction
+                    ? transaction.getOriginalException()
+                    : failure;
+            if (!(original instanceof DuplicateKeyException)) {
+                throw new ResultUnavailableException(failure);
+            }
+            return Optional.of(readAfterClose(reservation)
+                    .orElseThrow(() -> new ResultUnavailableException(new IllegalStateException("关闭争用后未读取到胜者"))));
+        }
+        return readAfterClose(reservation);
+    }
+
+    /**
+     * 用独立事务读原号完整事实，交巡检核对四项归属。
+     *
+     * @param reservation 提供全局申请号的原占用
+     * @return 主库已提交的原号记录，查无时为空
+     * @throws ResultUnavailableException 主库读取没有得到可信结果
+     */
+    private Optional<ClaimRequest> readAfterClose(ClaimReservation reservation) throws ResultUnavailableException {
+        try {
+            return writes.execute(status -> requests.findById(reservation.requestId()));
+        } catch (RuntimeException failure) {
+            throw new ResultUnavailableException(failure);
+        }
     }
 }

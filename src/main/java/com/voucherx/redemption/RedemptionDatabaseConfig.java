@@ -16,6 +16,7 @@ import org.springframework.jdbc.support.JdbcTransactionManager;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean;
+import com.voucherx.common.MySqlPoolTimeouts;
 import com.zaxxer.hikari.HikariDataSource;
 
 /**
@@ -30,7 +31,7 @@ class RedemptionDatabaseConfig {
     }
 
     /**
-     * 复用已有主库连接地址与凭据，独立配置核销连接数、借用和数据库等待上限。
+     * 复用已有主库地址与凭据。异步创建物理连接，使冷池借用也遵守独立的借连接预算。
      *
      * @param ordinary 普通业务实际使用的数据源，提供生效的 JDBC 地址与凭据
      * @param properties 核销独立预算和等待上限
@@ -45,12 +46,12 @@ class RedemptionDatabaseConfig {
         pool.setPoolName("voucherx-redemption");
         pool.setMaximumPoolSize(properties.maximumPoolSize());
         pool.setMinimumIdle(0);
+        pool.setInitializationFailTimeout(-1);
         pool.setConnectionTimeout(properties.connectionTimeout().toMillis());
         pool.setValidationTimeout(Math.min(1_000, properties.connectionTimeout().toMillis()));
         pool.setConnectionInitSql("SET SESSION innodb_lock_wait_timeout = " + properties.lockWaitSeconds());
         int timeoutMillis = properties.databaseTimeoutSeconds() * 1000;
-        pool.addDataSourceProperty("connectTimeout", timeoutMillis);
-        pool.addDataSourceProperty("socketTimeout", timeoutMillis);
+        MySqlPoolTimeouts.apply(pool, timeoutMillis, timeoutMillis);
         return pool;
     }
 

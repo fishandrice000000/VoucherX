@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -40,7 +42,9 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -49,12 +53,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
 import com.voucherx.VoucherXApplication;
+import com.voucherx.claim.ClaimQueryService;
 import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.coupon.grant.CouponGrantMessage;
 import com.voucherx.coupon.grant.CouponGrantProducer;
 import com.voucherx.reservation.RedisReservationVersionStore;
 import com.voucherx.testing.TransactionTestDataSource;
 import com.voucherx.testing.TransactionTestDataSource.Fault;
+import com.mysql.cj.jdbc.JdbcConnection;
 import com.zaxxer.hikari.HikariDataSource;
 
 import tools.jackson.databind.JsonNode;
@@ -68,6 +74,9 @@ import tools.jackson.databind.ObjectMapper;
                 "spring.datasource.hikari.maximum-pool-size=2",
                 "spring.datasource.hikari.minimum-idle=0",
                 "spring.datasource.hikari.connection-timeout=500",
+                "mybatis-plus.configuration.default-statement-timeout=2",
+                "voucherx.database.ordinary.connect-timeout-millis=1200",
+                "voucherx.database.ordinary.socket-timeout-millis=3500",
                 "voucherx.redemption.database.maximum-pool-size=2",
                 "voucherx.redemption.database.connection-timeout=500ms",
                 "voucherx.dev-auth.credentials[0].token=cashier",
@@ -119,6 +128,10 @@ final class RedemptionIT {
     @Autowired
     private JdbcTemplate jdbc;
 
+    /** 普通池中的生产原号查询服务，供执行时限回归。 */
+    @Autowired
+    private ClaimQueryService claimQueries;
+
     /** 默认数据源，隔离用例用它占满普通池。 */
     @Autowired
     @Qualifier("dataSource")
@@ -156,9 +169,19 @@ final class RedemptionIT {
         jdbc.update("INSERT INTO `user` (id, nickname) VALUES (103, '测试顾客')");
         insertIssuedCoupon(jdbc, 101, HISTORICAL_COUPON);
         properties.add("spring.datasource.url", () -> "jdbc:mysql://127.0.0.1:1/test");
-        properties.add("spring.datasource.hikari.jdbc-url", () -> url);
+        properties.add("spring.datasource.hikari.jdbc-url", () -> withConflictingTimeouts(url));
         properties.add("spring.datasource.username", () -> username);
         properties.add("spring.datasource.password", () -> password);
+    }
+
+    /**
+     * 给实际地址保留一个普通 JDBC 选项，并附上与池配置冲突的超时。
+     *
+     * @param url Testcontainers 提供的 MySQL 地址
+     * @return 带额外选项的同一主库地址
+     */
+    private static String withConflictingTimeouts(String url) {
+        return url + (url.contains("?") ? "&" : "?") + "connectTimeout=17000&socketTimeout=18000&tcpKeepAlive=false";
     }
 
     /** 恢复入口时刻和专用池故障状态。 */
@@ -284,6 +307,50 @@ final class RedemptionIT {
     }
 
     /**
+     * 实际 INSERT 已命中券主键，随后断开回滚会话。新的专用池事务查回获胜记录。
+     *
+     * @throws Exception 无法执行实际 MySQL 写入或 HTTP 核对
+     */
+    @Test
+    void replaysWinnerEvenWhenRollbackConnectionIsLost() throws Exception {
+        long coupon = issue(101);
+        String number = "duplicate-disconnect-" + coupon;
+        INSERT.set((row, insert) -> {
+            jdbc.update(
+                    "INSERT INTO coupon_redemption (coupon_id, merchant_id, request_no, redeemed_at) VALUES (?,?,?,?)",
+                    coupon, 101, number.getBytes(StandardCharsets.UTF_8), DURING.getEpochSecond());
+            disconnectAfterInsertFailure(insert);
+        });
+        Reply replay = redeem(coupon, number, "cashier");
+        assertThat(replay.status()).as(replay.body().toString()).isEqualTo(200);
+        assertThat(find(number, "cashier").body()).isEqualTo(replay.body());
+        assertThat(rowsFor(coupon)).isOne();
+    }
+
+    /**
+     * 记下实际事务的 MySQL 会话，在 INSERT 明确失败后杀掉该会话并把首因交回事务管理器。
+     *
+     * @param insert 原 Mapper 的实际写入
+     * @throws Exception 无法读取会话编号或注入回滚故障
+     */
+    private void disconnectAfterInsertFailure(Runnable insert) throws Exception {
+        var connection = DataSourceUtils.getConnection(redemptionPool);
+        try (var statement = connection.createStatement();
+                var result = statement.executeQuery("SELECT CONNECTION_ID()")) {
+            assertThat(result.next()).isTrue();
+            long session = result.getLong(1);
+            try {
+                insert.run();
+            } catch (DataAccessException first) {
+                jdbc.execute("KILL CONNECTION " + session);
+                throw first;
+            }
+        } finally {
+            DataSourceUtils.releaseConnection(connection, redemptionPool);
+        }
+    }
+
+    /**
      * 事务已写但尚未提交时 GET 允许暂未查到。截止后重提只按该次到达校验。
      *
      * @throws Exception 无法协调第一笔事务与其原号查询
@@ -361,6 +428,92 @@ final class RedemptionIT {
     }
 
     /**
+     * 目标端口接受 TCP 连接但始终没有 MySQL 握手。首次请求在借用预算内结束。
+     *
+     * @throws Exception 无法建立隔离监听或组装实际核销服务
+     */
+    @Test
+    void boundsTheFirstBorrowWhenMySqlHandshakeStalls() throws Exception {
+        try (var hanging = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+                var source = new HikariDataSource()) {
+            hanging.setSoTimeout(2000);
+            source.setJdbcUrl("jdbc:mysql://127.0.0.1:" + hanging.getLocalPort() + "/test");
+            source.setUsername("test");
+            var config = new RedemptionDatabaseConfig();
+            var limits = new RedemptionDatabaseProperties(2, Duration.ofMillis(600), 2, 4);
+            try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits)) {
+                var service = new MySqlRedemptionService(config.redemptionMapper(pool, limits),
+                        config.redemptionTransactionManager(pool));
+                long start = System.nanoTime();
+                assertThat(service.redeem(new RedeemCouponCommand(101, 1, "cold-first", DURING)))
+                        .isEqualTo(RedemptionResult.Problem.UNAVAILABLE);
+                assertThat(Duration.ofNanos(System.nanoTime() - start))
+                        .isBetween(Duration.ofMillis(450), Duration.ofMillis(1450));
+                try (var connection = hanging.accept()) {
+                    assertThat(connection.isConnected()).isTrue();
+                }
+            }
+        }
+    }
+
+    /**
+     * 用真实 JDBC 连接验证两池参数能覆盖 URL 超时，并保留其他连接选项。
+     *
+     * @throws Exception 无法创建实际 MySQL 连接或读取驱动属性
+     */
+    @Test
+    void appliesConfiguredDriverTimeoutsBeforeFirstPhysicalConnection() throws Exception {
+        try (var ordinary = ordinaryPool.getConnection(); var source = new HikariDataSource()) {
+            var ordinaryDriver = ordinary.unwrap(JdbcConnection.class).getPropertySet();
+            assertThat(ordinaryDriver.getIntegerProperty("connectTimeout").getValue()).isEqualTo(1200);
+            assertThat(ordinary.getNetworkTimeout()).isEqualTo(3500);
+            source.setJdbcUrl(withConflictingTimeouts(MYSQL.getJdbcUrl()));
+            source.setUsername(MYSQL.getUsername());
+            source.setPassword(MYSQL.getPassword());
+            var config = new RedemptionDatabaseConfig();
+            var limits = new RedemptionDatabaseProperties(2, Duration.ofSeconds(1), 2, 4);
+            try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits);
+                    var redemption = pool.getConnection()) {
+                var driver = redemption.unwrap(JdbcConnection.class).getPropertySet();
+                assertThat(driver.getIntegerProperty("connectTimeout").getValue()).isEqualTo(4000);
+                assertThat(redemption.getNetworkTimeout()).isEqualTo(4000);
+                assertThat(driver.getBooleanProperty("tcpKeepAlive").getValue()).isFalse();
+                assertThat(redemption.getCatalog()).isEqualTo(MYSQL.getDatabaseName());
+            }
+        }
+    }
+
+    /**
+     * 普通池查询在表锁解除前主动超时，连接归还后仍可查回同一原号。
+     *
+     * @throws Exception 无法取得隔离表锁或查询超时结果
+     */
+    @Test
+    void boundsOrdinaryClaimQueriesWhileTheTableIsLocked() throws Exception {
+        long coupon = issue(101);
+        String sourceId = jdbc.queryForObject("SELECT BIN_TO_UUID(claim_request_id) FROM user_coupon WHERE id=?",
+                String.class, coupon);
+        var id = UUID.fromString(sourceId);
+        var observer = new DriverManagerDataSource(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword());
+        try (var blocker = observer.getConnection();
+                var lock = blocker.createStatement();
+                var caller = Executors.newVirtualThreadPerTaskExecutor()) {
+            lock.execute("LOCK TABLES claim_request WRITE");
+            try {
+                long start = System.nanoTime();
+                var query = caller.submit(() -> send("GET", "/api/claims/" + id, "customer", ""));
+                assertProblem(query.get(5, TimeUnit.SECONDS), 503, "TEMPORARILY_UNAVAILABLE");
+                assertThat(Duration.ofNanos(System.nanoTime() - start))
+                        .isBetween(Duration.ofMillis(1400), Duration.ofSeconds(5));
+                assertThat(ordinaryPool.getHikariPoolMXBean().getActiveConnections()).isZero();
+            } finally {
+                lock.execute("UNLOCK TABLES");
+            }
+        }
+        assertThat(claimQueries.findForUser(103, id).orElseThrow().coupon().id()).isEqualTo(coupon);
+    }
+
+    /**
      * 核销写入因外键等待真实行锁超时，整个事务回滚，原号保留可重提。
      *
      * @throws Exception 无法在两条连接上验证核销锁超时
@@ -385,24 +538,30 @@ final class RedemptionIT {
     }
 
     /**
-     * 注入实际 INSERT 内部错误，确认 500、零写入以及同号可再次尝试。
+     * 注入实际 INSERT 内部错误，覆盖后续回滚成功或断连时的 500、零写入与重提。
      *
+     * @param breakRollback 是否在实际写入明确失败后断开该会话
      * @throws Exception 无法执行隔离 HTTP 请求
      */
-    @Test
-    void exposesInternalWriteFailureOnlyAsAUniformError() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void exposesInternalWriteFailureOnlyAsAUniformError(boolean breakRollback) throws Exception {
         long coupon = issue(101);
         String number = "internal-" + coupon;
         jdbc.execute("""
                 CREATE TRIGGER redemption_fixture_failure BEFORE INSERT ON coupon_redemption FOR EACH ROW
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'redemption fixture insert failure'
                 """);
+        if (breakRollback) {
+            INSERT.set((row, insert) -> disconnectAfterInsertFailure(insert));
+        }
         try {
             Reply reply = redeem(coupon, number, "cashier");
             assertProblem(reply, 500, "INTERNAL_ERROR");
             assertThat(reply.body().toString()).doesNotContain("fixture");
             assertThat(rowsFor(coupon)).isZero();
         } finally {
+            INSERT.set(null);
             jdbc.execute("DROP TRIGGER redemption_fixture_failure");
         }
         assertThat(redeem(coupon, number, "cashier").status()).isEqualTo(200);

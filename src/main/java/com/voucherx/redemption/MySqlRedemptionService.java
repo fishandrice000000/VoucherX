@@ -2,6 +2,7 @@ package com.voucherx.redemption;
 
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,7 +81,7 @@ final class MySqlRedemptionService implements RedemptionService {
     }
 
     /**
-     * 尝试写入成功记录，从写入是否完成判断提交失败时能否排除抵扣已生效。
+     * 尝试写入成功记录，保留事务回调内的首因。SQL 已写成并进入提交阶段时，优先判断提交确认是否丢失。
      *
      * @param command 商家发起的核销请求
      * @return 本次调用能确认的核销结果
@@ -88,17 +89,24 @@ final class MySqlRedemptionService implements RedemptionService {
      */
     private RedemptionResult attempt(RedeemCouponCommand command) {
         AtomicBoolean inserted = new AtomicBoolean();
+        AtomicReference<RuntimeException> callbackFailure = new AtomicReference<>();
         try {
             return writes.execute(status -> {
-                RedemptionResult known = inspect(command);
-                if (known != null) {
-                    return known;
+                try {
+                    RedemptionResult known = inspect(command);
+                    if (known != null) {
+                        return known;
+                    }
+                    var redemption = new CouponRedemption(command.couponId(), command.merchantId(), command.requestNo(),
+                            command.arrivedAt());
+                    var success = new Succeeded(receipt(redemption), true);
+                    redemptions.insert(redemption);
+                    inserted.set(true);
+                    return success;
+                } catch (RuntimeException failure) {
+                    callbackFailure.set(failure);
+                    throw failure;
                 }
-                var redemption = new CouponRedemption(command.couponId(), command.merchantId(), command.requestNo(),
-                        command.arrivedAt());
-                redemptions.insert(redemption);
-                inserted.set(true);
-                return new Succeeded(receipt(redemption), true);
             });
         } catch (RuntimeException failure) {
             if (inserted.get() && !(failure instanceof UnexpectedRollbackException)) {
@@ -107,19 +115,25 @@ final class MySqlRedemptionService implements RedemptionService {
                         .setCause(failure).log("无法确认核销提交结果");
                 return Problem.OUTCOME_UNKNOWN;
             }
-            if (failure instanceof DuplicateKeyException duplicate
+            RuntimeException first = callbackFailure.get() == null ? failure : callbackFailure.get();
+            if (first != failure) {
+                LOGGER.atWarn().addKeyValue("merchant_id", command.merchantId())
+                        .addKeyValue("redemption_request_no", command.requestNo())
+                        .addKeyValue("callback_failure", first.toString()).setCause(failure).log("核销回滚同时发生故障");
+            }
+            if (first instanceof DuplicateKeyException duplicate
                     && (MySqlFailures.isDuplicateKey(duplicate, COUPON_KEY)
                             || MySqlFailures.isDuplicateKey(duplicate, REQUEST_KEY))) {
                 return replay(command);
             }
-            if (failure instanceof UnexpectedRollbackException || MySqlFailures.isTemporary(failure)
-                    || MySqlFailures.isContention(failure)) {
+            if (first instanceof UnexpectedRollbackException || MySqlFailures.isTemporary(first)
+                    || MySqlFailures.isContention(first)) {
                 LOGGER.atWarn().addKeyValue("merchant_id", command.merchantId())
                         .addKeyValue("redemption_request_no", command.requestNo())
-                        .setCause(failure).log("本次核销未提交");
+                        .setCause(first).log("本次核销未提交");
                 return Problem.UNAVAILABLE;
             }
-            throw internalError(command.merchantId(), command.requestNo(), failure);
+            throw internalError(command.merchantId(), command.requestNo(), first);
         }
     }
 

@@ -68,7 +68,8 @@ import com.zaxxer.hikari.HikariDataSource;
 @SpringBootTest(classes = { VoucherXApplication.class,
         CouponGrantIT.Fixtures.class }, webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
                 "voucherx.claim.max-bucket-attempts=2",
-                "voucherx.claim.lock-wait-seconds=6"
+                "voucherx.claim.lock-wait-seconds=6",
+                "mybatis-plus.configuration.default-statement-timeout=8"
         })
 @Testcontainers
 final class CouponGrantIT {
@@ -550,7 +551,7 @@ final class CouponGrantIT {
     }
 
     /**
-     * 真正的库存桶锁等待超时结束整笔尝试。库存锁仍未释放时可用另一连接立即取得申请锁。
+     * 真正的库存桶锁等待超时先于语句时限，结束整笔尝试。库存锁仍未释放时可从另一连接取得申请锁。
      *
      * @throws Exception 独立连接或发券等待出现测试故障
      */

@@ -6,9 +6,9 @@ package com.voucherx.activity;
 public interface ActivityPublicationService {
 
     /**
-     * 按商家与发布号识别重放。同号并发写入遇唯一键冲突时，先退出原事务，再查已提交的活动并比对完整配置。
+     * 按商家与发布号识别重放。同号并发写入遇唯一键冲突时，先退出原事务，再查已提交的活动并比对完整配置。新活动须在领取截止前到达，已提交的活动跨截止重放仍返回原活动或配置冲突。
      *
-     * @param command 认证商家、发布号及本次活动配置
+     * @param command 认证商家、发布号、活动配置及服务端记录的到达时刻
      * @return 已提交的活动、参数冲突、配置无效或依赖调用结果
      */
     PublishActivityResult publish(PublishActivityCommand command);

@@ -117,6 +117,11 @@ public record ApiProblem(Code code, UUID existingRequestId) {
         /**
          * 503。可能已产生效果或原占用未能核实，保留原号查询或核实。
          */
-        OUTCOME_UNKNOWN
+        OUTCOME_UNKNOWN,
+
+        /**
+         * 500。发布发生内部错误，服务端已确认发布事务回滚。技术原因记录在服务端日志中。
+         */
+        INTERNAL_ERROR
     }
 }

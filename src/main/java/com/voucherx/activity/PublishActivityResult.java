@@ -19,7 +19,7 @@ public sealed interface PublishActivityResult {
      */
     public enum Problem implements PublishActivityResult {
         /**
-         * 活动名称、面额、库存、桶数或领用时段不符合发布要求。
+         * 活动名称、面额、库存、桶数或领用时段不符合发布要求，或首次创建的请求在领取截止时或之后到达。
          */
         INVALID_CONFIGURATION,
 
@@ -29,7 +29,7 @@ public sealed interface PublishActivityResult {
         REQUEST_CONFLICT,
 
         /**
-         * 依赖暂不可用，尚未发出本次发布提交。
+         * 依赖暂不可用，已确认本次未提交，或发布号冲突后暂时读不到已提交的活动。
          */
         UNAVAILABLE,
 

@@ -20,4 +20,8 @@
         FROM stock_bucket
         WHERE activity_id = #{activityId} AND remaining_quantity > 0
     </select>
+    <select id="sumRemaining" resultType="long">
+        SELECT COALESCE(SUM(remaining_quantity), 0)
+        FROM stock_bucket WHERE activity_id = #{activityId}
+    </select>
 </mapper>

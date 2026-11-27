@@ -12,14 +12,14 @@ import org.springframework.web.servlet.handler.MappedInterceptor;
 import com.voucherx.identity.DevelopmentCredentials.Credential;
 
 /**
- * 为发布路由注册认证检查。预置凭据只在显式启用 dev 或 test 的配置环境中参与认证。
+ * 为发布和抢券路由注册认证检查。预置凭据只在显式启用 dev 或 test 的配置环境中参与认证。
  */
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(DevelopmentCredentials.class)
 public class PublicationAuthenticationConfig {
 
     /**
-     * 由 Spring 注册发布路由认证配置。
+     * 由 Spring 注册开发身份认证配置。
      */
     public PublicationAuthenticationConfig() {
     }

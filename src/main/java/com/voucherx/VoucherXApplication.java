@@ -6,14 +6,19 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 import com.voucherx.claim.ClaimProcessingProperties;
+import com.voucherx.coupon.grant.GrantDeliveryProperties;
+import com.voucherx.reservation.RedisClaimProperties;
 
 /**
  * 启动 VoucherX 单体应用，并为 HTTP 入口提供统一的服务端时钟。
  */
 @SpringBootApplication
-@EnableConfigurationProperties(ClaimProcessingProperties.class)
+@EnableConfigurationProperties({ ClaimProcessingProperties.class, RedisClaimProperties.class,
+        GrantDeliveryProperties.class })
+@EnableScheduling
 public class VoucherXApplication {
 
     /**

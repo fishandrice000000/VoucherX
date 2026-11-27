@@ -18,6 +18,14 @@ import com.voucherx.reservation.ClaimReservation;
 public interface ClaimRequestMapper {
 
     /**
+     * 按数据库当前时间判断待处理申请是否已超过告警年龄。
+     * @param requestId 本轮到期扫描读出的申请号
+     * @param age 待处理告警阈值
+     * @return 仍待处理且达到该年龄时为真
+     */
+    boolean isPendingOverdue(@Param("requestId") UUID requestId, @Param("age") Duration age);
+
+    /**
      * 按全局原号读取申请归属、状态和原预占版本。
      *
      * @param requestId 客户端申请号

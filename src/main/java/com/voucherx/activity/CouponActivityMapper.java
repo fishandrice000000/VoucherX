@@ -13,6 +13,35 @@ import org.apache.ibatis.annotations.Param;
 public interface CouponActivityMapper {
 
     /**
+     * 读取活动版本已经持久化的 Redis 实例标识。
+     * @param version 目标活动及版本
+     * @return 已绑定时为该实例标识
+     */
+    Optional<String> findRedisServer(@Param("version") ActivityVersion version);
+
+    /**
+     * 只为尚在重建且从未绑定的目标版记录准备所用 Redis 实例。
+     * @param version 正在准备的活动版本
+     * @param serverId 当前 Redis 进程标识
+     * @return 成功绑定时为一
+     */
+    int bindRedisServer(@Param("version") ActivityVersion version, @Param("serverId") String serverId);
+
+    /**
+     * 暂停仍为目标版本的主库受理，已有发券结果不受影响。
+     * @param version 已有停放依据的活动版本
+     * @return 活动状态实际变化时为一
+     */
+    int pauseVersion(@Param("version") ActivityVersion version);
+
+    /**
+     * 判断同一活动版本是否有已提交的售罄终态。
+     * @param version 要接续保护的活动版本
+     * @return 有同版售罄事实时为真
+     */
+    boolean hasSoldOut(@Param("version") ActivityVersion version);
+
+    /**
      * 插入活动配置、商家发布号、初始版本及受理状态，由发布事务与全部桶一并提交。
      *
      * @param activity 已经分配活动编号的待发布记录
@@ -62,7 +91,8 @@ public interface CouponActivityMapper {
      * @param targetVersion 本次变更后应保存的版本
      * @return 成功变更一行时为一，未匹配时为零
      */
-    int changeEntryState(ActivityVersion expected, ActivityEntryState from, ActivityEntryState to, long targetVersion);
+    int changeEntryState(@Param("expected") ActivityVersion expected, @Param("from") ActivityEntryState from,
+            @Param("to") ActivityEntryState to, @Param("targetVersion") long targetVersion);
 
     /**
      * 按活动主键升序分页发现待核查、待重建及可能需要补启用的已开放活动，供恢复任务轮转。
@@ -71,5 +101,5 @@ public interface CouponActivityMapper {
      * @param limit 本页最大行数
      * @return 本页活动，扫描结束时为空列表
      */
-    List<CouponActivity> scanForRecovery(long afterActivityId, int limit);
+    List<CouponActivity> scanForRecovery(@Param("afterActivityId") long afterActivityId, @Param("limit") int limit);
 }

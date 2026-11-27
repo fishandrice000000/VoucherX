@@ -41,5 +41,5 @@ public interface StockBucketMapper {
      * @param activityId 已发布且具备完整库存桶的活动
      * @return 该视图中的总可发余额
      */
-    long sumRemaining(long activityId);
+    long sumRemaining(@Param("activityId") long activityId);
 }

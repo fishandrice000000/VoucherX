@@ -35,8 +35,9 @@ public record DevelopmentCredentials(List<Credential> credentials) {
      * @param token 调用方提供的 Bearer 令牌
      * @param role 该凭据代表的角色
      * @param merchantId 商家角色绑定的已知商家 ID，普通用户为空
+     * @param userId 抢券用户绑定的已有账号，商家凭据为空
      */
-    public record Credential(String token, Role role, Long merchantId) {
+    public record Credential(String token, Role role, Long merchantId, Long userId) {
 
         /**
          * 拒绝空令牌、缺少角色或与角色不匹配的商家绑定。
@@ -44,6 +45,8 @@ public record DevelopmentCredentials(List<Credential> credentials) {
          * @param token 外部配置中的 Bearer 令牌
          * @param role 外部配置中的主体角色
          * @param merchantId 该角色绑定的商家 ID，可为空
+         * @param userId 该角色绑定的抢券用户 ID，可为空
+         * @throws IllegalArgumentException 令牌、角色或身份绑定非法
          */
         public Credential {
             if (token == null || token.isBlank() || role == null) {
@@ -51,6 +54,9 @@ public record DevelopmentCredentials(List<Credential> credentials) {
             }
             if (role == Role.MERCHANT && (merchantId == null || merchantId <= 0)) {
                 throw new IllegalArgumentException("商家凭据需要正整数商家编号");
+            }
+            if (userId != null && (role != Role.USER || userId <= 0)) {
+                throw new IllegalArgumentException("抢券凭据需要普通用户角色和正整数账号");
             }
             if (role == Role.USER && merchantId != null) {
                 throw new IllegalArgumentException("普通用户凭据不能绑定商家编号");

@@ -66,6 +66,9 @@ public sealed interface ClaimReservationResult {
         /**
          * 版本元数据缺失、已暂停或尚未启用，必要时查主库核实活动。
          */
-        VERSION_NOT_READY
+        VERSION_NOT_READY,
+
+        /** 全局活跃申请号已经由另一用户或活动持有。 */
+        REQUEST_CONFLICT
     }
 }

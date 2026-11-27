@@ -88,4 +88,24 @@
           AND status = 'PENDING'
           AND next_retry_at &lt;= <include refid="com.voucherx.common.MySqlTime.nowEpochSeconds"/>
     </update>
+    <resultMap id="totals" type="com.voucherx.claim.ClaimRequestMapper$Totals">
+        <constructor>
+            <arg name="accepted" column="accepted" javaType="_long"/>
+            <arg name="completed" column="completed" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
+    <select id="readTotals" resultMap="totals">
+        SELECT COUNT(*) AS accepted, COUNT(CASE WHEN status IN ('SUCCEEDED', 'FAILED') THEN 1 END) AS completed
+        FROM claim_request WHERE status IN ('PENDING', 'SUCCEEDED', 'FAILED')
+    </select>
+    <select id="isPendingOverdue" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM claim_request
+            WHERE request_id = #{requestId,jdbcType=BINARY,typeHandler=com.voucherx.claim.ClaimRequestIdTypeHandler}
+              AND status = 'PENDING'
+              AND accepted_at + #{age.seconds} + #{age.nano} * 0.000000001
+                   &lt;= <include refid="com.voucherx.common.MySqlTime.nowEpochSeconds"/>
+        )
+    </select>
 </mapper>

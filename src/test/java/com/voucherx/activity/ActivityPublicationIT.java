@@ -144,7 +144,7 @@ final class ActivityPublicationIT {
                 .contains("merchant", "coupon_activity", "stock_bucket");
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE success = TRUE", Long.class))
-                .isEqualTo(2);
+                .isEqualTo(3);
     }
 
     /**

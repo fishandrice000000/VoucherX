@@ -78,4 +78,43 @@
         WHERE merchant_id = #{merchantId}
           AND publish_request_no = #{publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.activity.PublishRequestNoTypeHandler}
     </select>
+    <select id="findRedisServer" resultType="string">
+        SELECT redis_server_id FROM coupon_activity
+        WHERE id = #{version.activityId} AND reservation_version = #{version.reservationVersion}
+    </select>
+
+    <update id="bindRedisServer">
+        UPDATE coupon_activity SET redis_server_id = #{serverId}
+        WHERE id = #{version.activityId} AND reservation_version = #{version.reservationVersion}
+          AND entry_state = 'REBUILDING' AND redis_server_id IS NULL
+    </update>
+
+    <update id="pauseVersion">
+        UPDATE coupon_activity SET entry_state = 'PAUSED_FOR_INSPECTION'
+        WHERE id = #{version.activityId} AND reservation_version = #{version.reservationVersion}
+          AND entry_state IN ('OPEN', 'REBUILDING')
+    </update>
+
+    <select id="hasSoldOut" resultType="boolean">
+        SELECT EXISTS(
+            SELECT 1 FROM claim_request
+            WHERE activity_id = #{version.activityId} AND reservation_version = #{version.reservationVersion}
+              AND status = 'FAILED' AND failure_reason = 'SOLD_OUT'
+        )
+    </select>
+
+    <update id="changeEntryState">
+        UPDATE coupon_activity
+        SET entry_state = #{to},
+            redis_server_id = CASE WHEN reservation_version = #{targetVersion} THEN redis_server_id ELSE NULL END,
+            reservation_version = #{targetVersion}
+        WHERE id = #{expected.activityId} AND reservation_version = #{expected.reservationVersion}
+          AND entry_state = #{from}
+    </update>
+
+    <select id="scanForRecovery" resultMap="activity">
+        <include refid="selectActivity"/>
+        WHERE id > #{afterActivityId}
+        ORDER BY id LIMIT #{limit}
+    </select>
 </mapper>

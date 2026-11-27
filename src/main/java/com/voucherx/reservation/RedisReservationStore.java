@@ -1,5 +1,6 @@
 package com.voucherx.reservation;
 
+import com.voucherx.claim.ClaimRequestConflictException;
 import com.voucherx.claim.SubmitClaimCommand;
 import com.voucherx.common.ResultUnavailableException;
 import java.time.Instant;
@@ -28,10 +29,11 @@ public interface RedisReservationStore {
      * @param userId 认证用户
      * @param requestId 待核实的原申请号
      * @return 匹配的占用及原版本，可信读取完成且查无匹配时为空
+     * @throws ClaimRequestConflictException 可信的全局活跃映射已属于其他用户或活动
      * @throws ResultUnavailableException 读取超时或版本数据尚待核查
      */
     Optional<ClaimReservation> findExistingReservation(long activityId, long userId, UUID requestId)
-            throws ResultUnavailableException;
+            throws ClaimRequestConflictException, ResultUnavailableException;
 
     /**
      * 从仍有未结占用的活动版本分批取到期条目，覆盖已过领取期的活动。读取保留原成员，供进程重启或下一轮再发现。

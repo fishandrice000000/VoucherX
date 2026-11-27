@@ -1,6 +1,7 @@
 package com.voucherx.claim;
 
 import java.time.Instant;
+import tools.jackson.databind.annotation.JsonDeserialize;
 import java.util.UUID;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -15,6 +16,9 @@ import org.springframework.web.bind.annotation.RequestBody;
  */
 public interface ClaimController {
 
+    /** 认证层写入的可信用户编号属性。 */
+    String USER_ID = "voucherx.userId";
+
     /**
      * 普通提交和只读核实都先查主库。原号核实只读取原占用，可信未命中返回 409 RESERVATION_NOT_FOUND，可用原号另行普通提交。已发预占命令或提交结果未知返回 503 OUTCOME_UNKNOWN。
      * <p>领取窗口外、已领、临时无名额、另一在途号或归属冲突返回 409，活动不存在返回 404。入口未就绪、依赖不可用及对新预占的繁忙拒绝返回 503。
@@ -26,7 +30,7 @@ public interface ClaimController {
      * @return 已提交的待处理申请返回 202，已发券、业务失败或受理前关闭返回 200，正文均为原申请详情
      */
     @PostMapping(path = "/api/activities/{activityId}/claims", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<ClaimDetails> submit(@RequestAttribute("voucherx.userId") long userId,
+    ResponseEntity<ClaimDetails> submit(@RequestAttribute(USER_ID) long userId,
             @PathVariable("activityId") long activityId, @RequestAttribute("voucherx.arrivedAt") Instant arrivedAt,
             @RequestBody SubmitRequest request);
 
@@ -39,7 +43,7 @@ public interface ClaimController {
      * @return 查到本人记录返回 200 和当前详情，包括待处理与关闭状态
      */
     @GetMapping(path = "/api/claims/{requestId}", produces = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<ClaimDetails> find(@RequestAttribute("voucherx.userId") long userId,
+    ResponseEntity<ClaimDetails> find(@RequestAttribute(USER_ID) long userId,
             @PathVariable("requestId") UUID requestId);
 
     /**
@@ -48,6 +52,7 @@ public interface ClaimController {
      * @param requestId 首次发送前保存的随机 UUIDv4，所有查询和重试沿用
      * @param verifyExistingReservation 省略时为假，表示普通提交。为真时查无主库记录仅可只读核实已有占用
      */
+    @JsonDeserialize(using = ClaimSubmitRequestDeserializer.class)
     public record SubmitRequest(UUID requestId, boolean verifyExistingReservation) {
     }
 }

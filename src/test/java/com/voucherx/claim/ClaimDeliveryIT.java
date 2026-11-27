@@ -1,0 +1,499 @@
+package com.voucherx.claim;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
+import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mysql.MySQLContainer;
+
+import com.voucherx.VoucherXApplication;
+import com.voucherx.activity.ActivityVersion;
+import com.voucherx.common.ResultUnavailableException;
+import com.voucherx.coupon.grant.CouponGrantConsumer;
+import com.voucherx.coupon.grant.CouponGrantMessage;
+import com.voucherx.coupon.grant.CouponGrantProducer;
+import com.voucherx.coupon.grant.CouponGrantService;
+import com.voucherx.reservation.ClaimReservation;
+import com.voucherx.reservation.ClaimReservationResult;
+import com.voucherx.reservation.RedisReservationStore;
+import com.voucherx.reservation.RedisReservationVersionStore;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+/** 用真实 HTTP、MySQL、Redis 和 RocketMQ 验证抢券链路与故障边界。 */
+@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "spring.profiles.active=test",
+        "voucherx.dev-auth.credentials[0].token=merchant-fixture",
+        "voucherx.dev-auth.credentials[0].role=MERCHANT",
+        "voucherx.dev-auth.credentials[0].merchant-id=900",
+        "voucherx.dev-auth.credentials[1].token=user-fixture",
+        "voucherx.dev-auth.credentials[1].role=USER",
+        "voucherx.dev-auth.credentials[1].user-id=901",
+        "voucherx.dev-auth.credentials[2].token=other-fixture",
+        "voucherx.dev-auth.credentials[2].role=USER",
+        "voucherx.dev-auth.credentials[2].user-id=902",
+        "voucherx.claim.first-check-delay=2s",
+        "voucherx.claim.delivery.scan-delay=200ms",
+        "voucherx.claim.delivery.retry-interval=2s",
+        "voucherx.claim.delivery.send-timeout=3s",
+        "voucherx.claim.entry-scan-delay=250ms",
+        "voucherx.claim.admission.sample-delay=250ms",
+        "voucherx.claim.redis.token-capacity=64",
+        "voucherx.claim.redis.tokens-per-second=1"
+})
+final class ClaimDeliveryIT {
+    /** 真实受理与发券事务的数据源。 */
+    @Container
+    private static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.0");
+    /** 测试手动保存快照，用于稳定复现 Redis 会话更换与旧数据回退。 */
+    @Container
+    private static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7.4-alpine")
+            .withExposedPorts(6379)
+            .withCommand("sh", "-ec", "while :; do redis-server --save '' --appendonly no; sleep 0.1; done");
+    /** 测试 NameServer 与 Broker 共用的网络。 */
+    private static final Network MQ_NETWORK = Network.newNetwork();
+    /** 提供实际的 RocketMQ 路由。 */
+    @Container
+    private static final GenericContainer<?> NAMESERVER = new GenericContainer<>("apache/rocketmq:5.3.4")
+            .withNetwork(MQ_NETWORK).withNetworkAliases("namesrv").withExposedPorts(9876)
+            .withEnv("HEAP_OPTS", "-Xms128m -Xmx128m -Xmn32m").withCommand("sh", "mqnamesrv");
+    /** 在隔离网络中处理实际发券发送、交付和 ACK。 */
+    @Container
+    private static final GenericContainer<?> BROKER = new GenericContainer<>("apache/rocketmq:5.3.4")
+            .withNetwork(MQ_NETWORK).dependsOn(NAMESERVER).withExposedPorts(10911)
+            .withEnv("NAMESRV_ADDR", "namesrv:9876").withEnv("HEAP_OPTS", "-Xms256m -Xmx256m -Xmn64m")
+            .withCommand("sh", "mqbroker").waitingFor(Wait.forListeningPort());
+    /** 测试的实际服务监听端口。 */
+    @LocalServerPort
+    private int port;
+    /** 独立于服务事务查询事实或创建故障夹具。 */
+    @Autowired
+    private JdbcTemplate jdbc;
+    /** 劫持指定原号的首投，其他号走真实发送方。 */
+    @MockitoSpyBean
+    private CouponGrantProducer producer;
+    /** 观察正常 Redis 调用，并只在指定号的边界注入确认丢失。 */
+    @MockitoSpyBean
+    private RedisReservationStore reservations;
+    /** 劫持指定版的暂停动作来验证 ACK 后的持久接续。 */
+    @Autowired
+    private RedisReservationVersionStore versions;
+    /** 核对两次主库点查均未命中。 */
+    @Autowired
+    private ClaimQueryService queries;
+    /** 用真实交易创建故障夹具。 */
+    @Autowired
+    private ClaimRegistrationService registration;
+    /** 核验终态及准备纯主库的售罄差异。 */
+    @Autowired
+    private CouponGrantService grants;
+    /** 从真实 Broker 交付观察消费者交回的确认。 */
+    @MockitoSpyBean
+    private CouponGrantConsumer consumer;
+    /** 测试使用的 HTTP 客户端。 */
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+    /** 用树模型提取黑盒回执。 */
+    private final ObjectMapper json = new ObjectMapper();
+
+    /** 由 Spring 构建测试实例。 */
+    ClaimDeliveryIT() {
+    }
+
+    /**
+     * 把动态测试端口交给真实应用。
+     * @param properties Spring 动态配置注册表
+     */
+    @DynamicPropertySource
+    static void configure(DynamicPropertyRegistry properties) {
+        properties.add("spring.datasource.url", MYSQL::getJdbcUrl);
+        properties.add("spring.datasource.username", MYSQL::getUsername);
+        properties.add("spring.datasource.password", MYSQL::getPassword);
+        properties.add("voucherx.claim.redis.uri",
+                () -> "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379));
+        properties.add("voucherx.claim.delivery.nameserver",
+                () -> NAMESERVER.getHost() + ":" + NAMESERVER.getMappedPort(9876));
+    }
+
+    /**
+     * 显式创建测试主题和消费组，并预置开发凭据对应的已有账号。
+     * @param jdbc 主库访问工具
+     * @throws Exception 容器命令执行失败
+     */
+    @BeforeAll
+    static void provision(@Autowired JdbcTemplate jdbc) throws Exception {
+        mqAdmin("updateTopic", "-n", "namesrv:9876", "-b", "127.0.0.1:10911", "-t", "VoucherX_ClaimGrant");
+        mqAdmin("updateSubGroup", "-n", "namesrv:9876", "-b", "127.0.0.1:10911", "-g", "voucherx-grant-consumer");
+        jdbc.update("INSERT INTO merchant(id,name) VALUES (900,'测试商家')");
+        jdbc.update("INSERT INTO `user`(id,nickname) VALUES (901,'小李'),(902,'小周')");
+    }
+
+    /**
+     * 端到端验证首投、漏投补发、同号重放、身份和终态结清。
+     * @throws Exception 无法完成联合组件调用
+     */
+    @Test
+    void completesHttpClaimsThroughBrokerAndRecoversSkippedFirstSend() throws Exception {
+        long activity = publish(2);
+        UUID immediate = UUID.randomUUID();
+        Reply pending = submit(activity, immediate, "user-fixture", false);
+        assertThat(pending.status()).isEqualTo(202);
+        long firstCoupon = awaitCoupon(immediate);
+        assertThat(submit(activity, immediate, "user-fixture", false).body().path("coupon").path("id").longValue())
+                .isEqualTo(firstCoupon);
+        Reply forbidden = request("GET", "/api/claims/" + immediate, "other-fixture", "");
+        assertThat(forbidden.status()).isEqualTo(404);
+        assertThat(forbidden.cacheControl()).isEqualTo("no-store");
+        Reply wrongRole = request("GET", "/api/claims/" + immediate, "merchant-fixture", "");
+        assertThat(wrongRole.status()).isEqualTo(403);
+
+        UUID skipped = UUID.randomUUID();
+        doReturn(false).when(producer).enqueueFirst(argThat(message -> message.claimRequestId().equals(skipped)));
+        assertThat(submit(activity, skipped, "other-fixture", false).status()).isEqualTo(202);
+        assertThat(awaitCoupon(skipped)).isNotEqualTo(firstCoupon);
+        assertThat(jdbc.queryForObject("SELECT remaining_quantity FROM stock_bucket WHERE activity_id = ?", Long.class,
+                activity)).isZero();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(
+                () -> assertThat(redis("HLEN", "voucherx:activity:" + activity + ":1:holders")).isEqualTo("0"));
+    }
+
+    /**
+     * 两个活动均查无全局申请号后同时发出预占，合计只能占用一份。
+     * @throws Exception 无法协调组件调用
+     */
+    @Test
+    void bindsGlobalRequestAtomicallyAcrossActivities() throws Exception {
+        long left = publish(1);
+        long right = publish(1);
+        UUID id = UUID.randomUUID();
+        assertThat(queries.findForSubmission(901, left, id)).isEmpty();
+        assertThat(queries.findForSubmission(902, right, id)).isEmpty();
+        var gate = new CyclicBarrier(2);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(atGate(gate, command(left, 901, id)));
+            var second = workers.submit(atGate(gate, command(right, 902, id)));
+            List<ClaimReservationResult> results = List.of(first.get(5, TimeUnit.SECONDS),
+                    second.get(5, TimeUnit.SECONDS));
+            assertThat(results).contains(ClaimReservationResult.Problem.REQUEST_CONFLICT)
+                    .anyMatch(ClaimReservationResult.Held.class::isInstance);
+        }
+        assertThat(Integer.parseInt(redis("HGET", "voucherx:activity:" + left + ":1", "quota"))
+                + Integer.parseInt(redis("HGET", "voucherx:activity:" + right + ":1", "quota"))).isEqualTo(1);
+        boolean leftHeld = redis("HGET", "voucherx:activity:" + left + ":1", "quota").equals("0");
+        assertThat(submit(leftHeld ? right : left, id, leftHeld ? "other-fixture" : "user-fixture", true)
+                .body().path("code").asString()).isEqualTo("REQUEST_CONFLICT");
+    }
+
+    /**
+     * 已经通过旧主库点查的迟到请求不会覆盖原号，其错误归属下的预占留待核查。
+     * @throws Exception 无法协调真实预占、发券和主库复查
+     */
+    @Test
+    void leavesLateConflictingHoldForInspectionAfterOriginalSettles() throws Exception {
+        long original = publish(1);
+        long late = publish(1);
+        UUID id = UUID.randomUUID();
+        assertThat(queries.findForSubmission(902, late, id)).isEmpty();
+
+        assertThat(submit(original, id, "user-fixture", false).status()).isEqualTo(202);
+        long coupon = awaitCoupon(id);
+        await().atMost(Duration.ofSeconds(8)).untilAsserted(
+                () -> assertThat(redis("HLEN", "voucherx:activity:" + original + ":1:holders")).isEqualTo("0"));
+        SubmitClaimCommand stale = command(late, 902, id);
+        var held = (ClaimReservationResult.Held) reservations.reserveOrReuse(stale, true);
+        assertThat(registration.accept(stale, held.reservation()))
+                .isEqualTo(ClaimRegistrationService.Problem.REQUEST_CONFLICT);
+
+        assertThat(consumer.consume(new CouponGrantMessage(id)))
+                .isEqualTo(CouponGrantConsumer.Acknowledgement.ACKNOWLEDGE);
+        assertThat(queries.findForUser(901, id).orElseThrow().coupon().id()).isEqualTo(coupon);
+        assertThat(queries.findForUser(902, id)).isEmpty();
+        assertThat(redis("HGET", "voucherx:activity:" + late + ":1:holders", "902")).isEqualTo(id.toString());
+        assertThat(redis("HGET", "voucherx:activity:" + late + ":1", "quota")).isEqualTo("0");
+    }
+
+    /**
+     * Redis 实际取得名额后截断回执，只读核实可继续登记原号。
+     * @throws Exception 真实链路或测试同步失败
+     */
+    @Test
+    void verifiesReservationAfterItsReplyWasLost() throws Exception {
+        long activity = publish(1);
+        UUID id = UUID.randomUUID();
+        var lost = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            Object result = invocation.callRealMethod();
+            if (lost.getAndSet(false)) {
+                assertThat(result).isInstanceOf(ClaimReservationResult.Held.class);
+                return ClaimReservationResult.Problem.OUTCOME_UNKNOWN;
+            }
+            return result;
+        }).when(reservations).reserveOrReuse(argThat(cmd -> cmd.requestId().equals(id)),
+                org.mockito.ArgumentMatchers.anyBoolean());
+        assertThat(submit(activity, id, "user-fixture", false).body().path("code").asString())
+                .isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(queries.findForUser(901, id)).isEmpty();
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":1", "quota")).isEqualTo("0");
+        assertThat(submit(activity, id, "user-fixture", true).status()).isEqualTo(202);
+        assertThat(awaitCoupon(id)).isPositive();
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":1", "quota")).isEqualTo("0");
+    }
+
+    /**
+     * Redis 重启并读回预占前的同版快照，原号仍待确认，活动等待核查。
+     * @throws Exception 无法重启隔离的 Redis 或执行 HTTP
+     */
+    @Test
+    void fencesSameVersionAfterRedisRestoresOlderData() throws Exception {
+        long activity = publish(1);
+        UUID id = UUID.randomUUID();
+        String oldServer = versions.serverId();
+        String metadata = "voucherx:activity:" + activity + ":1";
+        doReturn(true).when(versions).enableIfReady(eq(new ActivityVersion(activity, 1)), anyString());
+        redis("HSET", metadata, "state", "READY");
+        assertThat(redis("SAVE")).isEqualTo("OK");
+        redis("HSET", metadata, "state", "ENABLED");
+        assertThat(reservations.reserveOrReuse(command(activity, 901, id), true))
+                .isInstanceOf(ClaimReservationResult.Held.class);
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":1", "quota")).isEqualTo("0");
+        redis("SHUTDOWN", "NOSAVE");
+        await().atMost(Duration.ofSeconds(12)).ignoreExceptions().until(() -> !versions.serverId().equals(oldServer));
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":1", "quota")).isEqualTo("1");
+        assertThat(submit(activity, id, "user-fixture", true).body().path("code").asString())
+                .isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(submit(activity, UUID.randomUUID(), "other-fixture", false).status()).isEqualTo(503);
+        await().atMost(Duration.ofSeconds(10))
+                .untilAsserted(() -> assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION"));
+        assertThat(queries.findForUser(901, id)).isEmpty();
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":1", "quota")).isEqualTo("1");
+        assertThat(redis("HLEN", "voucherx:activity:" + activity + ":1:holders")).isEqualTo("0");
+    }
+
+    /**
+     * 消费确认后从同版的主库售罄终态补做 Redis 暂停。
+     * @throws Exception 无法构造或核对组件故障
+     */
+    @Test
+    void resumesSoldOutPauseAfterConsumerAcknowledges() throws Exception {
+        long activity = publish(1);
+        var version = new ActivityVersion(activity, 1);
+        UUID id = UUID.randomUUID();
+        var held = (ClaimReservationResult.Held) reservations.reserveOrReuse(command(activity, 901, id), true);
+        assertThat(registration.accept(command(activity, 901, id), held.reservation()))
+                .isInstanceOf(ClaimRegistrationService.Registered.class);
+        UUID other = UUID.randomUUID();
+        assertThat(registration.accept(command(activity, 902, other), new ClaimReservation(activity, 1, 902, other)))
+                .isInstanceOf(ClaimRegistrationService.Registered.class);
+        assertThat(grants.grantCoupon(other)).isInstanceOf(com.voucherx.coupon.grant.CouponGrantResult.Granted.class);
+
+        doThrow(new ResultUnavailableException(new IllegalStateException("截断 Redis 暂停")))
+                .when(versions).pauseIfCurrent(version);
+        var acknowledgement = new CompletableFuture<CouponGrantConsumer.Acknowledgement>();
+        doAnswer(invocation -> {
+            var result = (CouponGrantConsumer.Acknowledgement) invocation.callRealMethod();
+            acknowledgement.complete(result);
+            return result;
+        }).when(consumer).consume(new CouponGrantMessage(id));
+        try (var permit = producer.tryAcquireSend(new CouponGrantMessage(id)).orElseThrow()) {
+            assertThat(permit.send()).isEqualTo(CouponGrantProducer.SendResult.CONFIRMED);
+        }
+        assertThat(acknowledgement.get(30, TimeUnit.SECONDS))
+                .isEqualTo(CouponGrantConsumer.Acknowledgement.ACKNOWLEDGE);
+        assertThat(queries.findForUser(901, id).orElseThrow().failureReason()).isEqualTo(ClaimFailureReason.SOLD_OUT);
+        assertThat(entryState(activity)).isEqualTo("OPEN");
+        try (var restarted = new SpringApplicationBuilder(VoucherXApplication.class).web(WebApplicationType.NONE)
+                .run("--spring.datasource.url=" + MYSQL.getJdbcUrl(),
+                        "--spring.datasource.username=" + MYSQL.getUsername(),
+                        "--spring.datasource.password=" + MYSQL.getPassword(),
+                        "--voucherx.claim.redis.uri=redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379),
+                        "--voucherx.claim.entry-scan-delay=100ms")) {
+            await().atMost(Duration.ofSeconds(10))
+                    .untilAsserted(() -> assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION"));
+            assertThat(restarted.getBean(RedisReservationVersionStore.class).readState(version))
+                    .isEqualTo(RedisReservationVersionStore.State.PAUSED);
+        }
+        assertThat(redis("HGET", "voucherx:activity:" + activity + ":1:holders", "901")).isEqualTo(id.toString());
+    }
+
+    /**
+     * 执行 Broker 资源维护命令。
+     * @param arguments mqadmin 参数
+     * @throws Exception 容器未执行主题或消费组维护命令
+     */
+    private static void mqAdmin(String... arguments) throws Exception {
+        String[] command = new String[arguments.length + 2];
+        command[0] = "sh";
+        command[1] = "mqadmin";
+        System.arraycopy(arguments, 0, command, 2, arguments.length);
+        var result = BROKER.execInContainer(command);
+        assertThat(result.getExitCode()).as(result.getStdout() + result.getStderr()).isZero();
+    }
+
+    /**
+     * 执行隔离环境的 Redis 观察命令。
+     * @param arguments Redis 命令及参数
+     * @return Redis 的原始文本
+     * @throws Exception 容器无法执行命令
+     */
+    private static String redis(String... arguments) throws Exception {
+        String[] command = new String[arguments.length + 2];
+        command[0] = "redis-cli";
+        command[1] = "--raw";
+        System.arraycopy(arguments, 0, command, 2, arguments.length);
+        var result = REDIS.execInContainer(command);
+        assertThat(result.getExitCode()).as(result.getStderr()).isZero();
+        return result.getStdout().strip();
+    }
+
+    /**
+     * 通过真实发布路由创建活动，等待两个中间件的首版状态达到可抢。
+     * @param quantity 活动券数
+     * @return 已经可以抢券的活动号
+     * @throws Exception 发布或开启失败
+     */
+    private long publish(long quantity) throws Exception {
+        Instant now = Instant.now();
+        String body = """
+                {"publishRequestNo":"%s","name":"第三批活动","faceValueCents":500,"totalQuantity":%d,
+                 "claimWindow":{"start":"%s","end":"%s"},"useWindow":{"start":"%s","end":"%s"}}
+                """.formatted(UUID.randomUUID(), quantity, now.minusSeconds(60), now.plusSeconds(3600),
+                now.minusSeconds(60), now.plusSeconds(7200));
+        Reply reply = request("POST", "/api/merchant/activities", "merchant-fixture", body);
+        assertThat(reply.status()).as(reply.body().toString()).isEqualTo(201);
+        long id = reply.body().path("activityId").longValue();
+        await().atMost(Duration.ofSeconds(12)).until(
+                () -> versions.readState(new ActivityVersion(id, 1)) == RedisReservationVersionStore.State.ENABLED);
+        return id;
+    }
+
+    /**
+     * 创建从同一同步点调用 Redis 的操作。
+     * @param gate 两个任务共享的开始屏障
+     * @param command 可信归属
+     * @return 可以交给并发执行器的预占任务
+     */
+    private Callable<ClaimReservationResult> atGate(CyclicBarrier gate, SubmitClaimCommand command) {
+        return () -> {
+            gate.await(3, TimeUnit.SECONDS);
+            return reservations.reserveOrReuse(command, true);
+        };
+    }
+
+    /**
+     * 创建来自服务端的测试调用。
+     * @param activityId 请求活动
+     * @param userId 可信用户
+     * @param id 已生成的全局号
+     * @return 测试命令
+     */
+    private SubmitClaimCommand command(long activityId, long userId, UUID id) {
+        return new SubmitClaimCommand(userId, activityId, id, Instant.now(), false);
+    }
+
+    /**
+     * 读取活动的持久化开放状态。
+     * @param activityId 活动 ID
+     * @return MySQL 已提交的状态
+     */
+    private String entryState(long activityId) {
+        return jdbc.queryForObject("SELECT entry_state FROM coupon_activity WHERE id = ?", String.class, activityId);
+    }
+
+    /**
+     * 等待实际 Broker 消费后通过 HTTP 查询原券。
+     * @param id 原申请号
+     * @return MySQL 已发出的券号
+     * @throws Exception 客户端读取失败
+     */
+    private long awaitCoupon(UUID id) throws Exception {
+        await().atMost(Duration.ofSeconds(35)).untilAsserted(
+                () -> assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_coupon WHERE claim_request_id=UNHEX(?)",
+                        Long.class, id.toString().replace("-", ""))).isEqualTo(1));
+        return jdbc.queryForObject("SELECT id FROM user_coupon WHERE claim_request_id=UNHEX(?)", Long.class,
+                id.toString().replace("-", ""));
+    }
+
+    /**
+     * 向正常 HTTP 入口提交或核实一个原号。
+     * @param activityId 请求活动
+     * @param id 原申请号
+     * @param token 已有的开发测试凭据
+     * @param verify 为真时只核实已有预占
+     * @return HTTP 答复
+     * @throws Exception HTTP 调用失败
+     */
+    private Reply submit(long activityId, UUID id, String token, boolean verify) throws Exception {
+        return request("POST", "/api/activities/" + activityId + "/claims", token,
+                "{\"requestId\":\"" + id + "\",\"verifyExistingReservation\":" + verify + "}");
+    }
+
+    /**
+     * 向已启动的 Spring 应用发送本地 HTTP 请求。
+     * @param method HTTP 方法
+     * @param path 路由
+     * @param token 测试身份
+     * @param body 请求正文
+     * @return 状态、缓存字段和解析后的响应对象
+     * @throws Exception HTTP 或正文读取失败
+     */
+    private Reply request(String method, String path, String token, String body) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .header("Authorization", "Bearer " + token).header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(8))
+                .method(method,
+                        body.isEmpty() ? HttpRequest.BodyPublishers.noBody()
+                                : HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        var reply = http.send(request, HttpResponse.BodyHandlers.ofString());
+        return new Reply(reply.statusCode(), reply.headers().firstValue("cache-control").orElse(""),
+                json.readTree(reply.body()));
+    }
+
+    /**
+     * 一个黑盒 HTTP 回执。
+     * @param status HTTP 状态
+     * @param cacheControl 缓存控制头
+     * @param body 解码后的业务正文
+     */
+    private record Reply(int status, String cacheControl, JsonNode body) {
+    }
+}

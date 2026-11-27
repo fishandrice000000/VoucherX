@@ -35,6 +35,13 @@ public interface CouponActivityMapper {
     int pauseVersion(@Param("version") ActivityVersion version);
 
     /**
+     * 暂停已失去连续性证据的版本，同时撤销该版的 Redis 实例基线。
+     * @param version 发现连续性异常的活动版本
+     * @return 主库暂停状态或基线变更时为一
+     */
+    int invalidateRedisContinuity(@Param("version") ActivityVersion version);
+
+    /**
      * 判断同一活动版本是否有已提交的售罄终态。
      * @param version 要接续保护的活动版本
      * @return 有同版售罄事实时为真
@@ -57,12 +64,18 @@ public interface CouponActivityMapper {
     Optional<CouponActivity> findById(@Param("activityId") long activityId);
 
     /**
-     * 在调用方事务内按主键取共享锁，取得受理状态和版本，直至事务提交或回滚。
-     *
-     * @param activityId 受理或受理前关闭对应的活动
-     * @return 已锁定的活动，行不存在时为空
+     * 从主库一次读出活动当前版本、受理状态和 Redis 实例基线，供原号点查未命中的入口使用。
+     * @param activityId 活动编号
+     * @return 当前入口信息，确实不存在该活动时为空
      */
-    Optional<CouponActivity> findForShare(@Param("activityId") long activityId);
+    Optional<ClaimEntry> findClaimEntry(@Param("activityId") long activityId);
+
+    /**
+     * 在调用方事务内按主键取共享锁并读取完整入口信息，直至事务提交或回滚。
+     * @param activityId 受理或受理前关闭对应的活动
+     * @return 持锁读取的当前版本、状态、实例基线和领取时段，活动不存在时为空
+     */
+    Optional<ClaimEntry> findForShare(@Param("activityId") long activityId);
 
     /**
      * 在取得申请锁后的独立 SQL 中，以 MySQL 当前时间判断活动是否已到用券截止。
@@ -102,4 +115,15 @@ public interface CouponActivityMapper {
      * @return 本页活动，扫描结束时为空列表
      */
     List<CouponActivity> scanForRecovery(@Param("afterActivityId") long afterActivityId, @Param("limit") int limit);
+
+    /**
+     * 同一次主库读取给出的活动入口信息。
+     * @param reservationVersion 当前预占版本
+     * @param entryState 当前版本的主库受理状态
+     * @param redisServerId 当前版本的 Redis 实例基线，为空表示无可信基线
+     * @param claimWindow 首次登记所需的活动领取时段
+     */
+    record ClaimEntry(long reservationVersion, ActivityEntryState entryState, String redisServerId,
+            TimeWindow claimWindow) {
+    }
 }

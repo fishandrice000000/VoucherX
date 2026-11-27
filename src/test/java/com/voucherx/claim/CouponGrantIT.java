@@ -73,6 +73,9 @@ import com.zaxxer.hikari.HikariDataSource;
 @Testcontainers
 final class CouponGrantIT {
 
+    /** 主库发券夹具创建预占时对应的实例基线。 */
+    private static final String REDIS_SERVER_ID = "1".repeat(40);
+
     /** 为发券场景建立独立 InnoDB 数据库及池。 */
     @Container
     private static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.0")
@@ -646,7 +649,8 @@ final class CouponGrantIT {
                 claimWindow, useWindow);
         Published published = (Published) publications.publish(new PublishActivityCommand(1001,
                 UUID.randomUUID().toString(), configuration, ARRIVED_AT));
-        jdbc.update("UPDATE coupon_activity SET entry_state = 'OPEN' WHERE id = ?", published.activityId());
+        jdbc.update("UPDATE coupon_activity SET entry_state = 'OPEN', redis_server_id = ? WHERE id = ?",
+                REDIS_SERVER_ID, published.activityId());
         return published.activityId();
     }
 
@@ -661,7 +665,7 @@ final class CouponGrantIT {
         UUID requestId = UUID.randomUUID();
         ClaimReservation reservation = new ClaimReservation(activityId, 1, userId, requestId);
         assertThat(registration.accept(new SubmitClaimCommand(userId, activityId, requestId, ARRIVED_AT, false),
-                reservation)).isEqualTo(new Registered(
+                reservation, REDIS_SERVER_ID)).isEqualTo(new Registered(
                         new ClaimDetails(requestId, activityId, ClaimStatus.PENDING, null, null), true));
         return reservation;
     }

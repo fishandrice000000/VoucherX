@@ -10,13 +10,14 @@ import java.util.Optional;
 public interface ClaimRegistrationService {
 
     /**
-     * 核对命令与预占归属，在活动仍开放、版本匹配且到达时刻符合领取条件时插入待处理行。唯一键冲突退出原事务后核对主库胜者。
+     * 核对命令与预占归属，在活动仍开放、版本和 Redis 实例基线均匹配且到达时刻符合领取条件时插入待处理行。唯一键冲突退出原事务后核对主库胜者。
      *
      * @param command 当前调用及其到达时刻
      * @param reservation 普通提交取得或只读核实命中的原占用
+     * @param redisServerId 获得该预占时由 Lua 核实的实例基线
      * @return 首次提交、匹配的原记录或本次无法受理的原因
      */
-    Acceptance accept(SubmitClaimCommand command, ClaimReservation reservation);
+    Acceptance accept(SubmitClaimCommand command, ClaimReservation reservation, String redisServerId);
 
     /**
      * 巡检在同一活动版本上尝试插入永久关闭行，遇到重复键后在新事务读取胜者。调用方须核对返回行的完整归属，才可结清原预占。
@@ -56,6 +57,11 @@ public interface ClaimRegistrationService {
          * 状态或版本校验未通过，已先核实同号记录，旧预占不能用于当前版本。
          */
         ENTRY_CHANGED,
+
+        /**
+         * 本次使用的 Redis 实例基线在登记时已经缺失或不一致，保留原预占待核实。
+         */
+        RESERVATION_UNVERIFIED,
 
         /**
          * 本次到达时刻不满足活动领取窗口。

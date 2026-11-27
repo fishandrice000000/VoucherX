@@ -61,9 +61,26 @@
         WHERE id = #{activityId}
     </select>
 
-    <select id="findForShare" resultMap="activity" flushCache="true" useCache="false">
-        <include refid="selectActivity"/>
-        WHERE id = #{activityId}
+    <resultMap id="claimEntry" type="com.voucherx.activity.CouponActivityMapper$ClaimEntry">
+        <constructor>
+            <arg name="reservationVersion" column="reservation_version" javaType="_long"/>
+            <arg name="entryState" column="entry_state" javaType="com.voucherx.activity.ActivityEntryState"/>
+            <arg name="redisServerId" column="redis_server_id" javaType="string"/>
+            <arg name="claimWindow" resultMap="timeWindow" columnPrefix="claim_" javaType="com.voucherx.activity.TimeWindow"/>
+        </constructor>
+    </resultMap>
+
+    <sql id="selectClaimEntry">
+        SELECT reservation_version, entry_state, redis_server_id, claim_start, claim_end
+        FROM coupon_activity WHERE id = #{activityId}
+    </sql>
+
+    <select id="findClaimEntry" resultMap="claimEntry" flushCache="true" useCache="false">
+        <include refid="selectClaimEntry"/>
+    </select>
+
+    <select id="findForShare" resultMap="claimEntry" flushCache="true" useCache="false">
+        <include refid="selectClaimEntry"/>
         FOR SHARE
     </select>
 
@@ -93,6 +110,13 @@
         UPDATE coupon_activity SET entry_state = 'PAUSED_FOR_INSPECTION'
         WHERE id = #{version.activityId} AND reservation_version = #{version.reservationVersion}
           AND entry_state IN ('OPEN', 'REBUILDING')
+    </update>
+
+    <update id="invalidateRedisContinuity">
+        UPDATE coupon_activity
+        SET entry_state = 'PAUSED_FOR_INSPECTION', redis_server_id = NULL
+        WHERE id = #{version.activityId} AND reservation_version = #{version.reservationVersion}
+          AND (entry_state &lt;&gt; 'PAUSED_FOR_INSPECTION' OR redis_server_id IS NOT NULL)
     </update>
 
     <select id="hasSoldOut" resultType="boolean">

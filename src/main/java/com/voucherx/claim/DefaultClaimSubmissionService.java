@@ -8,7 +8,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
+import com.voucherx.activity.ActivityEntryState;
+import com.voucherx.activity.ActivityVersion;
 import com.voucherx.activity.CouponActivityMapper;
+import com.voucherx.activity.CouponActivityMapper.ClaimEntry;
 import com.voucherx.admission.ClaimRateControlJob;
 import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.coupon.grant.CouponGrantMessage;
@@ -30,7 +33,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
     private final ClaimRegistrationService registration;
     /** 单节点的预占和核实入口。 */
     private final RedisReservationStore reservations;
-    /** 确认入口暂不可用时活动是否存在。 */
+    /** 从主库读取活动当前入口和 Redis 实例基线。 */
     private final CouponActivityMapper activities;
     /** 已确认受理后的首投入口。 */
     private final CouponGrantProducer producer;
@@ -46,7 +49,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      * @param queries 主库申请查回服务
      * @param registration 主库受理服务
      * @param reservations Redis 操作
-     * @param activities 真正的主库活动查询
+     * @param activities 主库活动入口查询
      * @param producer 首投服务
      * @param admission 积压保护
      * @param clock 服务时钟
@@ -84,38 +87,64 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
         } catch (ResultUnavailableException failure) {
             return ClaimSubmissionResult.Problem.UNAVAILABLE;
         }
+        ClaimEntry entry;
+        try {
+            entry = activities.findClaimEntry(command.activityId()).orElse(null);
+        } catch (DataAccessException failure) {
+            return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
+                    : ClaimSubmissionResult.Problem.UNAVAILABLE;
+        }
+        if (entry == null) {
+            return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
+                    : ClaimSubmissionResult.Problem.ACTIVITY_NOT_FOUND;
+        }
+
+        String redisServerId = entry.redisServerId();
+        if (redisServerId == null || redisServerId.isBlank()) {
+            return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
+                    : ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
+        }
+        var version = new ActivityVersion(command.activityId(), entry.reservationVersion());
         if (command.verifyExistingReservation()) {
-            return verify(command);
+            return verify(command, version, redisServerId);
+        }
+        if (entry.entryState() != ActivityEntryState.OPEN) {
+            return ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
         }
         boolean allowed = admission.latestSnapshot()
                 .filter(snapshot -> !snapshot.paused() && clock.instant().isBefore(snapshot.validUntil())).isPresent();
-        return switch (reservations.reserveOrReuse(command, allowed)) {
+        return switch (reservations.reserveOrReuse(command, version, redisServerId, allowed)) {
             case ClaimReservationResult.Held held -> {
                 metrics.recordClaim(held.newlyReserved() ? ClaimEvent.NEW_RESERVATION : ClaimEvent.REPLAY);
-                yield register(command, held.reservation());
+                yield register(command, held.reservation(), redisServerId);
             }
             case ClaimReservationResult.OtherRequestInProgress other ->
                 new ClaimSubmissionResult.OtherRequestInProgress(other.existingRequestId());
-            case ClaimReservationResult.Problem problem -> reject(command, problem);
+            case ClaimReservationResult.Problem problem -> reject(problem);
         };
     }
 
     /**
-     * 对核实请求只读取原占用。查无、归属冲突与未知按独立结果上报。
+     * 凭主库基线只读核实原占用。命中后由登记事务持锁复核，查无时再次确认主库基线仍有效。
      * @param command 原号核实命令
+     * @param version 主库当前活动版本
+     * @param redisServerId 对应的 Redis 实例基线
      * @return 核实或受理后的答复
      */
-    private ClaimSubmissionResult verify(SubmitClaimCommand command) {
+    private ClaimSubmissionResult verify(SubmitClaimCommand command, ActivityVersion version, String redisServerId) {
         try {
-            Optional<ClaimReservation> held = reservations.findExistingReservation(command.activityId(),
+            Optional<ClaimReservation> held = reservations.findExistingReservation(version, redisServerId,
                     command.userId(), command.requestId());
-            return held.<ClaimSubmissionResult>map(reservation -> {
+            if (held.isPresent()) {
                 metrics.recordClaim(ClaimEvent.REPLAY);
-                return register(command, reservation);
-            }).orElse(ClaimSubmissionResult.Problem.RESERVATION_NOT_FOUND);
+                return register(command, held.orElseThrow(), redisServerId);
+            }
+            return activities.findRedisServer(version).filter(redisServerId::equals).isPresent()
+                    ? ClaimSubmissionResult.Problem.RESERVATION_NOT_FOUND
+                    : ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN;
         } catch (ClaimRequestConflictException conflict) {
             return ClaimSubmissionResult.Problem.REQUEST_CONFLICT;
-        } catch (ResultUnavailableException failure) {
+        } catch (ResultUnavailableException | DataAccessException failure) {
             return ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN;
         }
     }
@@ -124,10 +153,12 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      * 拿到可信预占才登记，且只为确认首次提交的申请安排首投。
      * @param command 归属已认证的本次提交
      * @param reservation Redis 持有的原版占用
+     * @param redisServerId Lua 执行时已核实的实例基线
      * @return 主库已知的接受或拒绝原因
      */
-    private ClaimSubmissionResult register(SubmitClaimCommand command, ClaimReservation reservation) {
-        return switch (registration.accept(command, reservation)) {
+    private ClaimSubmissionResult register(SubmitClaimCommand command, ClaimReservation reservation,
+            String redisServerId) {
+        return switch (registration.accept(command, reservation, redisServerId)) {
             case ClaimRegistrationService.Registered registered -> {
                 if (registered.firstAcceptance()) {
                     metrics.recordClaim(ClaimEvent.FIRST_ACCEPTANCE);
@@ -139,20 +170,21 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
                 if (problem == ClaimRegistrationService.Problem.REQUEST_CONFLICT) {
                     LOGGER.atWarn().addKeyValue("reservation", reservation).log("保留与主库归属不符的活跃预占");
                 }
-                yield problem == ClaimRegistrationService.Problem.ENTRY_CHANGED
-                        ? ClaimSubmissionResult.Problem.ENTRY_NOT_READY
-                        : ClaimSubmissionResult.Problem.valueOf(problem.name());
+                yield switch (problem) {
+                    case ENTRY_CHANGED -> ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
+                    case RESERVATION_UNVERIFIED -> ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN;
+                    default -> ClaimSubmissionResult.Problem.valueOf(problem.name());
+                };
             }
         };
     }
 
     /**
-     * 保持各类预占拒绝的业务含义，仅版本不可用时补查活动主键。
-     * @param command 本次普通提交
+     * 将 Redis 的拒绝映射为入口结果并记录本地计数。
      * @param problem Redis 操作的结果
      * @return 面向入口的结果
      */
-    private ClaimSubmissionResult.Problem reject(SubmitClaimCommand command, ClaimReservationResult.Problem problem) {
+    private ClaimSubmissionResult.Problem reject(ClaimReservationResult.Problem problem) {
         return switch (problem) {
             case OVERLOADED -> {
                 metrics.recordClaim(ClaimEvent.OVERLOAD_REJECTION);
@@ -167,22 +199,9 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
                 yield ClaimSubmissionResult.Problem.BUSY;
             }
             case CONNECTION_FAILED -> ClaimSubmissionResult.Problem.BUSY;
-            case VERSION_NOT_READY -> missingActivity(command.activityId());
+            case VERSION_NOT_READY -> ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
             default -> ClaimSubmissionResult.Problem.valueOf(problem.name());
         };
     }
 
-    /**
-     * 区分不存在、已存在但入口未就绪和主库不可核实。
-     * @param activityId 请求中的活动号
-     * @return 由查主库事实决定的拒绝码
-     */
-    private ClaimSubmissionResult.Problem missingActivity(long activityId) {
-        try {
-            return activities.findById(activityId).isPresent() ? ClaimSubmissionResult.Problem.ENTRY_NOT_READY
-                    : ClaimSubmissionResult.Problem.ACTIVITY_NOT_FOUND;
-        } catch (DataAccessException failure) {
-            return ClaimSubmissionResult.Problem.UNAVAILABLE;
-        }
-    }
 }

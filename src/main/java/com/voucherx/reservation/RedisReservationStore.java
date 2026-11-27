@@ -1,5 +1,6 @@
 package com.voucherx.reservation;
 
+import com.voucherx.activity.ActivityVersion;
 import com.voucherx.claim.ClaimRequestConflictException;
 import com.voucherx.claim.SubmitClaimCommand;
 import com.voucherx.common.ResultUnavailableException;
@@ -14,25 +15,30 @@ import java.util.UUID;
 public interface RedisReservationStore {
 
     /**
-     * 获准后一次 Lua 检查领取资格、已领及已有占用。仅在确需新占时检查放行条件、可抢数与令牌，再原子扣减并登记归属及巡检条目。明确业务答复均计入正常调用样本。
+     * 获准后一次 Lua 先核对主库期望版本及实例基线，再检查领取资格、已领及已有占用。仅在确需新占时检查放行条件、可抢数与令牌，再原子扣减并登记归属及巡检条目。明确业务答复均计入正常调用样本。
      *
      * @param command 核实标记为假的普通提交，携本次到达时刻
+     * @param version 主库当前活动版本
+     * @param redisServerId 主库为该版保存的实例基线
      * @param allowNewReservation 入口按当前时钟检查积压快照后得到的放行意见，原占用仍可沿用
      * @return 新占、沿用、其他在途号，或区分本地拒绝、明确业务拒绝、连接失败和未知的结果
      */
-    ClaimReservationResult reserveOrReuse(SubmitClaimCommand command, boolean allowNewReservation);
+    ClaimReservationResult reserveOrReuse(SubmitClaimCommand command, ActivityVersion version, String redisServerId,
+            boolean allowNewReservation);
 
     /**
      * 从可信版本只读核对本号原占用。新预占熔断时仍可查询，查询不扣令牌或名额，不写巡检时间。
      *
-     * @param activityId 原号对应的活动
+     * @param version 原号对应活动的主库当前版本
+     * @param redisServerId 主库为该版保存的实例基线
      * @param userId 认证用户
      * @param requestId 待核实的原申请号
      * @return 匹配的占用及原版本，可信读取完成且查无匹配时为空
      * @throws ClaimRequestConflictException 可信的全局活跃映射已属于其他用户或活动
      * @throws ResultUnavailableException 读取超时或版本数据尚待核查
      */
-    Optional<ClaimReservation> findExistingReservation(long activityId, long userId, UUID requestId)
+    Optional<ClaimReservation> findExistingReservation(ActivityVersion version, String redisServerId, long userId,
+            UUID requestId)
             throws ClaimRequestConflictException, ResultUnavailableException;
 
     /**

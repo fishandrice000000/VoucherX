@@ -55,8 +55,9 @@ if not server or not typeIs(pointer, 'string') then
     return 'UNTRUSTED'
 end
 local current = redis.call('GET', pointer)
-if op == 'find' or op == 'reserve' then
-    version = current
+-- Bind the request to the MySQL authorization on the Redis instance that actually executes it.
+if (op == 'find' or op == 'reserve') and server ~= ARGV[6] then
+    return 'UNTRUSTED'
 end
 if not version then
     return 'ABSENT'
@@ -93,7 +94,7 @@ if op == 'state' then
     return state == 'ABSENT' and 'UNTRUSTED' or state
 end
 if op == 'pause' then
-    if typeIs(meta, 'hash') and redis.call('EXISTS', meta) == 1 then
+    if state == 'READY' or state == 'ENABLED' then
         redis.call('HSET', meta, 'state', 'PAUSED')
         return 'PAUSED'
     end
@@ -174,7 +175,7 @@ if op == 'settle' then
     end
     return 'SETTLED'
 end
-local arrived = ARGV[6]
+local arrived = ARGV[7]
 if arrived < redis.call('HGET', meta, 'start') or arrived >= redis.call('HGET', meta, 'end') then
     return 'OUTSIDE_CLAIM_WINDOW'
 end
@@ -190,13 +191,13 @@ end
 if owner then
     return 'OTHER:' .. owner
 end
-if ARGV[7] ~= 'true' then
+if ARGV[8] ~= 'true' then
     return 'OVERLOADED'
 end
 if redis.call('HGET', meta, 'quota') == '0' then
     return 'NO_QUOTA_AVAILABLE'
 end
-local rate, capacity, delay = tonumber(ARGV[8]), tonumber(ARGV[9]), tonumber(ARGV[10])
+local rate, capacity, delay = tonumber(ARGV[9]), tonumber(ARGV[10]), tonumber(ARGV[11])
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local credit, previous = unpack(redis.call('HMGET', ledger, 'credit', 'last'))

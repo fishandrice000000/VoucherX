@@ -93,11 +93,17 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     /**
      * 先申请许可再提交一次真实脚本，根据连接或消息阶段确定答复。
      * @param command 当前请求的可信身份和到达时间
+     * @param version 主库授权的目标版本
+     * @param redisServerId 主库授权的 Redis 实例基线
      * @param allowNewReservation 当前积压样本是否允许新增占用
      * @return 预占结果或明确的拒绝及未知原因
      */
     @Override
-    public ClaimReservationResult reserveOrReuse(SubmitClaimCommand command, boolean allowNewReservation) {
+    public ClaimReservationResult reserveOrReuse(SubmitClaimCommand command, ActivityVersion version,
+            String redisServerId, boolean allowNewReservation) {
+        if (redisServerId == null || redisServerId.isBlank() || command.activityId() != version.activityId()) {
+            return ClaimReservationResult.Problem.VERSION_NOT_READY;
+        }
         Optional<CircuitBreaker.Permit> acquired = breaker.tryAcquire();
         metrics.recordBreakerState(Operation.NEW_RESERVATION, breaker.state());
         if (acquired.isEmpty()) {
@@ -114,8 +120,9 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
                 return ClaimReservationResult.Problem.CONNECTION_FAILED;
             }
             try {
-                String result = execute(commands, "reserve", Long.toString(command.activityId()), "",
-                        Long.toString(command.userId()), command.requestId().toString(), timeKey(command.arrivedAt()),
+                String result = execute(commands, "reserve", Long.toString(version.activityId()),
+                        Long.toString(version.reservationVersion()), Long.toString(command.userId()),
+                        command.requestId().toString(), redisServerId, timeKey(command.arrivedAt()),
                         Boolean.toString(allowNewReservation), Integer.toString(properties.tokensPerSecond()),
                         Integer.toString(properties.tokenCapacity()),
                         Long.toString(properties.inspectionDelay().toMillis()));
@@ -151,7 +158,8 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
 
     /**
      * 只读核实全局号，可信数据才能给出未命中或归属冲突。
-     * @param activityId 用户申领的活动
+     * @param version 主库当前的活动版本
+     * @param redisServerId 主库保存的该版 Redis 实例基线
      * @param userId 服务端可信用户
      * @param requestId 客户端原号
      * @return 已核实的原占用
@@ -159,12 +167,17 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
      * @throws ResultUnavailableException 当前版本的数据无法验证
      */
     @Override
-    public Optional<ClaimReservation> findExistingReservation(long activityId, long userId, UUID requestId)
-            throws ClaimRequestConflictException, ResultUnavailableException {
-        String answer = call("find", Long.toString(activityId), "", Long.toString(userId), requestId.toString());
+    public Optional<ClaimReservation> findExistingReservation(ActivityVersion version, String redisServerId,
+            long userId,
+            UUID requestId) throws ClaimRequestConflictException, ResultUnavailableException {
+        if (redisServerId == null || redisServerId.isBlank()) {
+            throw untrusted("find");
+        }
+        String answer = versionCall("find", version, Long.toString(userId), requestId.toString(), redisServerId);
         if (answer.startsWith("HELD:")) {
             return Optional
-                    .of(new ClaimReservation(activityId, Long.parseLong(answer.substring(5)), userId, requestId));
+                    .of(new ClaimReservation(version.activityId(), Long.parseLong(answer.substring(5)), userId,
+                            requestId));
         }
         return switch (answer) {
             case "NOT_FOUND" -> Optional.empty();

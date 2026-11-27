@@ -13,8 +13,8 @@ import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.voucherx.activity.ActivityEntryState;
-import com.voucherx.activity.CouponActivity;
 import com.voucherx.activity.CouponActivityMapper;
+import com.voucherx.activity.CouponActivityMapper.ClaimEntry;
 import com.voucherx.activity.TimeWindow;
 import com.voucherx.common.MySqlFailures;
 import com.voucherx.common.ResultUnavailableException;
@@ -75,15 +75,16 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
      *
      * @param command 当前调用的身份、活动、原号与入口到达时刻
      * @param reservation 由可信入口取得的原预占
+     * @param redisServerId Lua 已核实的 Redis 实例基线
      * @return 已提交的申请事实或本次无法登记的原因
      */
     @Override
-    public Acceptance accept(SubmitClaimCommand command, ClaimReservation reservation) {
+    public Acceptance accept(SubmitClaimCommand command, ClaimReservation reservation, String redisServerId) {
         if (command.activityId() != reservation.activityId() || command.userId() != reservation.userId()
                 || !command.requestId().equals(reservation.requestId())) {
             return Problem.REQUEST_CONFLICT;
         }
-        Acceptance accepted = register(command, reservation);
+        Acceptance accepted = register(command, reservation, redisServerId);
         if (accepted instanceof Registered confirmed) {
             metrics.recordAcceptance(confirmed);
         }
@@ -95,14 +96,15 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
      *
      * @param command 当前调用
      * @param reservation 与调用归属一致的预占
+     * @param redisServerId 预占使用的 Redis 实例基线
      * @return 本次已确认的受理结果，或可用原号核实的故障
      */
-    private Acceptance register(SubmitClaimCommand command, ClaimReservation reservation) {
+    private Acceptance register(SubmitClaimCommand command, ClaimReservation reservation, String redisServerId) {
         AtomicBoolean readyToCommit = new AtomicBoolean();
         Acceptance result;
         try {
             result = writes.execute(status -> {
-                Acceptance candidate = insertIfEligible(command, reservation);
+                Acceptance candidate = insertIfEligible(command, reservation, redisServerId);
                 readyToCommit.set(candidate instanceof Registered);
                 return candidate;
             });
@@ -123,26 +125,35 @@ final class MySqlClaimRegistrationService implements ClaimRegistrationService {
             }
             throw failure;
         }
-        if (result == Problem.ENTRY_CHANGED || result == Problem.OUTSIDE_CLAIM_WINDOW) {
+        if (result == Problem.ENTRY_CHANGED || result == Problem.RESERVATION_UNVERIFIED
+                || result == Problem.OUTSIDE_CLAIM_WINDOW) {
             return replay(command, (Problem) result);
         }
         return result;
     }
 
     /**
-     * 持活动共享锁复核版本、开放状态及入口时间。成功写入的同一行保存首次受理时间和补发时间。
+     * 持活动共享锁复核版本、Redis 实例基线、开放状态及入口时间。成功写入的同一行保存首次受理时间和补发时间。
      *
      * @param command 当前调用
      * @param reservation 可信原预占
+     * @param redisServerId 对应预占的实例基线
      * @return 待确认提交的首次受理或新登记未通过的原因
      */
-    private Acceptance insertIfEligible(SubmitClaimCommand command, ClaimReservation reservation) {
-        CouponActivity activity = activities.findForShare(reservation.activityId()).orElse(null);
-        if (activity == null || activity.entryState() != ActivityEntryState.OPEN
-                || activity.reservationVersion() != reservation.reservationVersion()) {
+    private Acceptance insertIfEligible(SubmitClaimCommand command, ClaimReservation reservation,
+            String redisServerId) {
+        ClaimEntry entry = activities.findForShare(reservation.activityId()).orElse(null);
+        if (entry == null) {
             return Problem.ENTRY_CHANGED;
         }
-        TimeWindow window = activity.configuration().claimWindow();
+        if (redisServerId == null || redisServerId.isBlank() || !redisServerId.equals(entry.redisServerId())) {
+            return Problem.RESERVATION_UNVERIFIED;
+        }
+        if (entry.reservationVersion() != reservation.reservationVersion()
+                || entry.entryState() != ActivityEntryState.OPEN) {
+            return Problem.ENTRY_CHANGED;
+        }
+        TimeWindow window = entry.claimWindow();
         if (command.arrivedAt().isBefore(window.start()) || !command.arrivedAt().isBefore(window.end())) {
             return Problem.OUTSIDE_CLAIM_WINDOW;
         }

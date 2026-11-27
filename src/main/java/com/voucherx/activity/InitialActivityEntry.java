@@ -80,7 +80,9 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
             }
             if (activity.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
                 State state = versions.readState(version);
-                if (state == State.ENABLED || state == State.READY) {
+                if (state == State.UNTRUSTED || state == State.ABSENT) {
+                    invalidateContinuity(version);
+                } else if (state == State.ENABLED || state == State.READY) {
                     versions.pauseIfCurrent(version);
                 }
             } else if (activities.hasSoldOut(version)) {
@@ -138,20 +140,24 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
             baseline = activities.findRedisServer(version).orElse(null);
         }
         if (!server.equals(baseline)) {
-            pauseForInspection(version);
+            invalidateContinuity(version);
             return;
         }
         State state = versions.readState(version);
         if (activity.entryState() == ActivityEntryState.REBUILDING && state == State.ABSENT
                 && version.reservationVersion() == 1) {
             if (!versions.prepareIfAbsent(version, server, stock.sumRemaining(activity.id()), window)) {
-                pauseForInspection(version);
+                invalidateContinuity(version);
                 return;
             }
             state = versions.readState(version);
         }
-        if (state != State.READY && state != State.ENABLED) {
+        if (state == State.PAUSED) {
             pauseForInspection(version);
+            return;
+        }
+        if (state != State.READY && state != State.ENABLED) {
+            invalidateContinuity(version);
             return;
         }
         if (activity.entryState() == ActivityEntryState.OPEN && state == State.ENABLED) {
@@ -169,8 +175,25 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
         if (confirmed != null && confirmed.reservationVersion() == version.reservationVersion()
                 && confirmed.entryState() == ActivityEntryState.OPEN && clock.instant().isBefore(window.end())
                 && !versions.enableIfReady(version, server)) {
-            // 可能在打开 MySQL 与启用 Redis 之间丢失了实例或原版数据。
-            pauseForInspection(version);
+            // 先区分可信的暂停状态和在开启期间丢失的实例或原版数据。
+            if (versions.readState(version) == State.PAUSED && server.equals(versions.serverId())) {
+                pauseForInspection(version);
+            } else {
+                invalidateContinuity(version);
+            }
+        }
+    }
+
+    /**
+     * 在主库同一次更新中暂停受理并撤销基线，再尽力停住 Redis 原版入口。
+     * @param version 缺失可信基础的活动版本
+     * @throws ResultUnavailableException 无法确认 Redis 侧暂停是否完成
+     */
+    private void invalidateContinuity(ActivityVersion version) throws ResultUnavailableException {
+        if (activities.invalidateRedisContinuity(version) == 1) {
+            LOGGER.atWarn().addKeyValue("activity_id", version.activityId())
+                    .addKeyValue("reservation_version", version.reservationVersion()).log("活动连续性证据已撤销");
+            versions.pauseIfCurrent(version);
         }
     }
 

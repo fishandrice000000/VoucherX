@@ -60,6 +60,9 @@ import com.zaxxer.hikari.HikariDataSource;
 @Testcontainers
 final class ClaimProcessingIT {
 
+    /** MySQL 受理夹具中模拟由 Lua 核实的实例基线。 */
+    private static final String REDIS_SERVER_ID = "1".repeat(40);
+
     /** Spring 启动前先把此 MySQL 容器迁移到 V1，以便验证现有发布数据可升级。 */
     @Container
     private static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.0")
@@ -296,7 +299,7 @@ final class ClaimProcessingIT {
         assertThat(accept(new ClaimReservation(activityId, 1, 102, closed.requestId()), ARRIVED_AT))
                 .isEqualTo(Problem.REQUEST_CONFLICT);
         assertThat(registration.accept(new SubmitClaimCommand(102, activityId, closed.requestId(), ARRIVED_AT, true),
-                closed)).isEqualTo(Problem.REQUEST_CONFLICT);
+                closed, REDIS_SERVER_ID)).isEqualTo(Problem.REQUEST_CONFLICT);
     }
 
     /**
@@ -438,7 +441,8 @@ final class ClaimProcessingIT {
         var configuration = new ActivityConfiguration("测试活动", 500, quantity, bucketCount, claimWindow, useWindow);
         Published published = (Published) publications.publish(new PublishActivityCommand(MERCHANT,
                 UUID.randomUUID().toString(), configuration, ARRIVED_AT));
-        jdbc.update("UPDATE coupon_activity SET entry_state = 'OPEN' WHERE id = ?", published.activityId());
+        jdbc.update("UPDATE coupon_activity SET entry_state = 'OPEN', redis_server_id = ? WHERE id = ?",
+                REDIS_SERVER_ID, published.activityId());
         return published.activityId();
     }
 
@@ -451,7 +455,7 @@ final class ClaimProcessingIT {
      */
     private Acceptance accept(ClaimReservation reservation, Instant arrivedAt) {
         return registration.accept(new SubmitClaimCommand(reservation.userId(), reservation.activityId(),
-                reservation.requestId(), arrivedAt, false), reservation);
+                reservation.requestId(), arrivedAt, false), reservation, REDIS_SERVER_ID);
     }
 
     /**

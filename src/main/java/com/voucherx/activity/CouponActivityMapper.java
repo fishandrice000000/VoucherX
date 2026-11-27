@@ -1,0 +1,62 @@
+package com.voucherx.activity;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * 普通池 MyBatis 活动行访问契约。发布、登记与恢复服务掌握事务，活动共享锁和条件换版须在同一主库上互斥。
+ */
+public interface CouponActivityMapper {
+
+    /**
+     * 插入活动配置、商家发布号、初始版本及受理状态，由发布事务与全部桶一并提交。
+     *
+     * @param activity 已经分配活动编号的待发布记录
+     */
+    void insert(CouponActivity activity);
+
+    /**
+     * 按活动主键读取当前已提交配置与状态。
+     *
+     * @param activityId 活动编号
+     * @return 活动记录，确实不存在时为空
+     */
+    Optional<CouponActivity> findById(long activityId);
+
+    /**
+     * 在调用方事务内按主键取共享锁，取得受理状态和版本，直至事务提交或回滚。
+     *
+     * @param activityId 受理或受理前关闭对应的活动
+     * @return 已锁定的活动，行不存在时为空
+     */
+    Optional<CouponActivity> findForShare(long activityId);
+
+    /**
+     * 按商家与原发布号读取胜出的活动，供发布重放比对配置。
+     *
+     * @param merchantId 认证商家
+     * @param publishRequestNo 该商家提交的原发布号
+     * @return 原发布事实，查无时为空
+     */
+    Optional<CouponActivity> findByPublishRequest(long merchantId, String publishRequestNo);
+
+    /**
+     * 仅匹配当前版本及状态才更新。换版将版本递增与置为重建中一起提交，其余状态推进保留原版本。
+     *
+     * @param expected 变更针对的原活动版本
+     * @param from 要求匹配的原状态
+     * @param to 要进入的目标状态
+     * @param targetVersion 本次变更后应保存的版本
+     * @return 成功变更一行时为一，未匹配时为零
+     */
+    int changeEntryState(ActivityVersion expected, ActivityEntryState from, ActivityEntryState to, long targetVersion);
+
+    /**
+     * 按活动主键升序分页发现待核查、待重建及可能需要补启用的已开放活动，供恢复任务轮转。
+     *
+     * @param afterActivityId 上一页最后的活动编号，起始取零
+     * @param limit 本页最大行数
+     * @return 本页活动，扫描结束时为空列表
+     */
+    List<CouponActivity> scanForRecovery(long afterActivityId, int limit);
+}

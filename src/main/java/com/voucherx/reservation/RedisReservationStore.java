@@ -1,0 +1,95 @@
+package com.voucherx.reservation;
+
+import com.voucherx.claim.SubmitClaimCommand;
+import com.voucherx.common.ResultUnavailableException;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * 逐笔操作 Redis 名额的边界。适配器持有本进程各活动共用的 newReservationBreaker。只有可能新建占用的调用申请该许可。
+ */
+public interface RedisReservationStore {
+
+    /**
+     * 获准后一次 Lua 检查领取资格、已领及已有占用。仅在确需新占时检查放行条件、可抢数与令牌，再原子扣减并登记归属及巡检条目。明确业务答复均计入正常调用样本。
+     *
+     * @param command 核实标记为假的普通提交，携本次到达时刻
+     * @param allowNewReservation 入口按当前时钟检查积压快照后得到的放行意见，原占用仍可沿用
+     * @return 新占、沿用、其他在途号，或区分本地拒绝、明确业务拒绝、连接失败和未知的结果
+     */
+    ClaimReservationResult reserveOrReuse(SubmitClaimCommand command, boolean allowNewReservation);
+
+    /**
+     * 从可信版本只读核对本号原占用。新预占熔断时仍可查询，查询不扣令牌或名额，不写巡检时间。
+     *
+     * @param activityId 原号对应的活动
+     * @param userId 认证用户
+     * @param requestId 待核实的原申请号
+     * @return 匹配的占用及原版本，可信读取完成且查无匹配时为空
+     * @throws ResultUnavailableException 读取超时或版本数据尚待核查
+     */
+    Optional<ClaimReservation> findExistingReservation(long activityId, long userId, UUID requestId)
+            throws ResultUnavailableException;
+
+    /**
+     * 从仍有未结占用的活动版本分批取到期条目，覆盖已过领取期的活动。读取保留原成员，供进程重启或下一轮再发现。
+     *
+     * @param now 本轮巡检截止时刻，含该时刻
+     * @param limit 本次读取的正整数上限
+     * @return 至多指定条数的原占用
+     * @throws ResultUnavailableException Redis 未返回可信的到期条目
+     */
+    List<ClaimReservation> findDue(Instant now, int limit) throws ResultUnavailableException;
+
+    /**
+     * 原子核对完整归属并调整既有巡检成员的分数，迟到的延期不能重建已经结清的成员。
+     *
+     * @param reservation 本轮读到的原占用
+     * @param nextCheckAt 该成员下次可检查的时刻
+     * @return 匹配已有成员并完成延期时为真
+     * @throws ResultUnavailableException 延期操作的执行结果待核实
+     */
+    boolean postponeIfHeld(ClaimReservation reservation, Instant nextCheckAt) throws ResultUnavailableException;
+
+    /**
+     * 在原活动原版本的一次 Lua 中核对四项归属再处理。在途条目已消失或持有人改变时跳过。重复调用最多返还一个名额。
+     *
+     * @param reservation 已经与主库事实核对的原占用
+     * @param action 由已提交事实决定的名额及标记变更
+     * @return 匹配原占用并执行指定操作时为真
+     * @throws ResultUnavailableException Redis 没有确认操作，保留巡检恢复依据
+     */
+    boolean settleIfHeld(ClaimReservation reservation, Settlement action) throws ResultUnavailableException;
+
+    /**
+     * 一条已确认主库事实对应的原版本操作。
+     */
+    public enum Settlement {
+        /**
+         * 清原占用与巡检条目，保留扣过的名额，在领取期内记已领。
+         */
+        GRANTED,
+
+        /**
+         * 清原占用与巡检条目并返还一个名额。
+         */
+        CLOSED,
+
+        /**
+         * 清原占用、返还名额，在原版补存或保留已领标记。
+         */
+        ALREADY_CLAIMED,
+
+        /**
+         * 清原占用并返还一个名额。
+         */
+        USE_WINDOW_ENDED,
+
+        /**
+         * 暂停原版本的新预占，保留原占用和可再次发现的差异条目，交活动核查。
+         */
+        SOLD_OUT
+    }
+}

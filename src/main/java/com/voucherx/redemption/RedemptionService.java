@@ -13,6 +13,7 @@ public interface RedemptionService {
      *
      * @param command 已认证商家、券、商家原号及本次到达时刻
      * @return 本笔已提交的回执，或本次业务拒绝、依赖不可用及提交待确认
+     * @throws IllegalStateException 已确认本次未提交且发生内部错误
      */
     RedemptionResult redeem(RedeemCouponCommand command);
 
@@ -23,6 +24,7 @@ public interface RedemptionService {
      * @param requestNo 该商家的原核销号
      * @return 原成功凭据，查询完成且未命中时为空
      * @throws ResultUnavailableException 专用池或主库无法完成查询
+     * @throws IllegalStateException 查询发生内部错误
      */
     Optional<RedemptionReceipt> findForMerchant(long merchantId, String requestNo) throws ResultUnavailableException;
 }

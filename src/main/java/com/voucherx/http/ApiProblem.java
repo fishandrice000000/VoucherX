@@ -120,7 +120,7 @@ public record ApiProblem(Code code, UUID existingRequestId) {
         OUTCOME_UNKNOWN,
 
         /**
-         * 500。发布发生内部错误，服务端已确认发布事务回滚。技术原因记录在服务端日志中。
+         * 500。服务端遇到内部错误，写入类操作已确认未提交。技术原因记录在服务端日志中。
          */
         INTERNAL_ERROR
     }

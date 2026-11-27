@@ -15,12 +15,13 @@ import com.voucherx.http.ApiProblem;
 import com.voucherx.http.ApiProblemException;
 import com.voucherx.identity.DevelopmentCredentials.Credential;
 import com.voucherx.identity.DevelopmentCredentials.Role;
+import com.voucherx.redemption.RedemptionController;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 /**
- * 在发布和抢券入口读取正文前，根据已启用的开发凭据绑定可信身份。
+ * 在发布、抢券和核销入口读取正文前，根据已启用的开发凭据绑定可信身份。
  */
 final class PublicationAuthentication implements HandlerInterceptor {
 
@@ -40,7 +41,7 @@ final class PublicationAuthentication implements HandlerInterceptor {
     }
 
     /**
-     * 识别发布或抢券入口，在服务端绑定该操作要求的身份。
+     * 识别发布、抢券和核销入口，在服务端绑定该操作要求的身份。
      *
      * @param request 当前 HTTP 请求
      * @param response 当前 HTTP 响应
@@ -53,13 +54,14 @@ final class PublicationAuthentication implements HandlerInterceptor {
         if (!(handler instanceof HandlerMethod method)) {
             return true;
         }
-        boolean publication = ActivityController.class.isAssignableFrom(method.getBeanType());
+        boolean merchantOperation = ActivityController.class.isAssignableFrom(method.getBeanType())
+                || RedemptionController.class.isAssignableFrom(method.getBeanType());
         boolean claim = ClaimController.class.isAssignableFrom(method.getBeanType());
-        if (!publication && !claim) {
+        if (!merchantOperation && !claim) {
             return true;
         }
         Credential credential = authenticate(request.getHeader(HttpHeaders.AUTHORIZATION));
-        if (publication && credential.role() == Role.MERCHANT) {
+        if (merchantOperation && credential.role() == Role.MERCHANT) {
             request.setAttribute(ActivityController.MERCHANT_ID, credential.merchantId());
         } else if (claim && credential.role() == Role.USER && credential.userId() != null) {
             request.setAttribute(ClaimController.USER_ID, credential.userId());

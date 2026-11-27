@@ -26,7 +26,7 @@
             <idArg name="id" column="id" javaType="_long"/>
             <arg name="merchantId" column="merchant_id" javaType="_long"/>
             <arg name="publishRequestNo" column="publish_request_no" javaType="string"
-                 typeHandler="com.voucherx.activity.PublishRequestNoTypeHandler"/>
+                 typeHandler="com.voucherx.common.Utf8RequestNoTypeHandler"/>
             <arg name="configuration" resultMap="activityConfiguration" javaType="com.voucherx.activity.ActivityConfiguration"/>
             <arg name="reservationVersion" column="reservation_version" javaType="_long"/>
             <arg name="entryState" column="entry_state" javaType="com.voucherx.activity.ActivityEntryState"/>
@@ -39,7 +39,7 @@
          claim_start, claim_end, use_start, use_end, reservation_version, entry_state)
         VALUES
         (#{activity.id}, #{activity.merchantId},
-         #{activity.publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.activity.PublishRequestNoTypeHandler},
+         #{activity.publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.common.Utf8RequestNoTypeHandler},
          #{activity.configuration.name}, #{activity.configuration.faceValueCents}, #{activity.configuration.totalQuantity},
          #{activity.configuration.bucketCount},
          #{activity.configuration.claimWindow.start,jdbcType=DECIMAL,typeHandler=com.voucherx.activity.EpochInstantTypeHandler},
@@ -93,7 +93,7 @@
     <select id="findByPublishRequest" resultMap="activity">
         <include refid="selectActivity"/>
         WHERE merchant_id = #{merchantId}
-          AND publish_request_no = #{publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.activity.PublishRequestNoTypeHandler}
+          AND publish_request_no = #{publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.common.Utf8RequestNoTypeHandler}
     </select>
     <select id="findRedisServer" resultType="string">
         SELECT redis_server_id FROM coupon_activity

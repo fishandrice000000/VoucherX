@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.voucherx.redemption.RedemptionMapper">
+    <resultMap id="redemption" type="com.voucherx.redemption.CouponRedemption">
+        <constructor>
+            <idArg name="couponId" column="coupon_id" javaType="_long"/>
+            <arg name="merchantId" column="merchant_id" javaType="_long"/>
+            <arg name="requestNo" column="request_no" javaType="string"
+                 typeHandler="com.voucherx.common.Utf8RequestNoTypeHandler"/>
+            <arg name="redeemedAt" column="redeemed_at" javaType="java.time.Instant"
+                 typeHandler="com.voucherx.activity.EpochInstantTypeHandler"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="useWindow" type="com.voucherx.activity.TimeWindow">
+        <constructor>
+            <arg name="start" column="use_start" javaType="java.time.Instant"
+                 typeHandler="com.voucherx.activity.EpochInstantTypeHandler"/>
+            <arg name="end" column="use_end" javaType="java.time.Instant"
+                 typeHandler="com.voucherx.activity.EpochInstantTypeHandler"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="couponTerms" type="com.voucherx.redemption.RedemptionMapper$CouponTerms">
+        <constructor>
+            <arg name="merchantId" column="merchant_id" javaType="_long"/>
+            <arg name="useWindow" resultMap="useWindow" javaType="com.voucherx.activity.TimeWindow"/>
+        </constructor>
+    </resultMap>
+
+    <select id="findByRequest" resultMap="redemption">
+        SELECT coupon_id, merchant_id, request_no, redeemed_at
+        FROM coupon_redemption
+        WHERE merchant_id = #{merchantId}
+          AND request_no = #{requestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.common.Utf8RequestNoTypeHandler}
+    </select>
+
+    <select id="findCouponTerms" resultMap="couponTerms">
+        SELECT a.merchant_id, a.use_start, a.use_end
+        FROM user_coupon c
+        JOIN coupon_activity a ON a.id = c.activity_id
+        WHERE c.id = #{couponId}
+    </select>
+
+    <select id="findByCoupon" resultMap="redemption">
+        SELECT coupon_id, merchant_id, request_no, redeemed_at
+        FROM coupon_redemption
+        WHERE coupon_id = #{couponId}
+    </select>
+
+    <insert id="insert">
+        INSERT INTO coupon_redemption (coupon_id, merchant_id, request_no, redeemed_at)
+        VALUES (#{couponId}, #{merchantId},
+                #{requestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.common.Utf8RequestNoTypeHandler},
+                #{redeemedAt,jdbcType=DECIMAL,typeHandler=com.voucherx.activity.EpochInstantTypeHandler})
+    </insert>
+</mapper>

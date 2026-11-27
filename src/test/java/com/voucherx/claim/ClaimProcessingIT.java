@@ -156,7 +156,7 @@ final class ClaimProcessingIT {
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         assertThat(jdbc.queryForList(
                 "SELECT version FROM flyway_schema_history WHERE success = TRUE ORDER BY installed_rank",
-                String.class)).containsExactly("1", "2", "3");
+                String.class)).containsExactly("1", "2", "3", "4");
         var configuration = new ActivityConfiguration("升级前活动", 500, 10, 3,
                 new TimeWindow(WINDOW_START, WINDOW_END), new TimeWindow(WINDOW_START, WINDOW_END));
         assertThat(publications.publish(new PublishActivityCommand(MERCHANT, "P1", configuration, ARRIVED_AT)))

@@ -173,7 +173,7 @@ final class ClaimDeliveryIT {
     }
 
     /**
-     * 端到端验证首投、漏投补发、同号重放、身份和终态结清。
+     * 端到端验证首投、漏投补发、同号重放、身份、终态结清以及商家核销。
      * @throws Exception 无法完成联合组件调用
      */
     @Test
@@ -185,6 +185,14 @@ final class ClaimDeliveryIT {
         long firstCoupon = awaitCoupon(immediate);
         assertThat(submit(activity, immediate, "user-fixture", false).body().path("coupon").path("id").longValue())
                 .isEqualTo(firstCoupon);
+        String redemptionNo = "grant-to-redemption-" + immediate;
+        Reply redeemed = request("POST", "/api/merchant/redemptions", "merchant-fixture",
+                "{\"requestNo\":\"%s\",\"couponId\":%s}".formatted(redemptionNo, firstCoupon));
+        assertThat(redeemed.status()).as(redeemed.body().toString()).isEqualTo(200);
+        assertThat(redeemed.body().path("couponId").longValue()).isEqualTo(firstCoupon);
+        Reply original = request("GET", "/api/merchant/redemptions?requestNo=" + redemptionNo, "merchant-fixture", "");
+        assertThat(original.status()).isEqualTo(200);
+        assertThat(original.body()).isEqualTo(redeemed.body());
         Reply forbidden = request("GET", "/api/claims/" + immediate, "other-fixture", "");
         assertThat(forbidden.status()).isEqualTo(404);
         assertThat(forbidden.cacheControl()).isEqualTo("no-store");

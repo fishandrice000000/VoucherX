@@ -12,7 +12,7 @@ import org.springframework.web.servlet.handler.MappedInterceptor;
 import com.voucherx.identity.DevelopmentCredentials.Credential;
 
 /**
- * 为发布和抢券路由注册认证检查。预置凭据只在显式启用 dev 或 test 的配置环境中参与认证。
+ * 为发布、抢券和核销路由注册认证检查。预置凭据只在显式启用 dev 或 test 的配置环境中参与认证。
  */
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(DevelopmentCredentials.class)

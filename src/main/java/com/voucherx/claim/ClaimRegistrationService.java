@@ -63,12 +63,12 @@ public interface ClaimRegistrationService {
         OUTSIDE_CLAIM_WINDOW,
 
         /**
-         * 主库暂不可用且本次未提交受理。
+         * 已确认本次未提交，主库暂不可用，或同号竞争后暂未取得胜者。调用方保留原号和预占。
          */
         UNAVAILABLE,
 
         /**
-         * 受理事务可能已提交，保留预占等待查回。
+         * 本次受理事务可能已提交，保留原号和预占等待查回。
          */
         OUTCOME_UNKNOWN
     }

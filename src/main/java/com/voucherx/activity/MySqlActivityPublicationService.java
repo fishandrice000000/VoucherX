@@ -9,23 +9,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DuplicateKeyException;
-import org.springframework.dao.RecoverableDataAccessException;
-import org.springframework.dao.TransientDataAccessException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
-import org.springframework.transaction.TransactionSystemException;
-import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.baomidou.mybatisplus.core.incrementer.DefaultIdentifierGenerator;
 import com.voucherx.activity.PublishActivityResult.Problem;
 import com.voucherx.activity.PublishActivityResult.Published;
+import com.voucherx.common.MySqlFailures;
 
 /**
  * 在普通连接池中原子发布活动与库存桶。写事务结束后才确认首发或读取已提交的同号活动。
@@ -243,7 +238,7 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
      */
     private PublishActivityResult handleFailure(PublishActivityCommand command, String stage,
             RuntimeException failure) {
-        if (isTemporaryDatabaseFailure(failure)) {
+        if (MySqlFailures.isTemporary(failure)) {
             LOGGER.atWarn().addKeyValue("merchant_id", command.merchantId())
                     .addKeyValue("publish_request_no", command.publishRequestNo()).addKeyValue("stage", stage)
                     .setCause(failure).log("活动发布暂时不可用");
@@ -255,31 +250,4 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
         throw new IllegalStateException("活动发布遇到内部错误", failure);
     }
 
-    /**
-     * 从 Spring 事务异常取回最先发生的错误，再识别临时数据访问故障和 JDBC 连接错误。
-     * 回滚失败时，Spring 会单独记录原始业务异常并把它保存在事务异常中。
-     *
-     * @param failure 事务退出后报告的异常
-     * @return 首因或其异常链表明数据库暂时不可用时为真
-     */
-    private boolean isTemporaryDatabaseFailure(RuntimeException failure) {
-        Throwable original = failure instanceof TransactionSystemException transactionFailure
-                ? transactionFailure.getOriginalException()
-                : failure;
-        for (Throwable cause = original; cause != null; cause = cause.getCause()) {
-            if (cause instanceof TransientDataAccessException || cause instanceof RecoverableDataAccessException
-                    || cause instanceof DataAccessResourceFailureException
-                    || cause instanceof CannotCreateTransactionException
-                    || cause instanceof TransactionTimedOutException) {
-                return true;
-            }
-            if (cause instanceof SQLException sql) {
-                String sqlState = sql.getSQLState();
-                if (sqlState != null && sqlState.startsWith("08")) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
 }

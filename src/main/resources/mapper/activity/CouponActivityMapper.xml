@@ -50,10 +50,25 @@
          #{activity.entryState,javaType=com.voucherx.activity.ActivityEntryState})
     </insert>
 
-    <select id="findByPublishRequest" resultMap="activity">
+    <sql id="selectActivity">
         SELECT id, merchant_id, publish_request_no, name, face_value_cents, total_quantity, bucket_count,
                claim_start, claim_end, use_start, use_end, reservation_version, entry_state
         FROM coupon_activity
+    </sql>
+
+    <select id="findById" resultMap="activity">
+        <include refid="selectActivity"/>
+        WHERE id = #{activityId}
+    </select>
+
+    <select id="findForShare" resultMap="activity" flushCache="true" useCache="false">
+        <include refid="selectActivity"/>
+        WHERE id = #{activityId}
+        FOR SHARE
+    </select>
+
+    <select id="findByPublishRequest" resultMap="activity">
+        <include refid="selectActivity"/>
         WHERE merchant_id = #{merchantId}
           AND publish_request_no = #{publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.activity.PublishRequestNoTypeHandler}
     </select>

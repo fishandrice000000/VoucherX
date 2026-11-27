@@ -1,4 +1,4 @@
-package com.voucherx.activity;
+package com.voucherx.testing;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -9,13 +9,14 @@ import java.sql.SQLTransientConnectionException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.springframework.jdbc.datasource.DelegatingDataSource;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.zaxxer.hikari.HikariDataSource;
 
 /**
  * 在隔离 MySQL 测试中制造单次连接或提交确认故障。SQL 和事务由实际数据库执行。
  */
-final class PublicationTestDataSource extends DelegatingDataSource implements AutoCloseable {
+public final class TransactionTestDataSource extends DelegatingDataSource implements AutoCloseable {
 
     /** 由测试创建并关闭的普通连接池。 */
     private final HikariDataSource pool;
@@ -28,7 +29,7 @@ final class PublicationTestDataSource extends DelegatingDataSource implements Au
      *
      * @param pool 连接 Testcontainers MySQL 的真实池
      */
-    PublicationTestDataSource(HikariDataSource pool) {
+    public TransactionTestDataSource(HikariDataSource pool) {
         super(pool);
         this.pool = pool;
     }
@@ -38,7 +39,7 @@ final class PublicationTestDataSource extends DelegatingDataSource implements Au
      *
      * @param next 要触发的故障，可用空值清除
      */
-    void faultOnNextTransaction(Fault next) {
+    public void faultOnNextTransaction(Fault next) {
         fault.set(next);
     }
 
@@ -69,7 +70,12 @@ final class PublicationTestDataSource extends DelegatingDataSource implements Au
      * @throws Throwable JDBC 报告的异常，或注入的提交确认丢失异常
      */
     private Object invoke(Connection connection, Method method, Object[] arguments) throws Throwable {
-        if (method.getName().equals("commit")) {
+        if (method.getName().equals("rollback")
+                && fault.compareAndSet(Fault.REPLAY_BORROW_UNAVAILABLE, Fault.BORROW_UNAVAILABLE)) {
+            connection.rollback();
+            return null;
+        }
+        if (method.getName().equals("commit") && !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
             if (fault.compareAndSet(Fault.COMMITTED_WITHOUT_ACK, null)) {
                 connection.commit();
                 throw new SQLTransientConnectionException("test lost commit acknowledgement", "08006");
@@ -97,9 +103,12 @@ final class PublicationTestDataSource extends DelegatingDataSource implements Au
     /**
      * 用来区分主库实际结果及调用方可见结果的测试故障。
      */
-    enum Fault {
+    public enum Fault {
         /** 在发布事务借连接前发现主库不可用。 */
         BORROW_UNAVAILABLE,
+
+        /** 实际回滚后，令紧随其后的同号复查借连接失败。 */
+        REPLAY_BORROW_UNAVAILABLE,
 
         /** MySQL 实际提交，应用收到通信错误。 */
         COMMITTED_WITHOUT_ACK,

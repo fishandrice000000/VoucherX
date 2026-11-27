@@ -41,7 +41,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
 import com.voucherx.VoucherXApplication;
-import com.voucherx.activity.PublicationTestDataSource.Fault;
+import com.voucherx.testing.TransactionTestDataSource;
+import com.voucherx.testing.TransactionTestDataSource.Fault;
 import com.zaxxer.hikari.HikariDataSource;
 
 import tools.jackson.databind.JsonNode;
@@ -96,7 +97,7 @@ final class ActivityPublicationIT {
 
     /** 为真实事务制造阶段明确的单次故障。 */
     @Autowired
-    private PublicationTestDataSource dataSource;
+    private TransactionTestDataSource dataSource;
 
     /** 调整 HTTP 入口时刻以验证截止边界。 */
     @Autowired
@@ -600,12 +601,12 @@ final class ActivityPublicationIT {
          * @return 测试使用的数据源
          */
         @Bean
-        PublicationTestDataSource testDataSource() {
+        TransactionTestDataSource testDataSource() {
             HikariDataSource pool = new HikariDataSource();
             pool.setJdbcUrl(MYSQL.getJdbcUrl());
             pool.setUsername(MYSQL.getUsername());
             pool.setPassword(MYSQL.getPassword());
-            return new PublicationTestDataSource(pool);
+            return new TransactionTestDataSource(pool);
         }
 
         /**

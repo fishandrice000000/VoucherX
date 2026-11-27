@@ -4,12 +4,16 @@ import java.time.Clock;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+
+import com.voucherx.claim.ClaimProcessingProperties;
 
 /**
  * 启动 VoucherX 单体应用，并为 HTTP 入口提供统一的服务端时钟。
  */
 @SpringBootApplication
+@EnableConfigurationProperties(ClaimProcessingProperties.class)
 public class VoucherXApplication {
 
     /**

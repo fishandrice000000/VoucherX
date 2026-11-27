@@ -25,7 +25,7 @@ public interface CouponActivityMapper {
      * @param activityId 活动编号
      * @return 活动记录，确实不存在时为空
      */
-    Optional<CouponActivity> findById(long activityId);
+    Optional<CouponActivity> findById(@Param("activityId") long activityId);
 
     /**
      * 在调用方事务内按主键取共享锁，取得受理状态和版本，直至事务提交或回滚。
@@ -33,7 +33,7 @@ public interface CouponActivityMapper {
      * @param activityId 受理或受理前关闭对应的活动
      * @return 已锁定的活动，行不存在时为空
      */
-    Optional<CouponActivity> findForShare(long activityId);
+    Optional<CouponActivity> findForShare(@Param("activityId") long activityId);
 
     /**
      * 按商家与原发布号读取胜出的活动，供发布重放比对配置。

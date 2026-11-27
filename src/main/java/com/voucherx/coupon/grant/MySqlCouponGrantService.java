@@ -136,7 +136,7 @@ final class MySqlCouponGrantService implements CouponGrantService {
     }
 
     /**
-     * 首桶未扣到时，按新读视图中的候选环形尝试。预算用尽也重新读取一次以区分售罄与竞争。
+     * 预算为一时先从主库正余额候选中选桶，有余额的首桶优先。尝试未扣到时重新读取候选，包括预算耗尽时的售罄复核。
      *
      * @param reservation 申请绑定的原用户及活动
      * @param bucketCount 该活动配置的分桶数
@@ -145,14 +145,26 @@ final class MySqlCouponGrantService implements CouponGrantService {
     private CouponGrantResult grantFromStock(ClaimReservation reservation, int bucketCount) {
         UUID requestId = reservation.requestId();
         int firstBucket = bucketPlan.firstBucket(reservation.userId(), bucketCount);
-        Optional<CouponGrantResult> first = transactions.tryBucket(requestId, firstBucket);
+        int remainingAttempts = properties.maxBucketAttempts();
+        int firstAttempt = firstBucket;
+        if (remainingAttempts == 1) {
+            List<Integer> candidates = readPositiveBuckets(reservation.activityId());
+            if (candidates.isEmpty()) {
+                return transactions.finishIfSoldOut(requestId);
+            }
+            if (!candidates.contains(firstBucket)) {
+                firstAttempt = bucketPlan.orderCandidates(firstBucket, bucketCount, candidates).getFirst();
+            }
+        }
+
+        Optional<CouponGrantResult> first = transactions.tryBucket(requestId, firstAttempt);
         if (first.isPresent()) {
             return first.orElseThrow();
         }
 
-        int remainingAttempts = properties.maxBucketAttempts() - 1;
+        remainingAttempts--;
         while (true) {
-            List<Integer> candidates = reads.execute(status -> buckets.findPositiveBuckets(reservation.activityId()));
+            List<Integer> candidates = readPositiveBuckets(reservation.activityId());
             if (candidates.isEmpty()) {
                 return transactions.finishIfSoldOut(requestId);
             }
@@ -170,6 +182,16 @@ final class MySqlCouponGrantService implements CouponGrantService {
                 }
             }
         }
+    }
+
+    /**
+     * 另起只读事务，以主库最新的一致性读选桶或取得售罄依据。
+     *
+     * @param activityId 已受理申请所属的活动
+     * @return 此次视图中全部有正余额的桶号
+     */
+    private List<Integer> readPositiveBuckets(long activityId) {
+        return reads.execute(status -> buckets.findPositiveBuckets(activityId));
     }
 
     /**

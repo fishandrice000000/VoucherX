@@ -21,8 +21,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -32,6 +36,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.TestPropertySource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
@@ -293,6 +298,135 @@ final class CouponGrantIT {
         }
         assertThat(grants.grantCoupon(racing.requestId())).isInstanceOf(Granted.class);
         assertConservation(activityId, 3);
+    }
+
+    /**
+     * 使用只允许扣减一个候选桶的服务配置，校验首次选择和候选丢失后的裁决。
+     */
+    @Nested
+    @TestPropertySource(properties = "voucherx.claim.max-bucket-attempts=1")
+    final class WithOneBucketAttempt {
+
+        /** 由预算为一的 Spring 应用配置装配的发券服务。 */
+        @Autowired
+        private CouponGrantService singleAttemptGrants;
+
+        /** 核对本组用例实际生效的尝试预算。 */
+        @Autowired
+        private ClaimProcessingProperties singleAttemptProperties;
+
+        /** 作用于预算为一的应用上下文的 Mapper 探针。 */
+        @Autowired
+        private ClaimSqlProbe singleAttemptProbe;
+
+        /**
+         * 由 JUnit 创建本组仅尝试一个桶的用例。
+         */
+        WithOneBucketAttempt() {
+        }
+
+        /**
+         * 确认配置覆盖实际绑定到本组发券服务。
+         */
+        @BeforeEach
+        void usesSingleAttemptConfiguration() {
+            assertThat(singleAttemptProperties.maxBucketAttempts()).isEqualTo(1);
+        }
+
+        /**
+         * 在当前用例结束后移除该应用上下文的 SQL 探针。
+         */
+        @AfterEach
+        void clearProbe() {
+            singleAttemptProbe.clear();
+        }
+
+        /**
+         * 首桶有货时优先从首桶发券。它扣空后，另一申请的一次尝试发出末券并可原号查回。
+         */
+        @Test
+        void grantsLastCouponWithOneAttemptWhenFirstBucketIsEmpty() {
+            long activityId = publishOpen(2, 2, WINDOW_END);
+            ClaimReservation first = pending(activityId, 100);
+            ClaimReservation last = pending(activityId, 102);
+            AtomicInteger debitAttempts = countDebitAttempts();
+
+            assertThat(singleAttemptGrants.grantCoupon(first.requestId())).isInstanceOf(Granted.class);
+            assertThat(debitAttempts.get()).isEqualTo(1);
+            assertThat(bucketBalances(activityId)).containsExactly(0L, 1L);
+
+            CouponGrantResult result = singleAttemptGrants.grantCoupon(last.requestId());
+            assertThat(result).isInstanceOfSatisfying(Granted.class, grant -> {
+                assertThat(grant.firstCompletion()).isTrue();
+                assertThat(singleAttemptGrants.grantCoupon(last.requestId()))
+                        .isEqualTo(new Granted(last, grant.couponId(), false));
+                assertThat(coupons.findByClaimRequest(last.requestId()).orElseThrow().id()).isEqualTo(grant.couponId());
+            });
+            assertThat(debitAttempts.get()).isEqualTo(2);
+            assertThat(row(last.requestId()).status()).isEqualTo(ClaimStatus.SUCCEEDED);
+            assertThat(bucketBalances(activityId)).containsExactly(0L, 0L);
+            assertConservation(activityId, 2);
+        }
+
+        /**
+         * 让真实发券事务抢先扣空初选候选，验证新快照区分整场售罄与仍有余额。
+         *
+         * @param bucketCount 桶数与总发行量，三桶时抢先扣减后还有另一桶
+         */
+        @ParameterizedTest
+        @ValueSource(ints = { 2, 3 })
+        void usesFreshSnapshotWhenSelectedBucketIsTaken(int bucketCount) {
+            long activityId = publishOpen(bucketCount, bucketCount, WINDOW_END);
+            assertThat(transact(pending(activityId, 101), 0)).isInstanceOf(Granted.class);
+            ClaimReservation request = pending(activityId, 102);
+            ClaimReservation competitor = pending(activityId, 103);
+            AtomicInteger debitAttempts = countDebitAttempts();
+            AtomicInteger snapshotReads = new AtomicInteger();
+            CouponGrantResult result;
+            try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+                singleAttemptProbe.on(StockBucketMapper.class, "findPositiveBuckets", operation -> {
+                    Object snapshot = operation.proceed();
+                    if (snapshotReads.incrementAndGet() == 1) {
+                        assertThat(workers.submit(() -> transact(competitor, 1)).get(5, TimeUnit.SECONDS))
+                                .isInstanceOf(Granted.class);
+                    }
+                    return snapshot;
+                });
+                result = singleAttemptGrants.grantCoupon(request.requestId());
+            }
+            assertThat(debitAttempts.get()).isEqualTo(1);
+            assertThat(snapshotReads.get()).isEqualTo(2);
+            assertConservation(activityId, 2);
+            if (bucketCount == 2) {
+                assertThat(result).isEqualTo(new Failed(request, ClaimFailureReason.SOLD_OUT, true));
+                assertThat(row(request.requestId()).failureReason()).isEqualTo(ClaimFailureReason.SOLD_OUT);
+                assertThat(bucketBalances(activityId)).containsExactly(0L, 0L);
+            } else {
+                assertThat(result).isEqualTo(Retry.CONTENTION);
+                assertThat(row(request.requestId()).status()).isEqualTo(ClaimStatus.PENDING);
+                assertThat(bucketBalances(activityId)).containsExactly(0L, 0L, 1L);
+                assertThat(singleAttemptGrants.grantCoupon(request.requestId())).isInstanceOf(Granted.class);
+                assertThat(debitAttempts.get()).isEqualTo(2);
+                assertConservation(activityId, 3);
+            }
+        }
+
+        /**
+         * 只计当前调用线程实际执行的扣桶语句，独立竞争方的扣桶另行验证。
+         *
+         * @return 从登记探针起累计的扣桶尝试数
+         */
+        private AtomicInteger countDebitAttempts() {
+            AtomicInteger attempts = new AtomicInteger();
+            Thread caller = Thread.currentThread();
+            singleAttemptProbe.on(StockBucketMapper.class, "decrementIfAvailable", operation -> {
+                if (Thread.currentThread() == caller) {
+                    attempts.incrementAndGet();
+                }
+                return operation.proceed();
+            });
+            return attempts;
+        }
     }
 
     /**

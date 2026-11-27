@@ -3,7 +3,8 @@ package com.voucherx.coupon.grant;
 import java.util.UUID;
 
 /**
- * 消费者的发券入口。先查主库终态，再协调有界的单桶尝试。首桶扣空后按新快照找正余额桶，整场售罄须有主库一致性读依据。
+ * 消费者的发券入口。先查主库终态，再协调有界的单桶尝试。预算为一时先从正余额快照选桶，预算更多时先尝试首桶。
+ * 扣减未命中后读取新快照，只有整场无正余额才能进入售罄复核。
  */
 public interface CouponGrantService {
 

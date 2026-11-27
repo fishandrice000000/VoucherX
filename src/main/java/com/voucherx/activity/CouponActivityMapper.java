@@ -3,9 +3,13 @@ package com.voucherx.activity;
 import java.util.List;
 import java.util.Optional;
 
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+
 /**
  * 普通池 MyBatis 活动行访问契约。发布、登记与恢复服务掌握事务，活动共享锁和条件换版须在同一主库上互斥。
  */
+@Mapper
 public interface CouponActivityMapper {
 
     /**
@@ -13,7 +17,7 @@ public interface CouponActivityMapper {
      *
      * @param activity 已经分配活动编号的待发布记录
      */
-    void insert(CouponActivity activity);
+    void insert(@Param("activity") CouponActivity activity);
 
     /**
      * 按活动主键读取当前已提交配置与状态。
@@ -38,7 +42,8 @@ public interface CouponActivityMapper {
      * @param publishRequestNo 该商家提交的原发布号
      * @return 原发布事实，查无时为空
      */
-    Optional<CouponActivity> findByPublishRequest(long merchantId, String publishRequestNo);
+    Optional<CouponActivity> findByPublishRequest(@Param("merchantId") long merchantId,
+            @Param("publishRequestNo") String publishRequestNo);
 
     /**
      * 仅匹配当前版本及状态才更新。换版将版本递增与置为重建中一起提交，其余状态推进保留原版本。

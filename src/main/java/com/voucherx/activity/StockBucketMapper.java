@@ -2,17 +2,21 @@ package com.voucherx.activity;
 
 import java.util.List;
 
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+
 /**
  * 普通池访问 stock_bucket 的契约。活动与桶号组成复合主键，同一主库快照内才能判定活动级售罄或重建余额。
  */
+@Mapper
 public interface StockBucketMapper {
 
     /**
-     * 在活动发布事务内批量写入该活动全部库存桶，任一失败随活动一起回滚。
+     * 在活动发布事务内批量写入一组库存桶。各组按桶号覆盖整场活动，任一组失败随活动一起回滚。
      *
-     * @param buckets 按活动配置分配、桶号完整且余额之和等于总量的初值
+     * @param buckets 本组连续桶号及其按活动配置分配的初始余额
      */
-    void insertAll(List<StockBucket> buckets);
+    void insertAll(@Param("buckets") List<StockBucket> buckets);
 
     /**
      * 仅在目标桶有正余额时扣一张。调用方将这一步与建券和申请状态转换置于同一事务。

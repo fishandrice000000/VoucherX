@@ -10,6 +10,7 @@ public interface ActivityPublicationService {
      *
      * @param command 认证商家、发布号、活动配置及服务端记录的到达时刻
      * @return 已提交的活动、参数冲突、配置无效或依赖调用结果
+     * @throws IllegalStateException 活动或库存桶的写入遇到内部错误，事务已回滚
      */
     PublishActivityResult publish(PublishActivityCommand command);
 }

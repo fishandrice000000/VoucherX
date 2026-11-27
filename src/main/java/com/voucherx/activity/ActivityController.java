@@ -8,10 +8,17 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 
+import com.voucherx.http.RequestArrivalFilter;
+
+import tools.jackson.databind.annotation.JsonDeserialize;
+
 /**
  * 商家发布活动的 HTTP 契约。认证层校验凭据后提供绑定的商家编号。缺少或无效凭据返回 401，普通用户返回 403。各入口的错误体统一为 {@link com.voucherx.http.ApiProblem}。
  */
 public interface ActivityController {
+
+    /** 认证层写入可信商家编号的请求属性。 */
+    String MERCHANT_ID = "voucherx.merchantId";
 
     /**
      * 接收一次发布。活动与库存桶提交后即可回复，入口准备按活动状态接续。同商家同号同配置查回原活动，同商家同号换配置返回 409。格式错误返回 400，配置无效返回 422。
@@ -23,8 +30,8 @@ public interface ActivityController {
      * @return 首次提交返回 201 和活动号，重放返回 200 和同一活动号
      */
     @PostMapping(path = "/api/merchant/activities", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<PublishActivityResult.Published> publish(@RequestAttribute("voucherx.merchantId") long merchantId,
-            @RequestAttribute("voucherx.arrivedAt") Instant arrivedAt, @RequestBody PublishRequest request);
+    ResponseEntity<PublishActivityResult.Published> publish(@RequestAttribute(MERCHANT_ID) long merchantId,
+            @RequestAttribute(RequestArrivalFilter.ARRIVED_AT) Instant arrivedAt, @RequestBody PublishRequest request);
 
     /**
      * 发布请求的 JSON 正文。两个窗口都含开始、不含结束。领取截止不晚于用券截止。商家身份由服务端提供。
@@ -37,6 +44,7 @@ public interface ActivityController {
      * @param claimWindow 领取起止时刻，JSON 中使用含时区的 ISO 8601 时间
      * @param useWindow 使用起止时刻，与领取窗口使用相同时间格式
      */
+    @JsonDeserialize(using = PublishRequestDeserializer.class)
     public record PublishRequest(String publishRequestNo, String name, long faceValueCents, long totalQuantity,
             Integer bucketCount, TimeWindow claimWindow, TimeWindow useWindow) {
     }

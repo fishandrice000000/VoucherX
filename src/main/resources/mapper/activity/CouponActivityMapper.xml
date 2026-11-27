@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.voucherx.activity.CouponActivityMapper">
+    <resultMap id="timeWindow" type="com.voucherx.activity.TimeWindow">
+        <constructor>
+            <arg name="start" column="start" javaType="java.time.Instant"
+                 typeHandler="com.voucherx.activity.EpochInstantTypeHandler"/>
+            <arg name="end" column="end" javaType="java.time.Instant"
+                 typeHandler="com.voucherx.activity.EpochInstantTypeHandler"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="activityConfiguration" type="com.voucherx.activity.ActivityConfiguration">
+        <constructor>
+            <arg name="name" column="name" javaType="string"/>
+            <arg name="faceValueCents" column="face_value_cents" javaType="_long"/>
+            <arg name="totalQuantity" column="total_quantity" javaType="_long"/>
+            <arg name="bucketCount" column="bucket_count" javaType="_int"/>
+            <arg name="claimWindow" resultMap="timeWindow" columnPrefix="claim_" javaType="com.voucherx.activity.TimeWindow"/>
+            <arg name="useWindow" resultMap="timeWindow" columnPrefix="use_" javaType="com.voucherx.activity.TimeWindow"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="activity" type="com.voucherx.activity.CouponActivity">
+        <constructor>
+            <idArg name="id" column="id" javaType="_long"/>
+            <arg name="merchantId" column="merchant_id" javaType="_long"/>
+            <arg name="publishRequestNo" column="publish_request_no" javaType="string"
+                 typeHandler="com.voucherx.activity.PublishRequestNoTypeHandler"/>
+            <arg name="configuration" resultMap="activityConfiguration" javaType="com.voucherx.activity.ActivityConfiguration"/>
+            <arg name="reservationVersion" column="reservation_version" javaType="_long"/>
+            <arg name="entryState" column="entry_state" javaType="com.voucherx.activity.ActivityEntryState"/>
+        </constructor>
+    </resultMap>
+
+    <insert id="insert">
+        INSERT INTO coupon_activity
+        (id, merchant_id, publish_request_no, name, face_value_cents, total_quantity, bucket_count,
+         claim_start, claim_end, use_start, use_end, reservation_version, entry_state)
+        VALUES
+        (#{activity.id}, #{activity.merchantId},
+         #{activity.publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.activity.PublishRequestNoTypeHandler},
+         #{activity.configuration.name}, #{activity.configuration.faceValueCents}, #{activity.configuration.totalQuantity},
+         #{activity.configuration.bucketCount},
+         #{activity.configuration.claimWindow.start,jdbcType=DECIMAL,typeHandler=com.voucherx.activity.EpochInstantTypeHandler},
+         #{activity.configuration.claimWindow.end,jdbcType=DECIMAL,typeHandler=com.voucherx.activity.EpochInstantTypeHandler},
+         #{activity.configuration.useWindow.start,jdbcType=DECIMAL,typeHandler=com.voucherx.activity.EpochInstantTypeHandler},
+         #{activity.configuration.useWindow.end,jdbcType=DECIMAL,typeHandler=com.voucherx.activity.EpochInstantTypeHandler},
+         #{activity.reservationVersion},
+         #{activity.entryState,javaType=com.voucherx.activity.ActivityEntryState})
+    </insert>
+
+    <select id="findByPublishRequest" resultMap="activity">
+        SELECT id, merchant_id, publish_request_no, name, face_value_cents, total_quantity, bucket_count,
+               claim_start, claim_end, use_start, use_end, reservation_version, entry_state
+        FROM coupon_activity
+        WHERE merchant_id = #{merchantId}
+          AND publish_request_no = #{publishRequestNo,jdbcType=VARBINARY,typeHandler=com.voucherx.activity.PublishRequestNoTypeHandler}
+    </select>
+</mapper>

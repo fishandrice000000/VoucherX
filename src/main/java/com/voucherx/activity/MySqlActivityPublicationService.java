@@ -18,6 +18,7 @@ import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -87,7 +88,8 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
     }
 
     /**
-     * 检查固定配置并尝试写入。发布号唯一键冲突时，在事务回滚后比对胜者配置。提交阶段失败保留未知结果。
+     * 检查固定配置并尝试写入。发布号唯一键冲突时，在事务回滚后比对胜者配置。
+     * 提交可能已生效时保留未知结果，确认未提交时按原始故障给出答复。
      *
      * @param command 已认证商家、本次入口到达时刻及原号配置
      * @return 已提交的活动或当前可以确认的拒绝和失败原因
@@ -231,20 +233,17 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
     }
 
     /**
-     * 记录已知未提交的暂时故障，或交给 HTTP 层统一处理内部异常。
+     * 处理提交前的失败或重放复查失败。按原始数据库异常分类，记录事务退出时报告的异常。
      *
      * @param command 用于核对商家及原发布号的请求
      * @param stage 发生错误的发布阶段
-     * @param failure 已退出事务时得到的原异常
+     * @param failure 事务退出后报告的异常，可能同时保存写入和回滚两处原因
      * @return 暂时不可用时的服务结果
      * @throws IllegalStateException 已确认未提交，且失败属于内部错误
      */
     private PublishActivityResult handleFailure(PublishActivityCommand command, String stage,
             RuntimeException failure) {
-        if (failure instanceof TransientDataAccessException || failure instanceof RecoverableDataAccessException
-                || failure instanceof DataAccessResourceFailureException
-                || failure instanceof CannotCreateTransactionException
-                || failure instanceof TransactionTimedOutException) {
+        if (isTemporaryDatabaseFailure(failure)) {
             LOGGER.atWarn().addKeyValue("merchant_id", command.merchantId())
                     .addKeyValue("publish_request_no", command.publishRequestNo()).addKeyValue("stage", stage)
                     .setCause(failure).log("活动发布暂时不可用");
@@ -254,5 +253,33 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
                 .addKeyValue("publish_request_no", command.publishRequestNo()).addKeyValue("stage", stage)
                 .setCause(failure).log("活动发布遇到内部错误");
         throw new IllegalStateException("活动发布遇到内部错误", failure);
+    }
+
+    /**
+     * 从 Spring 事务异常取回最先发生的错误，再识别临时数据访问故障和 JDBC 连接错误。
+     * 回滚失败时，Spring 会单独记录原始业务异常并把它保存在事务异常中。
+     *
+     * @param failure 事务退出后报告的异常
+     * @return 首因或其异常链表明数据库暂时不可用时为真
+     */
+    private boolean isTemporaryDatabaseFailure(RuntimeException failure) {
+        Throwable original = failure instanceof TransactionSystemException transactionFailure
+                ? transactionFailure.getOriginalException()
+                : failure;
+        for (Throwable cause = original; cause != null; cause = cause.getCause()) {
+            if (cause instanceof TransientDataAccessException || cause instanceof RecoverableDataAccessException
+                    || cause instanceof DataAccessResourceFailureException
+                    || cause instanceof CannotCreateTransactionException
+                    || cause instanceof TransactionTimedOutException) {
+                return true;
+            }
+            if (cause instanceof SQLException sql) {
+                String sqlState = sql.getSQLState();
+                if (sqlState != null && sqlState.startsWith("08")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }

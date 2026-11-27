@@ -1,17 +1,21 @@
 package com.voucherx.activity;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -30,6 +34,7 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.test.context.ActiveProfiles;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -233,6 +238,54 @@ final class ActivityPublicationIT {
         assertThat(retry.status()).isEqualTo(201);
         assertThat(bucketBalances(retry.activityId())).hasSize(130);
         assertThat(bucketBalances(retry.activityId()).stream().mapToLong(Long::longValue).sum()).isEqualTo(258);
+        assertThat(activityCount()).isEqualTo(1);
+    }
+
+    /**
+     * 写入第二组桶时断开 MySQL 会话，核对整笔未提交以及原号可以重提。
+     *
+     * @throws Exception 隔离数据库连接不可用，或未在时限内取得 HTTP 答复
+     */
+    @Test
+    void returnsUnavailableWhenBucketWriteLosesConnection() throws Exception {
+        ObjectNode body = publishBody("P1").put("totalQuantity", 130).put("bucketCount", 130);
+        jdbc.execute("""
+                CREATE TRIGGER publication_test_bucket_disconnect
+                BEFORE INSERT ON stock_bucket FOR EACH ROW
+                BEGIN
+                    IF NEW.bucket_no = 64 THEN
+                        DO GET_LOCK('publication_test_bucket_writer', 0);
+                        DO GET_LOCK('publication_test_bucket_gate', 15);
+                        DO RELEASE_LOCK('publication_test_bucket_gate');
+                        DO RELEASE_LOCK('publication_test_bucket_writer');
+                    END IF;
+                END
+                """);
+        try (ExecutorService requests = Executors.newVirtualThreadPerTaskExecutor();
+                Connection observer = DriverManager.getConnection(MYSQL.getJdbcUrl(), MYSQL.getUsername(),
+                        MYSQL.getPassword())) {
+            JdbcTemplate observerJdbc = new JdbcTemplate(new SingleConnectionDataSource(observer, true));
+            assertThat(observerJdbc.queryForObject("SELECT GET_LOCK('publication_test_bucket_gate', 0)", Integer.class))
+                    .isEqualTo(1);
+
+            // 只有处理 64 号桶的写会话才会持有标记锁，观察连接关闭前它无法越过下一把锁。
+            Future<Reply> pending = requests.submit(() -> post(MERCHANT, body));
+            long writerId = await().alias("MySQL 写会话到达 64 号桶").atMost(Duration.ofSeconds(7))
+                    .until(() -> observerJdbc.queryForObject("SELECT IS_USED_LOCK('publication_test_bucket_writer')",
+                            Long.class), Objects::nonNull);
+            observerJdbc.execute("KILL CONNECTION " + writerId);
+
+            assertProblem(pending.get(10, TimeUnit.SECONDS), 503, "TEMPORARILY_UNAVAILABLE");
+            assertNoPublication();
+        } finally {
+            jdbc.execute("DROP TRIGGER publication_test_bucket_disconnect");
+        }
+
+        Reply retry = post(MERCHANT, body);
+        assertThat(retry.status()).isEqualTo(201);
+        List<Long> balances = bucketBalances(retry.activityId());
+        assertThat(balances).hasSize(130);
+        assertThat(balances.stream().mapToLong(Long::longValue).sum()).isEqualTo(130);
         assertThat(activityCount()).isEqualTo(1);
     }
 

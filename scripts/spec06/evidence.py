@@ -106,3 +106,63 @@ def load_counts(plan, replies):
         "statuses": dict(Counter(f"{row['kind']}:{row.get('status')}:{(row.get('body') or {}).get('code', '')}"
                                  for row in replies)),
     }
+
+
+def database_work(before, after, sent):
+    """从窗口前后 MySQL 摘要差计算业务点读、写入和核账成本。"""
+    values = Counter()
+    tables = r"\b(?:coupon_activity|stock_bucket|claim_request|user_coupon|coupon_redemption)\b"
+    point_filter = re.compile(r"\bwhere\s+(?:\w+\s*\.\s*)?"
+                              r"(?:request_id|id|claim_request_id|coupon_id)\s*=\s*\?"
+                              r"|\bwhere\s+(?:merchant_id|activity_id)\s*=\s*\?\s+and\s+"
+                              r"(?:request_no|user_id)\s*=\s*\?")
+    for digest, current in after.items():
+        if len(current) != 4:
+            continue
+        old = before.get(digest, [0, 0, 0, 0])
+        calls, scanned, affected, time_ps = [count - prior for count, prior in zip(current, old, strict=True)]
+        statement = digest.lower().replace("`", "")
+        if calls <= 0 or not re.search(tables, statement):
+            continue
+        if statement.startswith("select"):
+            if point_filter.search(statement) and "count (" not in statement:
+                values["business_point_reads"] += calls
+            if "discrepancy_count" in statement or "minimum_bucket_no" in statement:
+                values["audit_sql_calls"] += calls
+                values["audit_rows_examined"] += scanned
+                values["audit_sql_elapsed_ps"] += time_ps
+        if statement.startswith(("insert ", "update ", "delete ")):
+            values["business_write_statements"] += calls
+            values["business_rows_affected"] += affected
+    return {
+        **values,
+        "business_point_reads_per_10000": 10000 * values["business_point_reads"] / sent if sent else None,
+        "business_writes_per_10000": 10000 * values["business_write_statements"] / sent if sent else None,
+        "innodb_rows_read": after.get("Innodb_rows_read", [0])[0] - before.get("Innodb_rows_read", [0])[0],
+        "innodb_row_lock_waits": after.get("Innodb_row_lock_waits", [0])[0] - before.get("Innodb_row_lock_waits", [0])[0],
+        "innodb_row_lock_time_ms":
+            after.get("Innodb_row_lock_time", [0])[0] - before.get("Innodb_row_lock_time", [0])[0],
+    }
+
+
+def activity_rejections(replies):
+    """各活动本轮唯一首申请号按回执分类，并标出发生器漏发和回执未知。"""
+    activities = {}
+    for row in replies:
+        if row["kind"] != "claim":
+            continue
+        counts = activities.setdefault(str(row["activity"]), Counter())
+        counts["planned"] += 1
+        if not row["sent"]:
+            counts["generator_omitted"] += 1
+            continue
+        counts["sent"] += 1
+        if row["status"] in (200, 202):
+            counts["recorded"] += 1
+        elif row["status"] is None:
+            counts["unknown_transport"] += 1
+        else:
+            code = row["body"].get("code", f"http_{row['status']}")
+            counts[code] += 1
+    return {key: {**counts, "busy_rate": counts["BUSY"] / counts["sent"] if counts["sent"] else None}
+            for key, counts in activities.items()}

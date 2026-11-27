@@ -21,10 +21,12 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -41,6 +43,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -54,8 +57,10 @@ import com.voucherx.activity.ActivityEntryService;
 import com.voucherx.activity.ActivityVersion;
 import com.voucherx.activity.CouponActivityMapper;
 import com.voucherx.activity.TimeWindow;
+import com.voucherx.admission.ClaimRateControlJob;
 import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.coupon.grant.CouponGrantConsumer;
+import com.voucherx.coupon.grant.CouponGrantConsumer.Acknowledgement;
 import com.voucherx.coupon.grant.CouponGrantMessage;
 import com.voucherx.coupon.grant.CouponGrantProducer;
 import com.voucherx.coupon.grant.CouponGrantService;
@@ -65,6 +70,7 @@ import com.voucherx.reservation.RedisReservationStore;
 import com.voucherx.reservation.RedisReservationVersionStore;
 import com.voucherx.reservation.ReservationInspectionJob;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -87,6 +93,7 @@ import tools.jackson.databind.ObjectMapper;
                 "voucherx.claim.delivery.scan-delay=200ms",
                 "voucherx.claim.delivery.retry-interval=2s",
                 "voucherx.claim.delivery.send-timeout=3s",
+                "voucherx.claim.delivery.max-redeliveries=1",
                 "voucherx.claim.entry-scan-delay=1h",
                 "voucherx.claim.inspection-scan-delay=1h",
                 "voucherx.claim.zero-quota-sustained=100ms",
@@ -146,6 +153,12 @@ final class ClaimDeliveryIT {
     /** 在真实 MySQL 更新之后模拟丢失应用可见的回执。 */
     @Autowired
     private ClaimSqlProbe sqlProbe;
+    /** 读取入口实际使用的最近完整积压样本。 */
+    @Autowired
+    private ClaimRateControlJob admission;
+    /** 查看应用确认的耗尽与恢复事件。 */
+    @Autowired
+    private MeterRegistry meters;
     /** 核对两次主库点查均未命中。 */
     @Autowired
     private ClaimQueryService queries;
@@ -230,6 +243,176 @@ final class ClaimDeliveryIT {
                 activity)).isZero();
         await().atMost(Duration.ofSeconds(10)).untilAsserted(
                 () -> assertThat(redis("HLEN", "voucherx:activity:" + activity + ":1:holders")).isEqualTo("0"));
+    }
+
+    /**
+     * 暂停主库采样跨过原有效期，验证入口拒绝新占而原号核实照常。
+     * @throws Exception 无法得到实际的采样和主库提交同步点
+     */
+    @Test
+    void stopsNewHttpReservationsWhenTheOriginalSampleExpires() throws Exception {
+        long activity = publish(3);
+        UUID accepted = UUID.randomUUID();
+        await().atMost(Duration.ofSeconds(5))
+                .until(() -> admission.latestSnapshot().filter(snapshot -> !snapshot.paused()).isPresent());
+        assertThat(submit(activity, accepted, "user-fixture", false).status()).isEqualTo(202);
+        long originalCoupon = awaitCoupon(accepted);
+
+        var entered = new CountDownLatch(1);
+        var resumed = new CountDownLatch(1);
+        sqlProbe.on(ClaimRequestMapper.class, "readTotals", call -> {
+            entered.countDown();
+            if (!resumed.await(10, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("测试未解除采样同步点");
+            }
+            return call.proceed();
+        });
+        UUID newRequest = UUID.randomUUID();
+        try {
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            var previous = admission.latestSnapshot().orElseThrow();
+            await().atMost(Duration.ofSeconds(7)).until(() -> !Instant.now().isBefore(previous.validUntil()));
+            assertThat(admission.latestSnapshot()).contains(previous);
+            Reply busy = submit(activity, newRequest, "other-fixture", false);
+            assertThat(busy.status()).isEqualTo(503);
+            assertThat(busy.body().path("code").asString()).isEqualTo("BUSY");
+            assertThat(queries.findForUser(902, newRequest)).isEmpty();
+            Reply replay = submit(activity, accepted, "user-fixture", true);
+            assertThat(replay.status()).isEqualTo(200);
+            assertThat(replay.body().path("coupon").path("id").longValue()).isEqualTo(originalCoupon);
+        } finally {
+            sqlProbe.clear();
+            resumed.countDown();
+        }
+        await().atMost(Duration.ofSeconds(6)).until(() -> admission.latestSnapshot()
+                .filter(snapshot -> !snapshot.paused() && Instant.now().isBefore(snapshot.validUntil())).isPresent());
+        assertThat(submit(activity, newRequest, "other-fixture", false).status()).isEqualTo(202);
+        assertThat(awaitCoupon(newRequest)).isNotEqualTo(originalCoupon);
+    }
+
+    /**
+     * 主库已提交后让第一次消费交回重投，真实 Broker 再次交付时沿用原券。
+     * @throws Exception 联合组件在测试预算内没有完成两次交付
+     */
+    @Test
+    void keepsOneGrantWhenTheFirstCommittedDeliveryIsResent() throws Exception {
+        long activity = publish(2);
+        UUID request = UUID.randomUUID();
+        var deliveries = new AtomicInteger();
+        doAnswer(call -> {
+            Acknowledgement result = (Acknowledgement) call.callRealMethod();
+            assertThat(result).isEqualTo(Acknowledgement.ACKNOWLEDGE);
+            return deliveries.incrementAndGet() == 1 ? Acknowledgement.RETRY : result;
+        }).when(consumer).consume(argThat(message -> message != null && message.claimRequestId().equals(request)));
+
+        assertThat(submit(activity, request, "user-fixture", false).status()).isEqualTo(202);
+        long originalCoupon = awaitCoupon(request);
+        await().atMost(Duration.ofSeconds(24)).until(() -> deliveries.get() >= 2);
+        assertThat(awaitCoupon(request)).isEqualTo(originalCoupon);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_coupon WHERE activity_id = ?", Long.class, activity))
+                .isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM stock_bucket WHERE activity_id = ?",
+                Long.class, activity)).isEqualTo(1);
+    }
+
+    /**
+     * Broker 暂停期间实际发送没有确认，解除故障后保留原号补发。
+     * @throws Exception 真实 Broker 或测试申请无法到达同步点
+     */
+    @Test
+    void recoversTheOriginalRequestAfterTheBrokerDoesNotConfirmSend() throws Exception {
+        long activity = publish(3);
+        UUID warmup = UUID.randomUUID();
+        assertThat(submit(activity, warmup, "other-fixture", false).status()).isEqualTo(202);
+        assertThat(awaitCoupon(warmup)).isPositive();
+
+        UUID request = UUID.randomUUID();
+        doReturn(false).when(producer).enqueueFirst(argThat(message -> message != null
+                && message.claimRequestId().equals(request)));
+        assertThat(submit(activity, request, "user-fixture", false).status()).isEqualTo(202);
+        String requestHex = request.toString().replace("-", "");
+        assertThat(jdbc.update("UPDATE claim_request SET next_retry_at = UNIX_TIMESTAMP() + 3600 "
+                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex)).isEqualTo(1);
+
+        var docker = DockerClientFactory.instance().client();
+        try (var permit = producer.tryAcquireSend(new CouponGrantMessage(request)).orElseThrow()) {
+            docker.pauseContainerCmd(BROKER.getContainerId()).exec();
+            try {
+                assertThat(permit.send()).isEqualTo(CouponGrantProducer.SendResult.CONFIRMATION_UNKNOWN);
+            } finally {
+                docker.unpauseContainerCmd(BROKER.getContainerId()).exec();
+            }
+        }
+        jdbc.update("UPDATE claim_request SET next_retry_at = UNIX_TIMESTAMP() - 1 "
+                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex);
+        long granted = awaitCoupon(request);
+        assertThat(granted).isPositive();
+        assertThat(queries.findForUser(901, request).orElseThrow().coupon().id()).isEqualTo(granted);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_coupon WHERE activity_id = ?", Long.class, activity))
+                .isEqualTo(2);
+    }
+
+    /**
+     * 观察真实 Broker 死信偏移增加，再由主库补发同一个原号并结清告警。
+     * @throws Exception Broker、数据库或 HTTP 在预算内没有确认
+     */
+    @Test
+    void confirmsBrokerDeadLetterThenRecoversFromThePendingRequest() throws Exception {
+        long activity = publish(2);
+        UUID request = UUID.randomUUID();
+        long originalOffset = deadLetterEndOffset();
+        double exhausted = observationCount("message_redelivery_exhausted");
+        double recovered = observationCount("message_exhaustion_recovered");
+        var withhold = new AtomicBoolean(true);
+        doReturn(false).when(producer).enqueueFirst(argThat(message -> message != null
+                && message.claimRequestId().equals(request)));
+        doAnswer(call -> withhold.get() ? Acknowledgement.RETRY : call.callRealMethod())
+                .when(consumer)
+                .consume(argThat(message -> message != null && message.claimRequestId().equals(request)));
+
+        assertThat(submit(activity, request, "user-fixture", false).status()).isEqualTo(202);
+        String requestHex = request.toString().replace("-", "");
+        assertThat(jdbc.update("UPDATE claim_request SET next_retry_at = UNIX_TIMESTAMP() + 3600 "
+                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex)).isEqualTo(1);
+        try (var permit = producer.tryAcquireSend(new CouponGrantMessage(request)).orElseThrow()) {
+            assertThat(permit.send()).isEqualTo(CouponGrantProducer.SendResult.CONFIRMED);
+        }
+        await().atMost(Duration.ofSeconds(24))
+                .until(() -> observationCount("message_redelivery_exhausted") > exhausted);
+        await().pollInterval(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(25))
+                .until(() -> deadLetterEndOffset() > originalOffset);
+        assertThat(queries.findForUser(901, request).orElseThrow().status()).isEqualTo(ClaimStatus.PENDING);
+
+        withhold.set(false);
+        assertThat(jdbc.update("UPDATE claim_request SET next_retry_at = UNIX_TIMESTAMP() - 1 "
+                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex)).isEqualTo(1);
+        assertThat(awaitCoupon(request)).isPositive();
+        await().atMost(Duration.ofSeconds(8)).until(() -> observationCount("message_exhaustion_recovered") > recovered);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_coupon WHERE activity_id = ?", Long.class, activity))
+                .isEqualTo(1);
+    }
+
+    /**
+     * 读 Broker 死信队列实际末尾位置。首次死信生成前没有对应主题。
+     * @return 此测试消费组死信队列的末尾总偏移
+     * @throws Exception 无法执行容器内 Broker 管理命令
+     */
+    private long deadLetterEndOffset() throws Exception {
+        var status = BROKER.execInContainer("sh", "mqadmin", "topicStatus", "-n", "namesrv:9876",
+                "-t", "%DLQ%voucherx-grant-consumer");
+        return status.getStdout().lines().map(line -> line.strip().split("\\s+"))
+                .filter(fields -> fields.length >= 4 && fields[3].matches("[0-9]+"))
+                .mapToLong(fields -> Long.parseLong(fields[3])).sum();
+    }
+
+    /**
+     * 读取指定类别的运行事件计数。
+     * @param event 受控指标标签
+     * @return 本进程累计记录次数
+     */
+    private double observationCount(String event) {
+        var counter = meters.find("voucherx.operation.events").tag("event", event).counter();
+        return counter == null ? 0 : counter.count();
     }
 
     /**

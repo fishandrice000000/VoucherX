@@ -23,7 +23,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 import uuid
 
-from evidence import confirmation_pairs, events, inspect_receipts, load_counts, percentile, write_json
+from evidence import (activity_rejections, confirmation_pairs, database_work, events, inspect_receipts,
+                      load_counts, percentile, write_json)
 
 ROOT = Path(__file__).resolve().parents[2]
 MYSQL, REDIS, MQ = "mysql:8.0", "redis:7.4-alpine", "apache/rocketmq:5.3.4"
@@ -179,7 +180,12 @@ class Services:
             entered = datetime.now(timezone.utc)
             yield {"at": iso(entered), "bucket_rows": lines, "planned_duration_s": seconds}
         finally:
-            process.communicate(input="ROLLBACK;\n", timeout=10)
+            try:
+                process.communicate(input="ROLLBACK;\n", timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
 
     def initialize_broker(self, topic, consumer):
         for action, flag, name in (("updateTopic", "-t", topic), ("updateSubGroup", "-g", consumer)):
@@ -510,6 +516,11 @@ def metric_snapshot(app):
                                            "uri:/api/activities/{activityId}/claims")
     counters["redemption_arrived"] = app.metric("http.server.requests", "method:POST",
                                                 "uri:/api/merchant/redemptions")
+    counters["entry_by_event"] = {
+        key: app.metric("voucherx.claim.entry", f"event:{key}")
+        for key in ("new_reservation", "first_acceptance", "overload_rejection", "breaker_rejection",
+                    "no_quota", "replay")
+    }
     counters["pools"] = {
         pool: {name: app.metric(f"hikaricp.connections.{name}", f"pool:{pool}")
                for name in ("active", "pending", "acquire", "timeout")}
@@ -630,8 +641,16 @@ def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
                                     if point["at_s"] < 2 * args.seconds and point["pending"] is not None), default=0)
             recovery = next((point["at_s"] - released for point in samples if point["at_s"] >= released
                              and point["pending"] is not None and point["pending"] <= baseline_pending), None)
+        entry_counts = {
+            key: (count_measurement(value) or 0)
+            - (count_measurement(before_metrics["entry_by_event"][key]) or 0)
+            for key, value in after_metrics["entry_by_event"].items()
+        }
         metrics = {
-            "label": label, "confirmed_new_vouchers": at_end["window_coupons"] - before_coupons,
+            "label": label, "entry_counts": entry_counts,
+            "entry_rate": {key: count / duration for key, count in entry_counts.items()},
+            "activity_rejections": activity_rejections(replies),
+            "database_work": database_work(mysql_before, mysql_after, len(sent_in_window)), "confirmed_new_vouchers": at_end["window_coupons"] - before_coupons,
             "actual_grants_per_second": (at_end["window_coupons"] - before_coupons) / duration,
             "redemption_samples": len(expected), "redemption_success": red_success,
             "redemption_success_rate": red_success / len(expected) if expected else None,
@@ -710,10 +729,15 @@ def restart_trial(db, args, tracing):
                     and (result["status"] != "SUCCEEDED" or stored.get("coupon") == int(result["coupon"]["id"])))
         invalid = sorted(request for request, row in completed.items() if not confirms(row))
         recorded = [(datetime.fromisoformat(result["time"]) - reboot_at).total_seconds() for result in completed.values()]
+        confirmations = {event["claim_request_id"]: (datetime.fromisoformat(event["confirmed_at"]) - reboot_at).total_seconds()
+                         for event in confirmation_events if event["event"] == "claim_terminal_confirmed"
+                         and event.get("first_completion") == "true"}
         report = {"originals": originals, "stop_before_first_send": True, "restart_at": iso(reboot_at),
                   "terminal_count": len(completed), "remaining": sorted(originals.keys() - completed.keys()),
                   "first_terminal_observed_s": min(recorded, default=None),
                   "all_terminal_observed_s": max(recorded) if len(completed) == len(originals) else None,
+                  "first_terminal_confirmed_s": min(confirmations.values(), default=None),
+                  "all_terminal_confirmed_s": max(confirmations.values()) if len(confirmations) == len(originals) else None,
                   "origins_with_inconsistent_receipt": invalid,
                   "violations": after["violations"], "trace_ids": sorted({
                       event["trace_id"] for event in confirmation_events if "trace_id" in event}),
@@ -778,7 +802,9 @@ def paired_report(round_pairs, thresholds):
                         "actual_grant_rate": item["actual_grants_per_second"] >= thresholds["grant_rate_min"],
                         "business": not item["business_violations"],
                         "generator": item["shed"] == 0,
-                        "drained": item["drained"]}
+                        "drained": item["drained"],
+                        "fault_hit": any("released_offset_s" in fault for fault in item["faults"])
+                        if suite == "admission" else None}
             a_p99, b_p99 = left["redemption_p99_ms"], right["redemption_p99_ms"]
             results[suite].append({
                 "a": left["label"], "b": right["label"], "a_pass": grade(left), "b_pass": grade(right),

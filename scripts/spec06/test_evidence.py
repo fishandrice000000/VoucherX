@@ -3,7 +3,7 @@
 from decimal import Decimal
 import unittest
 
-from evidence import confirmation_pairs, epoch_seconds, inspect_receipts
+from evidence import activity_rejections, confirmation_pairs, database_work, epoch_seconds, inspect_receipts
 
 
 class EvidenceTest(unittest.TestCase):
@@ -37,3 +37,20 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(report["missing_acceptance"], ["missing-accept"])
         self.assertEqual(report["missing_terminal"], ["missing-terminal"])
         self.assertEqual(report["reversed_clocks"], ["reversed"])
+
+
+    def test_database_cost_and_first_requests_have_explicit_denominators(self):
+        point = "SELECT id FROM `claim_request` WHERE `request_id` = ?"
+        write = "UPDATE `stock_bucket` SET remaining_quantity = ?"
+        scan = "SELECT d.*, COUNT (*) OVER () AS discrepancy_count FROM claim_request d"
+        before = {point: [2, 2, 0, 100]}
+        after = {point: [5, 5, 0, 200], write: [2, 2, 1, 200], scan: [1, 12, 0, 400]}
+        cost = database_work(before, after, 10)
+        self.assertEqual(cost["business_point_reads_per_10000"], 3000)
+        self.assertEqual(cost["business_writes_per_10000"], 2000)
+        self.assertEqual(cost["audit_rows_examined"], 12)
+        data = [{"kind": "claim", "activity": 1, "sent": True, "status": 503, "body": {"code": "BUSY"}},
+                {"kind": "claim", "activity": 1, "sent": False},
+                {"kind": "claim", "activity": 1, "sent": True, "status": 409,
+                 "body": {"code": "NO_QUOTA_AVAILABLE"}}]
+        self.assertEqual(activity_rejections(data)["1"]["busy_rate"], 0.5)

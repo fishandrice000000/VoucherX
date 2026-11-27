@@ -1,7 +1,6 @@
 package com.voucherx.activity;
 
 import java.nio.charset.StandardCharsets;
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -109,7 +108,8 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
                         .log("无法确认活动发布事务的提交结果");
                 return Problem.OUTCOME_UNKNOWN;
             }
-            if (failure instanceof DuplicateKeyException duplicate && isPublishKeyConflict(duplicate)) {
+            if (failure instanceof DuplicateKeyException duplicate
+                    && MySqlFailures.isDuplicateKey(duplicate, PUBLISH_KEY)) {
                 return replay(command);
             }
             return handleFailure(command, "write", failure);
@@ -212,22 +212,6 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
     }
 
     /**
-     * 检查 MySQL 重复键异常报告的索引。活动主键和桶主键冲突由内部异常路径处理。
-     *
-     * @param duplicate 已回滚写事务报告的重复键错误
-     * @return 错误来自商家与原发布号唯一键时为真
-     */
-    private boolean isPublishKeyConflict(DuplicateKeyException duplicate) {
-        for (Throwable cause = duplicate; cause != null; cause = cause.getCause()) {
-            if (cause instanceof SQLException sql && sql.getErrorCode() == 1062 && sql.getMessage() != null) {
-                String message = sql.getMessage();
-                return message.endsWith("'" + PUBLISH_KEY + "'") || message.endsWith("." + PUBLISH_KEY + "'");
-            }
-        }
-        return false;
-    }
-
-    /**
      * 处理提交前的失败或重放复查失败。按原始数据库异常分类，记录事务退出时报告的异常。
      *
      * @param command 用于核对商家及原发布号的请求
@@ -249,5 +233,4 @@ final class MySqlActivityPublicationService implements ActivityPublicationServic
                 .setCause(failure).log("活动发布遇到内部错误");
         throw new IllegalStateException("活动发布遇到内部错误", failure);
     }
-
 }

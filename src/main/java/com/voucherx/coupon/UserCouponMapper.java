@@ -32,7 +32,7 @@ public interface UserCouponMapper {
     /**
      * 在单桶发券事务中插入用户券，发券时刻取 MySQL 当前时间。来源号或限领唯一键冲突时由上层回滚整笔尝试并重新读取主库。
      *
-     * @param coupon 已分配券号并与原申请归属相同的券
+     * @param coupon 待写入的券号和来源归属，发券时刻由 SQL 填充
      */
     void insert(@Param("coupon") UserCoupon coupon);
 }

@@ -25,7 +25,7 @@ public interface StockBucketMapper {
      * @param bucketNo 本次尝试的单一桶号
      * @return 扣到一张返回一，本桶未命中返回零
      */
-    int decrementIfAvailable(long activityId, int bucketNo);
+    int decrementIfAvailable(@Param("activityId") long activityId, @Param("bucketNo") int bucketNo);
 
     /**
      * 在主库一次新的一致性读中找出该活动全部正余额桶。查询失败走异常路径。
@@ -33,7 +33,7 @@ public interface StockBucketMapper {
      * @param activityId 要建立活动级库存视图的活动编号
      * @return 全部正余额桶号，仅在整场活动确无余额时为空列表
      */
-    List<Integer> findPositiveBuckets(long activityId);
+    List<Integer> findPositiveBuckets(@Param("activityId") long activityId);
 
     /**
      * 在调用方的主库一致性视图内汇总所有桶的余额，供排清后的整版重建和活动核查。

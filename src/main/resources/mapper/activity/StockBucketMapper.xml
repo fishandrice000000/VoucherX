@@ -8,4 +8,16 @@
             (#{bucket.activityId}, #{bucket.bucketNo}, #{bucket.remainingQuantity})
         </foreach>
     </insert>
+
+    <update id="decrementIfAvailable">
+        UPDATE stock_bucket
+        SET remaining_quantity = remaining_quantity - 1
+        WHERE activity_id = #{activityId} AND bucket_no = #{bucketNo} AND remaining_quantity > 0
+    </update>
+
+    <select id="findPositiveBuckets" resultType="java.lang.Integer">
+        SELECT bucket_no
+        FROM stock_bucket
+        WHERE activity_id = #{activityId} AND remaining_quantity > 0
+    </select>
 </mapper>

@@ -4,7 +4,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * 普通池内一次发券尝试的短事务边界。按原号锁定申请，依次复核已有终态、用券截止和账号限领。锁等待超时须回滚整笔事务并释放连接。
+ * 普通池内一次发券尝试的短事务边界。按原号锁定申请，依次复核已有终态、用券截止和账号限领。用券截止按锁定待处理行后另一次 SQL 读取的 MySQL 时间判断，本次验证通过后允许库存锁等待跨过截止。锁等待超时须回滚整笔事务并释放连接。
  */
 public interface CouponGrantTransaction {
 

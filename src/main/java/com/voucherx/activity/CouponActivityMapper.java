@@ -36,6 +36,14 @@ public interface CouponActivityMapper {
     Optional<CouponActivity> findForShare(@Param("activityId") long activityId);
 
     /**
+     * 在取得申请锁后的独立 SQL 中，以 MySQL 当前时间判断活动是否已到用券截止。
+     *
+     * @param activityId 待处理申请绑定的发券活动
+     * @return 已到截止时为真，活动行不存在时为空
+     */
+    Optional<Boolean> hasUseWindowEnded(@Param("activityId") long activityId);
+
+    /**
      * 按商家与原发布号读取胜出的活动，供发布重放比对配置。
      *
      * @param merchantId 认证商家

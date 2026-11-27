@@ -67,6 +67,12 @@
         FOR SHARE
     </select>
 
+    <select id="hasUseWindowEnded" resultType="java.lang.Boolean" flushCache="true" useCache="false">
+        SELECT <include refid="com.voucherx.common.MySqlTime.nowEpochSeconds"/> >= use_end
+        FROM coupon_activity
+        WHERE id = #{activityId}
+    </select>
+
     <select id="findByPublishRequest" resultMap="activity">
         <include refid="selectActivity"/>
         WHERE merchant_id = #{merchantId}

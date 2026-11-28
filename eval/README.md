@@ -4,6 +4,6 @@
 
 | 编号 | 实验 | 结果 |
 | --- | --- | --- |
-| [001](001-capacity-baseline/README.md) | 单热门活动四桶容量摸底 | 完成 25/s、50/s 两档，WSL 墙钟回拨，未建立容量基线 |
+| [001](001-capacity-baseline/README.md) | 单热门活动四桶容量摸底 | 纯抢券 100/s 三轮通过。叠加核销 10/s 时，抢券 75/s 三轮通过 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。

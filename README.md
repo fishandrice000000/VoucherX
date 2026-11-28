@@ -2,6 +2,8 @@
 
 VoucherX 是一个优惠券后端。商家发布活动，用户抢券并按申请号查询发券结果，商家再核销该券。Java 21 和 Spring Boot 提供 HTTP 接口，MySQL 保存库存、申请和核销记录，Redis 管理入口预占，RocketMQ 投递异步发券消息。抢券返回 `202` 时，申请已在 MySQL 受理，券由后续消费发出。
 
+在维护环境中使用 WSL 构建和测试时，参见 [远程执行约定](AGENTS.md#远程执行)。
+
 ## 本地运行
 
 需要 JDK 21、Maven、支持 `up --wait` 的 Docker Compose、Bash、curl 和 Python 3。在干净检出的仓库根目录打开同一个 Bash 会话，依次执行下面的命令。默认使用宿主机的 `8080`（应用）、`3306`（MySQL）、`6379`（Redis）、`9876`（NameServer）和 `10909`、`10911`、`8081`（Broker）。开始前确认这些端口空闲，Broker 的端口还用于其本地连接配置。[Compose 配置](compose.yaml)

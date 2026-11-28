@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.dao.QueryTimeoutException;
 
 import com.voucherx.admission.RedisRateLimitStore.AppliedRate;
@@ -86,6 +88,57 @@ final class ClaimRateControlTest {
         assertThat(fixture.applied.get().tokensPerSecond()).isEqualTo(30);
     }
 
+    /**
+     * 从旧样本到期前开始的依赖调用，在到期后返回时仅建立新基线。
+     * @param adaptive 是否使用 AIMD
+     * @param waitingAt 推进时钟的依赖调用
+     * @throws ResultUnavailableException 测试中的调速存储无法提供预期结果
+     */
+    @ParameterizedTest
+    @CsvSource({ "false,mysql", "true,mysql", "false,redis-read", "true,redis-read",
+            "false,redis-apply", "true,redis-apply" })
+    void expiryDuringDependencyCallRequiresTwoNewWindows(boolean adaptive, String waitingAt)
+            throws ResultUnavailableException {
+        var fixture = new Fixture(adaptive);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        assertThat(fixture.paused()).isFalse();
+
+        Instant expiry = fixture.control.latestSnapshot().orElseThrow().validUntil();
+        fixture.time.set(expiry.minusSeconds(1));
+        Instant returnedAt = expiry.plusSeconds(1);
+        switch (waitingAt) {
+            case "mysql" -> when(fixture.requests.readTotals()).thenAnswer(call -> {
+                fixture.time.set(returnedAt);
+                return new Totals(0, 0);
+            });
+            case "redis-read" -> when(fixture.rates.current()).thenAnswer(call -> {
+                fixture.time.set(returnedAt);
+                return Optional.of(fixture.applied.get());
+            }).thenAnswer(call -> Optional.of(fixture.applied.get()));
+            case "redis-apply" -> {
+                if (adaptive) {
+                    fixture.metrics.recordClaim(ClaimEvent.OVERLOAD_REJECTION);
+                } else {
+                    fixture.applied.set(new AppliedRate(7, 80));
+                }
+                fixture.beforeApply.set(() -> fixture.time.set(returnedAt));
+            }
+            default -> throw new IllegalArgumentException(waitingAt);
+        }
+        fixture.control.sampleAndAdjust();
+        assertThat(fixture.paused()).isTrue();
+        assertThat(fixture.control.latestSnapshot().orElseThrow().observedAt()).isEqualTo(expiry.minusSeconds(1));
+
+        fixture.time.set(returnedAt.plusSeconds(1));
+        fixture.sample(0, 0);
+        assertThat(fixture.paused()).isTrue();
+        fixture.sample(0, 0);
+        assertThat(fixture.paused()).isFalse();
+        assertThat(fixture.applied.get().tokensPerSecond()).isEqualTo(adaptive ? 30 : 100);
+    }
+
     /** 提供手动时钟、主库聚合值和可丢失一次回执的调速存储。 */
     private static final class Fixture {
 
@@ -100,6 +153,10 @@ final class ClaimRateControlTest {
         private final AtomicReference<AppliedRate> applied = new AtomicReference<>(new AppliedRate(7, 100));
         /** 已发送的调速命令总数，包含重试。 */
         private final AtomicInteger adjustments = new AtomicInteger();
+        /** 调速写入前只执行一次的测试同步点。 */
+        private final AtomicReference<Runnable> beforeApply = new AtomicReference<>();
+        /** 测试里的调速存储。 */
+        private final RedisRateLimitStore rates = mock(RedisRateLimitStore.class);
         /** 测试直接触发的调速任务。 */
         private final DefaultClaimRateControl control;
 
@@ -108,15 +165,27 @@ final class ClaimRateControlTest {
          * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
          */
         Fixture() throws ResultUnavailableException {
+            this(true);
+        }
+
+        /**
+         * 装配指定调速模式。
+         * @param adaptive 是否使用 AIMD
+         * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
+         */
+        Fixture(boolean adaptive) throws ResultUnavailableException {
             var clock = mock(Clock.class);
             when(clock.instant()).thenAnswer(call -> time.get());
             var redis = new RedisClaimProperties("redis://fixture", Duration.ofSeconds(1), 100, 10,
                     Duration.ofSeconds(15), Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2);
-            var config = new ClaimAdmissionProperties(true, Duration.ofSeconds(1), Duration.ofSeconds(4),
+            var config = new ClaimAdmissionProperties(adaptive, Duration.ofSeconds(1), Duration.ofSeconds(4),
                     100, 60, 20, 2, 2, 10, 200, 30, 10, 0.5);
-            var rates = mock(RedisRateLimitStore.class);
             when(rates.current()).thenAnswer(call -> Optional.of(applied.get()));
             when(rates.apply(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+                Runnable hook = beforeApply.getAndSet(null);
+                if (hook != null) {
+                    hook.run();
+                }
                 AppliedRate target = call.getArgument(0);
                 AppliedRate before = applied.get();
                 adjustments.incrementAndGet();

@@ -94,20 +94,22 @@ final class DefaultClaimRateControl implements ClaimRateControlJob {
         if (!redis.enabled()) {
             return;
         }
+        AdmissionSnapshot prior = current;
         Instant observed = clock.instant();
         Sample sample = readSample(observed);
         if (sample == null) {
             return;
         }
-        boolean expired = current != null && !observed.isBefore(current.validUntil());
+        Instant sampledAt = clock.instant();
+        boolean expired = expired(prior, sampledAt);
         if (expired) {
-            resetWindows();
+            requireFreshRecovery();
         }
-        if (!clock.instant().isBefore(observed.plus(properties.sampleValidity()))) {
+        if (!sampledAt.isBefore(observed.plus(properties.sampleValidity()))) {
             resetWindows();
             return;
         }
-        boolean protection = expired || sample.pending() >= properties.protectionLimit();
+        boolean protection = sample.pending() >= properties.protectionLimit();
         recoveryRequired |= protection;
         paused |= protection;
         recordWindow(sample);
@@ -118,6 +120,17 @@ final class DefaultClaimRateControl implements ClaimRateControlJob {
         try {
             boolean retried = unconfirmed != null;
             Optional<AppliedRate> applied = retried ? Optional.of(confirmTarget()) : rates.current();
+            Instant redisReadAt = clock.instant();
+            if (!redisReadAt.isBefore(observed.plus(properties.sampleValidity()))) {
+                requireFreshRecovery();
+                return;
+            }
+            if (!expired && expired(prior, redisReadAt)) {
+                requireFreshRecovery();
+                recordWindow(sample);
+                publish(sample, true);
+                expired = true;
+            }
             long rate = applied.map(AppliedRate::tokensPerSecond).orElse((long) redis.tokensPerSecond());
             Decision decision = properties.adaptive() ? policy.decide(rate, paused, List.copyOf(windows))
                     : fixedDecision(sample);
@@ -130,17 +143,52 @@ final class DefaultClaimRateControl implements ClaimRateControlJob {
                 applied = Optional.of(confirmTarget());
             }
             AppliedRate effective = applied.orElseThrow();
-            paused = decision.paused() || (paused && decision.tokensPerSecond() != effective.tokensPerSecond());
-            recoveryRequired &= paused;
-            publish(sample, paused);
+            Instant publicationTime = clock.instant();
+            if (!publicationTime.isBefore(observed.plus(properties.sampleValidity()))) {
+                requireFreshRecovery();
+            } else if (!expired && expired(prior, publicationTime)) {
+                // 在 Redis 等待期间断开的样本链，只能从本次样本重新建立基线。
+                requireFreshRecovery();
+                recordWindow(sample);
+                publish(sample, true);
+            } else {
+                paused = decision.paused() || (paused && decision.tokensPerSecond() != effective.tokensPerSecond());
+                recoveryRequired &= paused;
+                publish(sample, paused);
+            }
             metrics.recordAdmissionRate(effective.round(), effective.tokensPerSecond());
             LOGGER.atDebug().addKeyValue("admission_round", effective.round())
                     .addKeyValue("tokens_per_second", effective.tokensPerSecond()).addKeyValue("paused", paused)
                     .addKeyValue("sample_age_ms", Duration.between(observed, clock.instant()).toMillis())
                     .log("已确认入口调速轮次");
         } catch (ResultUnavailableException failure) {
+            Instant failedAt = clock.instant();
+            if (!expired && expired(prior, failedAt)) {
+                requireFreshRecovery();
+                if (failedAt.isBefore(observed.plus(properties.sampleValidity()))) {
+                    recordWindow(sample);
+                    publish(sample, true);
+                }
+            }
             LOGGER.atDebug().setCause(failure).log("Redis 调速确认待核实");
         }
+    }
+
+    /**
+     * 判断本轮开始前发布的样本在指定时刻是否已经到期。
+     * @param snapshot 上一份样本，首次采样时为空
+     * @param instant 检查时刻
+     * @return 存在旧样本且已达到有效期终点时为真
+     */
+    private static boolean expired(AdmissionSnapshot snapshot, Instant instant) {
+        return snapshot != null && !instant.isBefore(snapshot.validUntil());
+    }
+
+    /** 停止新预占的恢复决策，清除连续窗口并锁定保守恢复。 */
+    private void requireFreshRecovery() {
+        paused = true;
+        recoveryRequired = true;
+        resetWindows();
     }
 
     /**

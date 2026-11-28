@@ -1,5 +1,7 @@
 """验证压测配置在创建任何资源前能够逐轮解析。"""
 
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
@@ -35,6 +37,58 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual(35, shared[RATE])
         self.assertEqual("250ms", shared[ADMISSION + "sample-delay"])
         self.assertEqual([("isolation-shared-1", "isolation-dedicated-1")], experiment.pairs["isolation"])
+
+    def test_capacity_round_rename_keeps_the_load_and_logical_plan(self):
+        document = """
+version = 1
+mode = "capacity"
+[load]
+seconds = 5
+claim_rate = 50
+redemption_rate = 20
+[[rounds]]
+name = "ordinary"
+"""
+        original = self.parse(document).rounds["ordinary"].options
+        renamed = self.parse(document.replace("ordinary", "restart-mixed")).rounds["restart-mixed"].options
+        self.assertEqual((5, 50, 20), (renamed.seconds, renamed.claim_rate, renamed.redemption_rate))
+        self.assertEqual(original.load, renamed.load)
+        self.assertEqual(original.workload.logical_sha256, renamed.workload.logical_sha256)
+
+    def test_spec06_mixed_restart_keeps_its_preset(self):
+        result = self.parse(None, "--suite", "restart", "--seconds", "5", "--claim-rate", "50",
+                            "--redemption-rate", "20", "--burst-rate", "25")
+        mixed = result.rounds["restart-mixed"].options
+        baseline = result.rounds["baseline-grant"].options
+        self.assertEqual((8, 24, 12), (mixed.seconds, mixed.claim_rate, mixed.redemption_rate))
+        self.assertEqual((5, 50, 20), (baseline.seconds, baseline.claim_rate, baseline.redemption_rate))
+
+    def test_single_bucket_conflicts_fail_before_creating_output(self):
+        document = """
+version = 1
+mode = "spec06"
+[spec06]
+suite = ["buckets"]
+repeat = 1
+[fixtures]
+buckets = 4
+[[rounds]]
+name = "buckets-one-1"
+[rounds.fixtures]
+buckets = 4
+"""
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.parse(document, "--buckets", "6")
+        self.assertIn("buckets-one-1.fixtures.buckets = 4 与场景固定桶数 1 冲突", stderr.getvalue())
+        self.assertFalse(self.output.exists())
+
+        matching = document.removesuffix("buckets = 4\n") + "buckets = 1\n"
+        for config, expected_multi in ((matching, 4), (None, 6)):
+            with self.subTest(configured=config is not None):
+                flags = () if config else ("--suite", "buckets", "--repeat", "1", "--buckets", "6")
+                rounds = self.parse(config, *flags).rounds
+                self.assertEqual(1, rounds["buckets-one-1"].options.buckets)
+                self.assertEqual(expected_multi, rounds["buckets-multi-1"].options.buckets)
 
     def test_only_explicit_flags_override_toml_and_rounds_are_independent(self):
         document = (ROOT / "scripts/spec06/consumer-compare.toml").read_text()
@@ -76,16 +130,12 @@ name = "admission-aimd-1"
             ('[fixtures]\nbuckets = 257', ""),
             ('[[rounds]]\nname = "a"', ""),
         )
-        from contextlib import redirect_stderr
-        from io import StringIO
         for contents, _ in cases:
             with self.subTest(contents=contents), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.parse('version = 1\nmode = "capacity"\n' + contents + '\n[[rounds]]\nname = "a"')
             self.assertFalse(self.output.exists())
 
     def test_isolation_conflicts_fail_in_preflight(self):
-        from contextlib import redirect_stderr
-        from io import StringIO
         common = 'version = 1\nmode = "spec06"\n[spec06]\nsuite = ["isolation"]\nrepeat = 1\n'
         for value in ('"voucherx.redemption.database.shared" = true',
                       '"spring.datasource.hikari.maximum-pool-size" = 7'):
@@ -131,8 +181,6 @@ name = "second"
                 else:
                     originals[row["logical_request"]] = identity
         self.assertEqual((30, 24, 10), (len(originals), sum(v[1] == 1 for v in originals.values()), replays))
-        from contextlib import redirect_stderr
-        from io import StringIO
         with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
             self.parse(document.replace("max_users = 38", "max_users = 37"))
         self.assertIn("需要 38 个账号", stderr.getvalue())
@@ -203,8 +251,6 @@ name = "second"
         self.assertEqual(first.environment["redis"], second.environment["redis"])
 
     def test_resource_scope_and_environment_validation_precede_output(self):
-        from contextlib import redirect_stderr
-        from io import StringIO
         base = 'version = 1\nmode = "capacity"\n[[rounds]]\nname = "first"\n'
         for settings in ('[rounds.environment.redis]\nappendonly=true',
                          '[environment.jvm]\nheap_initial_mib=1024',

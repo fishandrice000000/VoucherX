@@ -33,7 +33,7 @@ from config import DELIVERY, LOAD_CLI, SUITES, configure, round_archive
 from experiment import agent_environment, archive_output, capacity_performance, jvm_flags
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, database_work, epoch_seconds,
-                      events, grant_window, inspect_receipts, load_counts, percentile, reply_code, stable_recovery,
+                      events, grant_window, inspect_receipts, load_counts, mixed_recovery_elapsed, percentile, reply_code,
                       successful_http, unresolved_claims, write_json)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -531,9 +531,10 @@ def perform(app, row, budget, starting):
 
 
 def sample_admission(app, starting):
-    return {"at_s": time.monotonic() - starting,
-            **{name: app.gauge(f"voucherx.admission.{name}")
-               for name in ("pending", "paused", "rate", "round", "sample.age.seconds")}}
+    at = time.monotonic() - starting
+    gauges = {name: app.gauge(f"voucherx.admission.{name}")
+              for name in ("pending", "paused", "rate", "round", "sample.age.seconds")}
+    return {"at_s": at, "observed_at_s": time.monotonic() - starting, **gauges}
 
 
 def observe_admission(app, stop, observations, starting):
@@ -855,7 +856,7 @@ def release_pending(db, originals, starting):
     return released
 
 
-def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadline):
+def restart_mixed(db, args, app, originals, activity, rows, restart_clock, deadline):
     release_started = []
     stopped = threading.Event()
     with ThreadPoolExecutor(2) as workers:
@@ -875,18 +876,18 @@ def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadlin
     sample_validity = args.observation["admission_sample_validity_seconds"]
     latest_release = released[-1]["offset_s"]
     interval = args.observation["sample_interval_ms"] / 1000
-    recovered = stable_recovery(samples, limit, latest_release, stable_for, sample_validity)
+    load_start = started - restart_clock
+    budget = args.observation["recovery_timeout_seconds"]
+    recovered = mixed_recovery_elapsed(samples, limit, latest_release, stable_for, sample_validity,
+                                       load_start=load_start, budget=budget)
     while recovered is None and time.monotonic() < deadline:
         sample = sample_admission(app, started)
-        if time.monotonic() > deadline:
-            break
         samples.append(sample)
-        recovered = stable_recovery(samples, limit, latest_release, stable_for, sample_validity)
+        recovered = mixed_recovery_elapsed(samples, limit, latest_release, stable_for, sample_validity,
+                                           load_start=load_start, budget=budget)
         if recovered is None:
             time.sleep(max(0, min(interval - (time.monotonic() - started - sample["at_s"]),
                                   deadline - time.monotonic())))
-    if recovered is not None:
-        recovered += (datetime.fromisoformat(window["window_start_at"]) - starting_at).total_seconds()
     redemption_calls = [row for row in replies if row["kind"] == "redeem" and row["sent"]]
     return completed, polls, original_replies, replies, {
         "mix_window": window, "admission_samples": samples, "release_stages": released,
@@ -894,7 +895,8 @@ def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadlin
                      "redemptions_per_second": args.redemption_rate},
         "pending_recovery_limit": limit, "pending_stability_s": stable_for,
         "sample_validity_s": sample_validity, "sample_interval_ms": args.observation["sample_interval_ms"],
-        "global_pending_recovered_s": recovered,
+        "mix_start_after_restart_s": load_start, "global_pending_recovered_s": recovered,
+        "global_pending_recovery_status": "recovered" if recovered is not None else "timed_out",
         "new_load": load_counts(rows, replies),
         "redemption_p99_ms": percentile((row["done_s"] - row["start_s"]) * 1000 for row in redemption_calls),
         "redemption_success": sum(row["status"] == 200 for row in redemption_calls),
@@ -948,13 +950,14 @@ def restart_trial(db, trial, thresholds):
     if pending_before != originals:
         raise RuntimeError("停机同步点没有固定预期的 PENDING 集合")
     reboot_at = datetime.now(timezone.utc)
+    restart_clock = time.monotonic()
     recovery_timeout = args.observation["recovery_timeout_seconds"]
-    deadline = time.monotonic() + recovery_timeout
+    deadline = restart_clock + recovery_timeout
     with Application(db, work, trial, amount + new_count, "after") as restarted:
         stopped = threading.Event()
         if mixed:
             completed, polls, original_replies, new_replies, mixed_metrics = restart_mixed(
-                db, args, restarted, originals, activities[0], rows, reboot_at, deadline)
+                db, args, restarted, originals, activities[0], rows, restart_clock, deadline)
         else:
             completed, polls, original_replies = collect_originals(restarted, originals, activities[0], deadline, stopped)
             new_replies, mixed_metrics = [], {}
@@ -1177,8 +1180,10 @@ def run_spec06(db, options):
     if "restart" in options.suite:
         recoveries = [result for name, result in results.items() if name.startswith("restart-")]
         mixed = results["restart-mixed"]
+        if mixed["global_pending_recovery_status"] == "timed_out":
+            raise RuntimeError(f"混合重启积压恢复超时，预算 {mixed['recovery_deadline_s']} 秒")
         if (any(result["remaining"] or result["receipt_errors"] for result in recoveries)
-                or mixed["global_pending_recovered_s"] is None or not mixed["new_accepted_between_original_terminals"]
+                or not mixed["new_accepted_between_original_terminals"]
                 or not mixed["redemption_success"] or not mixed["redemption_calls_between_original_terminals"]):
             raise RuntimeError("重启试验未观察到完整的原批终态与混合负载恢复证据")
     write_json(options.out / "summary.json", {**summarize_pairs(pairs, thresholds),

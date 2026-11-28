@@ -364,13 +364,16 @@ def activity_rejections(replies, records):
             for key, counts in activities.items()}
 
 
-def stable_recovery(samples, limit, after, stable_for, sample_validity):
-    """确认积压曾高于恢复线，并在释放最后一批之后持续低于恢复线。"""
+def stable_recovery(samples, limit, after, stable_for, sample_validity, *, deadline=None):
+    """确认在负载时钟的截止点前观测到了需要的稳定窗口。"""
     saw_backlog = False
     since = None
     for sample in samples:
         pending = sample["pending"]
         at = sample["at_s"]
+        observed_at = sample.get("observed_at_s", at)
+        if deadline is not None and Decimal(str(observed_at)) > deadline:
+            break
         if isinstance(pending, (int, float)) and pending > limit:
             saw_backlog = True
         age = sample.get("sample.age.seconds")
@@ -378,7 +381,15 @@ def stable_recovery(samples, limit, after, stable_for, sample_validity):
                 or pending > limit or not isinstance(age, (int, float)) or not 0 <= age < sample_validity):
             since = None
         elif since is None:
-            since = at
-        elif at - since >= stable_for:
-            return at
+            since = observed_at
+        elif observed_at - since >= stable_for:
+            return observed_at
     return None
+
+
+def mixed_recovery_elapsed(samples, limit, after, stable_for, sample_validity, *, load_start, budget):
+    """把相对负载起点的样本换算为重启后耗时，只采信截止点内完成的观察。"""
+    load_start = Decimal(str(load_start))
+    recovered = stable_recovery(samples, limit, after, stable_for, sample_validity,
+                                deadline=Decimal(str(budget)) - load_start)
+    return None if recovered is None else float(load_start + Decimal(str(recovered)))

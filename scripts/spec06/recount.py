@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, epoch_seconds, events, grant_window,
-                      inspect_receipts, stable_recovery, unresolved_claims)
+                      inspect_receipts, mixed_recovery_elapsed, unresolved_claims)
 from experiment import capacity_performance
 from run import summarize_pairs
 
@@ -53,13 +53,21 @@ def recount_recovery(work):
     report = read(path)
     if "admission_samples" not in report:
         return None
-    recovered = stable_recovery(report["admission_samples"], report["pending_recovery_limit"],
-                                report["release_stages"][-1]["offset_s"], report["pending_stability_s"],
-                                report.get("sample_validity_s", 2))
-    if recovered is not None:
-        recovered += float(epoch_seconds(report["mix_window"]["window_start_at"])
-                           - epoch_seconds(report["restart_at"]))
-    return {"global_pending_recovered_s": recovered, "sample_validity_s": report.get("sample_validity_s", 2)}
+    budget = report.get("recovery_deadline_s")
+    sample_validity = report.get("sample_validity_s", 2)
+    recovered = None
+    status = "unknown"
+    if budget is not None:
+        load_start = report.get("mix_start_after_restart_s")
+        if load_start is None:
+            load_start = (epoch_seconds(report["mix_window"]["window_start_at"])
+                          - epoch_seconds(report["restart_at"]))
+        recovered = mixed_recovery_elapsed(report["admission_samples"], report["pending_recovery_limit"],
+                                           report["release_stages"][-1]["offset_s"], report["pending_stability_s"],
+                                           sample_validity, load_start=load_start, budget=budget)
+        status = "recovered" if recovered is not None else "timed_out"
+    return {"global_pending_recovered_s": recovered, "global_pending_recovery_status": status,
+            "sample_validity_s": sample_validity, "recovery_deadline_s": budget}
 
 
 def main():

@@ -252,9 +252,9 @@ def resolve_load(mode, layers, cli, kind, source):
     return load, kind
 
 
-def resolve_fixtures(mode, layers, cli, forced, source):
+def resolve_fixtures(mode, common, local, cli, forced, source):
     fixtures = dict(FIXTURE_DEFAULTS)
-    for entry in layers:
+    for entry in (common, local):
         table(entry, set(FIXTURE_DEFAULTS), source + ".fixtures")
         if mode == "spec06":
             require(set(entry) <= {"buckets"}, f"{source} 的 spec06 保留原有夹具，仅开放 fixtures.buckets")
@@ -262,6 +262,10 @@ def resolve_fixtures(mode, layers, cli, forced, source):
     if "buckets" in cli:
         fixtures["buckets"] = cli["buckets"]
     if forced is not None:
+        if "buckets" in local:
+            requested = local["buckets"]
+            require(type(requested) is int and requested == forced,
+                    f"{source}.fixtures.buckets = {requested!r} 与场景固定桶数 {forced} 冲突")
         fixtures["buckets"] = forced
     for key in ("activity_count", "buckets", "quantity_per_activity", "max_users", "claim_users"):
         value = fixtures[key]
@@ -341,7 +345,7 @@ def specs(suites, repeat, agent):
         rounds.append(("restart-off", {"forced_buckets": 2}))
         if agent:
             rounds.append(("restart-on", {"tracing": True, "forced_buckets": 2}))
-        rounds.append(("restart-mixed", {"forced_buckets": 2}))
+        rounds.append(("restart-mixed", {"forced_buckets": 2, "mixed_restart": True}))
     return rounds, pairs
 
 
@@ -382,7 +386,7 @@ def configure(cli, root):
         local_app = {}
         local_load = unique_app(local_app, definition, defaults, name)
         load, kind = resolve_load(mode, (common_load, local_load), cli, flags.get("kind", "mixed"), name)
-        fixtures = resolve_fixtures(mode, (common_fixtures, definition.get("fixtures", {})), cli,
+        fixtures = resolve_fixtures(mode, common_fixtures, definition.get("fixtures", {}), cli,
                                     flags.get("forced_buckets"), name)
         app = dict(EVIDENCE_APP)
         if mode == "spec06":
@@ -410,7 +414,7 @@ def configure(cli, root):
         if mode == "spec06":
             require(load["seconds"] * (load["claim_rate"] + load["burst_rate"]) * 2 <= 1000,
                     f"{name} 的 SPEC 06 单机夹具最多 1000 个新用户")
-        if name == "restart-mixed":
+        if flags.get("mixed_restart"):
             load.update(seconds=8, claim_rate=min(load["claim_rate"], 24), redemption_rate=min(load["redemption_rate"], 12))
         environment = round_environment(raw_environment, definition.get("environment", {}), agent, mode,
                                         flags.get("tracing", False), name)

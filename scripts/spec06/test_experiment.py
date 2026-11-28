@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 from subprocess import CompletedProcess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from evidence import stable_recovery
 from experiment import agent_environment, archive_output, capacity_performance
 from recount import recount_recovery
-from run import Services
+from run import Services, restart_mixed
 
 
 class ExperimentEvidenceTest(unittest.TestCase):
@@ -29,10 +30,50 @@ class ExperimentEvidenceTest(unittest.TestCase):
             (root / "restart-mixed").mkdir()
             (root / "restart-mixed/recovery.json").write_text(json.dumps({
                 "admission_samples": samples, "pending_recovery_limit": 10, "pending_stability_s": 0.7,
-                "sample_validity_s": 3, "release_stages": [{"offset_s": 1}],
+                "sample_validity_s": 3, "release_stages": [{"offset_s": 1}], "recovery_deadline_s": 35,
                 "mix_window": {"window_start_at": "2026-11-28T00:00:05Z"}, "restart_at": "2026-11-28T00:00:00Z",
             }))
-            self.assertEqual({"global_pending_recovered_s": 7.0, "sample_validity_s": 3}, recount_recovery(root))
+            self.assertEqual({"global_pending_recovered_s": 7.0, "global_pending_recovery_status": "recovered",
+                              "sample_validity_s": 3, "recovery_deadline_s": 35}, recount_recovery(root))
+
+    def test_mixed_restart_runtime_and_recount_share_the_restart_deadline(self):
+        samples = [
+            {"at_s": 0, "pending": 12, "paused": 0, "sample.age.seconds": 0.1},
+            {"at_s": 1.4, "pending": 8, "paused": 0, "sample.age.seconds": 0.2},
+            {"at_s": 1.99, "observed_at_s": 2.226, "pending": 8, "paused": 0, "sample.age.seconds": 0.2},
+        ]
+        window = {"window_start_at": "2026-11-28T00:00:10Z"}
+
+        def load(_args, _app, _rows, _seconds, during):
+            during(110)
+            return [], samples, window, 110
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "restart-mixed").mkdir()
+            for budget, elapsed in ((12, None), (12.226, 12.226), (35, 12.226)):
+                with self.subTest(budget=budget):
+                    args = SimpleNamespace(seconds=8, claim_rate=24, redemption_rate=12,
+                                           effective_app={"voucherx.claim.admission.resume-limit": 10},
+                                           observation={"recovery_stable_seconds": 0.5,
+                                                        "admission_sample_validity_seconds": 3,
+                                                        "sample_interval_ms": 125,
+                                                        "recovery_timeout_seconds": budget})
+                    with (patch("run.run_load", side_effect=load),
+                          patch("run.release_pending", return_value=[{"offset_s": 0.7}]),
+                          patch("run.collect_originals", return_value=({"original": {}}, 1, [])),
+                          patch("run.time.monotonic", return_value=100 + budget + 1)):
+                        originals, _, _, _, runtime = restart_mixed(None, args, None, {}, 1, [], 100, 100 + budget)
+                    self.assertEqual({"original": {}}, originals)
+                    self.assertEqual(elapsed, runtime["global_pending_recovered_s"])
+                    expected_status = "timed_out" if elapsed is None else "recovered"
+                    self.assertEqual(expected_status, runtime["global_pending_recovery_status"])
+                    report = {**runtime, "recovery_deadline_s": budget, "restart_at": "2026-11-28T00:00:00Z"}
+                    archive = root / "restart-mixed/recovery.json"
+                    archive.write_text(json.dumps(report))
+                    recounted = recount_recovery(root)
+                    self.assertEqual(elapsed, recounted["global_pending_recovered_s"])
+                    self.assertEqual(expected_status, recounted["global_pending_recovery_status"])
 
     def test_export_credentials_only_enter_the_agent_process_and_are_redacted_from_logs(self):
         header = "authorization=B%20secret,x-key=second-secret"

@@ -35,3 +35,7 @@ Thumbs.db
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 编号评测中的原始归档和回收中间目录
+/eval/*/raw/
+/eval/*/.raw-*/

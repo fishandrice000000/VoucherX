@@ -203,4 +203,4 @@ wait "$APP_PID" 2>/dev/null || true
 docker compose -p "$DRILL_PROJECT" down
 ```
 
-需要运行组件测试时，在 Docker 可用的环境执行 `mvn -B clean verify`。压测和故障评测另有独立脚本入口。[评测脚本](scripts/spec06/README.md)
+需要运行组件测试时，在 Docker 可用的环境执行 `mvn -B clean verify`。压测和故障评测另有独立脚本入口。[评测脚本](scripts/eval/README.md) · [WSL 远程测试](scripts/remote-test/README.md) · [评测结果](eval/README.md)

@@ -1,0 +1,44 @@
+# WSL 远程测试
+
+在 thinkpad-server 的 VoucherX 仓库执行同步和归档，在 WSL 的 `~/voucherx-runner/src` 执行构建、测试和评测。默认 SSH 别名为 `voucherx-runner`，可用 `VOUCHERX_RUNNER_SSH` 为同步和归档指定其他别名。WSL 的 `state/` 提供运行配置和隔离部署，`results/` 保存任务输出。
+
+## 同步和启动
+
+```bash
+scripts/remote-test/sync-voucherx.sh --preview
+# 核对删除清单，等编辑稳定后执行。
+scripts/remote-test/sync-voucherx.sh --apply
+ssh voucherx-runner 'cd ~/voucherx-runner/src && git status --short --branch && git rev-parse HEAD'
+```
+
+[同步工具](sync-voucherx.sh)使用远程源码锁，保留 WSL 的运行配置与报告。同步预览会列出旧浅检出 Git 对象包和移除的源码路径。源端 `docs/` 和 `eval/*/raw/` 留在本地。
+
+```bash
+# WSL 有相应 CPU 分组时，运行低负载冒烟。
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh scripts/eval/remote-smoke.toml'
+
+# 在同一锁下运行 Maven 单元与组件测试。
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.sh verify mvn -B clean verify'
+```
+
+[容量任务](run-capacity.sh)接收 WSL 上的 TOML 路径，保存输入文件，运行 Python 测试、打包并执行评测。TOML 中相对的 JAR 和 Agent 路径以原文件所在目录解析。[评测参数与 CPU 分组](../eval/README.md)
+
+[业务演练](run-business.sh)从调用者提供的独立 Compose 目录读取运行配置。先按根 README 启动该部署的中间件和发券主题，再传入目录、Compose 项目名和可用的回环应用端口。演练会在该隔离库写入演练账号及业务数据，生成本次临时令牌，运行根 README 的领券、发券与核销流程，留下独立主库核对。结束时关闭此次启动的 JVM。
+
+```bash
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-business.sh "$HOME/voucherx-runner/state/first-round" voucherx-runner-drill 18080'
+```
+
+[任务启动器](start-job.sh)返回唯一任务名。tmux 作业持有源码锁，记录 `task.log`、`boot.id` 和实际 `exit.status`，锁冲突返回 `75`。SSH 中断后可用 `ssh voucherx-runner 'tmux list-sessions'` 找回原任务。
+
+## 编号归档
+
+在 thinkpad-server 查看结果并回收。将下列 `JOB` 设为启动时返回的任务名。
+
+```bash
+ssh voucherx-runner "tail -n 60 ~/voucherx-runner/results/$JOB/task.log"
+ssh voucherx-runner "cat ~/voucherx-runner/results/$JOB/exit.status"
+scripts/remote-test/collect.sh "$JOB" 002-capacity-smoke
+```
+
+[回收脚本](collect.sh)检验退出记录后保存到编号目录的 `raw/`，保留成功和失败的任务证据。编号先查[评测结果索引](../../eval/README.md)。

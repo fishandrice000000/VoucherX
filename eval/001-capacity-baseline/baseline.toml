@@ -1,0 +1,131 @@
+version = 1
+mode = "capacity"
+
+[load]
+kind = "claim"
+seconds = 90
+claim_rate = 25
+concurrency = 64
+request_timeout_seconds = 4
+drain_timeout_seconds = 30
+seed = 20261129
+
+[fixtures]
+activity_count = 1
+buckets = 4
+quantity_per_activity = 24000
+user_distribution = "round-robin"
+claim_users = 16384
+max_users = 18000
+
+[environment.cpu]
+service_cpus = "4-7"
+driver_cpus = "8-9"
+
+[environment.jvm]
+heap_initial_mib = 256
+heap_max_mib = 512
+active_processors = 4
+
+[observation]
+sample_interval_ms = 1000
+
+[[rounds]]
+name = "claim-25"
+
+[[rounds]]
+name = "claim-50"
+[rounds.load]
+claim_rate = 50
+
+[[rounds]]
+name = "claim-75"
+[rounds.load]
+claim_rate = 75
+
+[[rounds]]
+name = "claim-100"
+[rounds.load]
+claim_rate = 100
+
+[[rounds]]
+name = "claim-125"
+[rounds.load]
+claim_rate = 125
+
+[[rounds]]
+name = "probe-125"
+[rounds.load]
+claim_rate = 125
+rate = 200
+
+[[rounds]]
+name = "probe-150"
+[rounds.load]
+claim_rate = 150
+rate = 200
+
+[[rounds]]
+name = "probe-180"
+[rounds.load]
+claim_rate = 180
+rate = 200
+
+[[rounds]]
+name = "mix-25"
+[rounds.load]
+kind = "mixed"
+claim_rate = 25
+redemption_rate = 10
+
+[[rounds]]
+name = "mix-50"
+[rounds.load]
+kind = "mixed"
+claim_rate = 50
+redemption_rate = 10
+
+[[rounds]]
+name = "mix-75"
+[rounds.load]
+kind = "mixed"
+claim_rate = 75
+redemption_rate = 10
+
+[[rounds]]
+name = "mix-100"
+[rounds.load]
+kind = "mixed"
+claim_rate = 100
+redemption_rate = 10
+
+[[rounds]]
+name = "mix-125"
+[rounds.load]
+kind = "mixed"
+claim_rate = 125
+redemption_rate = 10
+
+[[rounds]]
+name = "mix-open-125"
+[rounds.load]
+kind = "mixed"
+claim_rate = 125
+redemption_rate = 10
+rate = 200
+
+[[rounds]]
+name = "mix-open-150"
+[rounds.load]
+kind = "mixed"
+claim_rate = 150
+redemption_rate = 10
+rate = 200
+
+[[rounds]]
+name = "mix-open-180"
+[rounds.load]
+kind = "mixed"
+claim_rate = 180
+redemption_rate = 10
+rate = 200

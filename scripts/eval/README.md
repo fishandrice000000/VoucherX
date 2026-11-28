@@ -1,4 +1,4 @@
-# SPEC 06 稳定性评测
+# VoucherX 评测
 
 `run.py` 启动独立的 MySQL、Redis 和 RocketMQ，运行打包后的 VoucherX，按预生成时刻回放请求。各轮使用相同逻辑账号、请求顺序和新建活动，重新准备预发券并清空隔离库内上一轮数据。结束时清理本次创建的容器、网络和临时卷。每轮保存请求计划、原始回执、应用日志、采样、计量快照、数据库计数及独立主库末态。
 
@@ -8,13 +8,13 @@
 
 ```bash
 mvn -B -DskipTests package
-python3 scripts/spec06/run.py --out tmp/spec06/trial --repeat 1 --suite admission --suite audit
+python3 scripts/eval/run.py --out eval/002-stability/raw/trial --repeat 1 --suite admission --suite audit
 ```
 
 正式比较默认三对轮次，按 AB、BA、AB 交替。省略 `--suite` 时运行固定／AIMD、核账开关、共享／专用核销池、单桶／多桶和重启。如果同时提供 Agent，加入 OTel 开关对照及带追踪的重启。两类基线总在比较前运行，阈值随即写入 `thresholds.json`。
 
 ```bash
-python3 scripts/spec06/run.py --out tmp/spec06/compare \
+python3 scripts/eval/run.py --out eval/003-comparison/raw/compare \
   --agent /absolute/path/to/opentelemetry-javaagent-2.28.1.jar
 ```
 
@@ -41,7 +41,7 @@ Agent 组使用本地日志导出、`always_on` 采样，日志输出量计入�
 - [recount.py](recount.py) 从已有原始回执、主库快照和应用日志生成更正报告，保留归档文件。
 
 ```bash
-python3 scripts/spec06/recount.py tmp/spec06/compare --out tmp/spec06/recount.json
+python3 scripts/eval/recount.py eval/003-comparison/raw/compare --out eval/003-comparison/raw/recount.json
 ```
 
 ## TOML 实验配置
@@ -49,7 +49,7 @@ python3 scripts/spec06/recount.py tmp/spec06/compare --out tmp/spec06/recount.js
 [消费并发示例](consumer-compare.toml)用同一 JAR、相同的逻辑负载、库存和数据库连接预算运行两轮。应用日志和 `observed-config.json` 记录 RocketMQ 客户端实际启动时的消费并发。
 
 ```bash
-python3 scripts/spec06/run.py --config scripts/spec06/consumer-compare.toml --out tmp/spec06/consumer-compare
+python3 scripts/eval/run.py --config scripts/eval/consumer-compare.toml --out eval/004-consumer/raw/compare
 ```
 
 `version = 1`。省略 `--config` 时沿用原有 SPEC 06 CLI。配置文件中的 `mode = "spec06"` 沿用稳定性评测预设，可在 `[spec06]` 声明 `suite` 和 `repeat`，并在 `[[rounds]]` 按归档名覆盖选定轮次。 `mode = "capacity"` 从 JAR 内的业务默认起步，只运行文件声明的轮次，可用 `[load]` 选择 `claim`、`redeem` 或 `mixed`。
@@ -117,7 +117,7 @@ driver_cpus = "8-9"
 构建 JAR 后，在具有示例 CPU 分组的 WSL 目录运行 [低负载冒烟配置](remote-smoke.toml)。
 
 ```bash
-python3 scripts/spec06/run.py --config scripts/spec06/remote-smoke.toml --out /tmp/voucherx-remote-smoke
+python3 scripts/eval/run.py --config scripts/eval/remote-smoke.toml --out /tmp/voucherx-remote-smoke
 ```
 
 请使用尚未存在的输出目录。示例计划在 8 秒内发 32 次抢券和 16 次核销。耗时、漏发和 CPU 掩码分别核对。`responses.json` 中的 `dispatch_late` 表示调度循环抵达计划点时已晚于 100 ms，`concurrency_full` 表示当时并发槽已用完。结合 `dispatch_lag_ms`、已发送请求的开始与完成时间判断瓶颈，再决定是否增加发压端 vCPU。

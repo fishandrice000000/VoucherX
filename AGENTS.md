@@ -18,11 +18,11 @@
 
 - 唯一主动编辑的工作区是 `thinkpad-server:/home/fishandrice/Backend/VoucherX`。构建、测试、应用、中间件和压测在 WSL 执行。Linux SSH 别名为 `voucherx-runner`。
 - Windows 重启后，在 thinkpad-server 执行 `ssh qimin@fishandrice-win 'schtasks /Run /TN VoucherX-WSL-KeepAlive'` 启动无窗口保活任务，再连接 `voucherx-runner`。
-- 在 thinkpad-server 的 `~/chores/wsl-voucherx-move` 执行 `./sync-voucherx.sh --preview`。核对删除清单并等编辑稳定后，执行 `./sync-voucherx.sh --apply`。同步成功后到 WSL 的 `~/voucherx-runner/src` 运行。
+- 在 thinkpad-server 的仓库根目录执行 `scripts/remote-test/sync-voucherx.sh --preview`。核对删除清单并等编辑稳定后，使用 `--apply` 同步。同步成功后到 WSL 的 `~/voucherx-runner/src` 运行。
 - WSL 的 `~/voucherx-runner/state` 保存运行配置和部署文件，Compose 命名卷保存中间件数据。`~/voucherx-runner/results/<任务名>` 保存日志、报告和 `exit.status`。
-- 用 `ssh voucherx-runner` 执行远端命令。使用源码副本的长任务在 tmux 中持有 `~/voucherx-runner/.source.lock`，输出写入 `results/<任务名>/task.log`，结束时记录实际退出码。启动示例见 thinkpad-server 上的 `~/chores/wsl-voucherx-move/执行笔记.md`。
-- 连接异常后先用 `ssh voucherx-runner 'tmux list-sessions'` 和结果目录确认原任务是否存在或已退出。需要接入时执行 `ssh -t voucherx-runner 'tmux attach -t <任务名>'`。使用 rsync 拉取该任务的结果目录。
-- 运行远程压测前先同步源码，在 WSL 使用 tmux 和 SPEC 06 脚本执行。按实验配置 CPU 分组，核对实际 CPU 掩码、退出状态和报告。操作步骤见本地 [远程压测指南](docs/remote-test/README.md)。
+- 用 `ssh voucherx-runner` 执行远端命令。使用源码副本的长任务在 tmux 中持有 `~/voucherx-runner/.source.lock`，输出写入 `results/<任务名>/task.log`，结束时记录实际退出码。启动示例见 [WSL 远程测试入口](scripts/remote-test/README.md)。
+- 连接异常后先用 `ssh voucherx-runner 'tmux list-sessions'` 和结果目录确认原任务是否存在或已退出。需要接入时执行 `ssh -t voucherx-runner 'tmux attach -t <任务名>'`。使用 `scripts/remote-test/collect.sh` 回收结果到仓库根目录的编号 [eval/](eval/README.md)。
+- 运行远程压测前先同步源码，在 WSL 使用 tmux 和 [评测脚本](scripts/eval/README.md)执行。按实验配置 CPU 分组，核对实际 CPU 掩码、退出状态和报告。操作步骤见本地 [远程压测指南](docs/remote-test/README.md)。
 
 ## IDEA MCP Server 语义检查工具
 

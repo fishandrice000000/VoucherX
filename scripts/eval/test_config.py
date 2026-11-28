@@ -94,7 +94,7 @@ buckets = 4
                 self.assertEqual(expected_multi, rounds["buckets-multi-1"].options.buckets)
 
     def test_only_explicit_flags_override_toml_and_rounds_are_independent(self):
-        document = (ROOT / "scripts/spec06/consumer-compare.toml").read_text()
+        document = (ROOT / "scripts/eval/consumer-compare.toml").read_text()
         result = self.parse(document, "--claim-rate", "21")
         left, right = (trial.options for trial in result.rounds.values())
         self.assertEqual(5, left.seconds)

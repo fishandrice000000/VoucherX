@@ -9,11 +9,13 @@ import re
 import tomllib
 from zipfile import ZipFile
 
+from experiment import configured_thresholds, observe_settings, preflight_environment, round_environment
 from workload import capacity_workload
 
 RATE = "voucherx.claim.redis.tokens-per-second"
 CAPACITY = "voucherx.claim.redis.token-capacity"
 ADMISSION = "voucherx.claim.admission."
+SAMPLE_VALIDITY = ADMISSION + "sample-validity"
 DELIVERY = "voucherx.claim.delivery."
 REDEMPTION = "voucherx.redemption.database."
 POOL = "spring.datasource.hikari."
@@ -109,9 +111,6 @@ class Round:
     kind: str = "mixed"
     suite: str = "ordinary"
     tracing: bool = False
-    shared: bool | None = None
-    adaptive: bool | None = None
-    auditing: bool | None = None
 
 
 def require(condition, message):
@@ -131,7 +130,8 @@ def parse_document(path):
         return {}, None
     raw = path.read_bytes()
     doc = table(tomllib.loads(raw.decode()), {
-        "version", "mode", "load", "fixtures", "app", "spec06", "rounds",
+        "version", "mode", "jar", "load", "fixtures", "app", "spec06", "rounds",
+        "environment", "observation", "thresholds",
     }, str(path))
     require(type(doc.get("version")) is int and doc["version"] == 1, "version 必须为整数 1")
     require(doc.get("mode") in ("spec06", "capacity"), "mode 必须为 spec06 或 capacity")
@@ -161,11 +161,15 @@ def duration_seconds(value):
     return int(match[1]) * DURATION_SCALE[match[2]]
 
 
+def sensitive(key):
+    return any(word in key.casefold().split(".") for word in ("password", "credentials", "token", "headers"))
+
+
 def app_values(value, defaults, source):
     require(isinstance(value, dict), f"{source} 必须是 TOML 表，Spring 键名需要加引号")
     for key, setting in value.items():
         name = f'{source}."{key}"'
-        require(key not in MANAGED, f"{name} 由评测脚本管理")
+        require(key not in MANAGED and not sensitive(key), f"{name} 由评测脚本管理")
         require(key in defaults and key not in FIXED_JAR_KEYS, f"{name} 不是支持的应用参数")
         default = defaults[key]
         if type(default) is bool:
@@ -175,7 +179,9 @@ def app_values(value, defaults, source):
             if key.endswith(("minimum-idle", "idle-timeout", "keepalive-time", "max-lifetime",
                              "connect-retries", "resume-limit")):
                 minimum = 0
-            ceiling = 2**63 - 1 if key.startswith(POOL) else 2**31 - 1
+            is_long = key.startswith(POOL) or key in {ADMISSION + suffix for suffix in
+                                                       ("resume-limit", "warning-limit", "protection-limit")}
+            ceiling = 2**63 - 1 if is_long else 2**31 - 1
             require(type(setting) is int and minimum <= setting <= ceiling, f"{name} 须为 {minimum} 至 {ceiling} 的整数")
         elif type(default) is float:
             require(type(setting) in (int, float) and 0 < setting < 1, f"{name} 须在 0 与 1 之间")
@@ -212,7 +218,7 @@ def round_tables(doc):
     require(isinstance(values, list), "rounds 须使用 [[rounds]]")
     rounds = {}
     for entry in values:
-        table(entry, {"name", "load", "fixtures", "app"}, "rounds")
+        table(entry, {"name", "load", "fixtures", "app", "environment", "observation", "thresholds"}, "rounds")
         name = entry.get("name")
         require(isinstance(name, str) and ROUND_NAME.fullmatch(name), "轮名须为 1–48 个字母、数字、下划线或连字符")
         collision = name.replace("-", "_").lower()
@@ -342,9 +348,9 @@ def specs(suites, repeat, agent):
 def configure(cli, root):
     doc, digest = parse_document(cli.get("config"))
     mode = doc.get("mode", "spec06")
-    jar = cli.get("jar", root / "target/voucherx-0.1.0-SNAPSHOT.jar").resolve()
-    agent = cli.get("agent")
-    agent = agent.resolve() if agent else None
+    raw_environment, redis, jar, agent = preflight_environment(doc, cli, cli.get("config"))
+    jar = jar or root / "target/voucherx-0.1.0-SNAPSHOT.jar"
+    thresholds = configured_thresholds(doc.get("thresholds", {}), {}, "实验")
     require(jar.is_file() and (agent is None or agent.is_file()), "先构建应用并检查传入的 Agent 文件")
     bundled = {key: scalar_default(value) for key, value in jar_properties(jar).items()}
     defaults = {**EXTRA_APP, **bundled}
@@ -397,20 +403,28 @@ def configure(cli, root):
         effective = {**defaults, **app}
         if POOL + "minimum-idle" not in app and POOL + "minimum-idle" not in bundled:
             effective[POOL + "minimum-idle"] = effective[ORDINARY_MAX]
+        for key in EXTRA_APP:
+            if key.startswith("logging.level.") and key not in app and key not in bundled:
+                effective[key] = effective["logging.level.root"]
         validate_app(effective, name)
         if mode == "spec06":
             require(load["seconds"] * (load["claim_rate"] + load["burst_rate"]) * 2 <= 1000,
                     f"{name} 的 SPEC 06 单机夹具最多 1000 个新用户")
         if name == "restart-mixed":
             load.update(seconds=8, claim_rate=min(load["claim_rate"], 24), redemption_rate=min(load["redemption_rate"], 12))
+        environment = round_environment(raw_environment, definition.get("environment", {}), agent, mode,
+                                        flags.get("tracing", False), name)
+        observation = observe_settings(doc.get("observation", {}), definition.get("observation", {}), load, name)
+        observation["admission_sample_validity_seconds"] = duration_seconds(effective[SAMPLE_VALIDITY])
+        gates = configured_thresholds(thresholds, definition.get("thresholds", {}), name)
         options = Namespace(**{arg: load[key] for key, arg in LOAD_CLI.items()},
                             jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
                             bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
                             workload=capacity_workload(load, fixtures, kind, name) if mode == "capacity" else None,
+                            environment={**environment, "redis": redis}, observation=observation, thresholds=gates,
                             rate=effective[RATE], capacity=effective[CAPACITY])
         rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
-                             flags.get("tracing", False) or (mode == "capacity" and agent is not None),
-                             flags.get("shared"), flags.get("adaptive"), flags.get("auditing"))
+                             environment["otel"]["enabled"])
 
     for left_name, right_name in pairs.get("isolation", []):
         left, right = (rounds[name].options.effective_app for name in (left_name, right_name))
@@ -420,6 +434,7 @@ def configure(cli, root):
     require(not out.exists(), f"输出目录已经存在 {out}")
     return Namespace(out=out, jar=jar, agent=agent, mode=mode, rounds=rounds, pairs=pairs,
                      suite=suites, repeat=repeat, config=cli.get("config"), config_sha256=digest,
+                     redis=redis, thresholds=thresholds,
                      cli={key: str(value) if isinstance(value, Path) else value for key, value in cli.items()})
 
 
@@ -427,7 +442,7 @@ def round_archive(trial):
     options = trial.options
     effective = {}
     for key, value in options.effective_app.items():
-        if key in MANAGED:
+        if key in MANAGED or sensitive(key):
             continue
         if key in options.app:
             source = "process_override"
@@ -437,7 +452,9 @@ def round_archive(trial):
             source = "dependency_default"
         effective[key] = {"value": value, "source": source}
     result = {"mode": options.mode, "kind": trial.kind, "suite": trial.suite, "load": options.load,
-              "fixtures": options.fixtures, "app_overrides": options.app, "effective_app": effective}
+              "fixtures": options.fixtures, "app_overrides": options.app, "effective_app": effective,
+              "run_environment": options.environment, "observation": options.observation,
+              "declared_thresholds": options.thresholds}
     if workload := options.workload:
         result["logical_sha256"] = workload.logical_sha256
         result["fixture_plan"] = {

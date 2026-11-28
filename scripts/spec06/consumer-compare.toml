@@ -22,6 +22,9 @@ max_users = 500
 "voucherx.redemption.database.maximum-pool-size" = 4
 "voucherx.redemption.database.minimum-idle" = 2
 
+[observation]
+sample_interval_ms = 250
+
 [[rounds]]
 name = "consumer-4"
 

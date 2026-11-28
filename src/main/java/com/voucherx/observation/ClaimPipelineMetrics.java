@@ -40,6 +40,8 @@ public final class ClaimPipelineMetrics implements VoucherMetrics {
     private volatile RateReading rate;
     /** 主库最近确认的最长待处理年龄，未知时为空。 */
     private volatile Duration oldestPending;
+    /** RocketMQ 已启动的发券消费线程数，未订阅时为零。 */
+    private volatile int grantConsumerConcurrency;
 
     /**
      * 注册快照型指标，后续调用只更新值。
@@ -59,6 +61,8 @@ public final class ClaimPipelineMetrics implements VoucherMetrics {
         registry.gauge("voucherx.admission.paused", this,
                 metrics -> metrics.admission == null || metrics.admission.paused()
                         || !clock.instant().isBefore(metrics.admission.validUntil()) ? 1 : 0);
+        registry.gauge("voucherx.claim.delivery.consumer.concurrency", this,
+                metrics -> metrics.grantConsumerConcurrency);
         registry.gauge("voucherx.claim.pending.oldest.seconds", this, metrics -> {
             Duration age = metrics.oldestPending;
             return age == null ? Double.NaN : age.toMillis() / 1000.0;
@@ -68,6 +72,14 @@ public final class ClaimPipelineMetrics implements VoucherMetrics {
                     value -> value.containsKey(operation) ? value.get(operation).ordinal() : Double.NaN)
                     .tag("operation", tag(operation)).register(registry);
         }
+    }
+
+    /**
+     * 发布 SDK 已启动的发券消费线程上限，关闭订阅时写零。
+     * @param concurrency 已启动的消费线程数，未订阅时为零
+     */
+    public void recordGrantConsumerConcurrency(int concurrency) {
+        grantConsumerConcurrency = concurrency;
     }
 
     /**

@@ -199,5 +199,5 @@ class EvidenceTest(unittest.TestCase):
 
         samples = [sample(0, 12), sample(1, 8), sample(2, 8, paused=1), sample(2.3, 8, age=4),
                    sample(3, 9), sample(3.25, 8), sample(3.5, 8)]
-        self.assertEqual(stable_recovery(samples, 10, 1, 0.5), 3.5)
-        self.assertIsNone(stable_recovery(samples[1:], 10, 1, 0.5))
+        self.assertEqual(stable_recovery(samples, 10, 1, 0.5, 2), 3.5)
+        self.assertIsNone(stable_recovery(samples[1:], 10, 1, 0.5, 2))

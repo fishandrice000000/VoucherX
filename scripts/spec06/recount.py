@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, epoch_seconds, events, grant_window,
-                      inspect_receipts, unresolved_claims)
+                      inspect_receipts, stable_recovery, unresolved_claims)
+from experiment import capacity_performance
 from run import summarize_pairs
 
 
@@ -29,7 +30,7 @@ def recount_round(work):
     start_time = old.get("window_start_at")
     start = epoch_seconds(start_time) if start_time else end - Decimal(str(plan["seconds"]))
     grants = grant_window(snapshot, ids, records, start, end, unresolved_claims(replies))
-    return {**old, "grant_window_start_epoch": str(start), "grant_window_end_epoch": str(end),
+    result = {**old, "grant_window_start_epoch": str(start), "grant_window_end_epoch": str(end),
             "window_boundary_source": "explicit_plan_utc" if start_time else "archived_end_minus_duration",
             "historical_confirmed_new_vouchers": old["confirmed_new_vouchers"],
             "confirmed_new_vouchers": len(grants["confirmed_in_window"]),
@@ -40,6 +41,25 @@ def recount_round(work):
             "terminal_p99_ms": pairs["p99_ms"], "paired_terminals": len(pairs["paired_ms"]),
             "missing_acceptance": len(pairs["missing_acceptance"]),
             "missing_terminal": len(pairs["missing_terminal"]), "missing_both": len(pairs["missing_both"])}
+    if "kind" in old and "performance" in old:
+        result["performance"] = capacity_performance(result, old["kind"], old["thresholds"])
+    return result
+
+
+def recount_recovery(work):
+    path = work / "restart-mixed/recovery.json"
+    if not path.is_file():
+        return None
+    report = read(path)
+    if "admission_samples" not in report:
+        return None
+    recovered = stable_recovery(report["admission_samples"], report["pending_recovery_limit"],
+                                report["release_stages"][-1]["offset_s"], report["pending_stability_s"],
+                                report.get("sample_validity_s", 2))
+    if recovered is not None:
+        recovered += float(epoch_seconds(report["mix_window"]["window_start_at"])
+                           - epoch_seconds(report["restart_at"]))
+    return {"global_pending_recovered_s": recovered, "sample_validity_s": report.get("sample_validity_s", 2)}
 
 
 def main():
@@ -54,10 +74,12 @@ def main():
               for key, pairs in original["comparisons"].items()}
     thresholds = original["thresholds"]
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    report = {**summarize_pairs(groups, thresholds), "thresholds": thresholds,
+              "baseline": [rounds[x["label"]] for x in original["baseline"]], "rounds": rounds}
+    if recovery := recount_recovery(args.archive):
+        report["restart-mixed"] = recovery
     with args.out.open("x") as output:
-        json.dump({**summarize_pairs(groups, thresholds), "thresholds": thresholds,
-                   "baseline": [rounds[x["label"]] for x in original["baseline"]], "rounds": rounds},
-                  output, ensure_ascii=False, indent=2, allow_nan=False)
+        json.dump(report, output, ensure_ascii=False, indent=2, allow_nan=False)
         output.write("\n")
 
 

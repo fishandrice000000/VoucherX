@@ -8,10 +8,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import random
+import re
 import secrets
 import selectors
 import socket
@@ -27,6 +29,8 @@ import uuid
 from zipfile import BadZipFile
 
 from config import DELIVERY, LOAD_CLI, SUITES, configure, round_archive
+
+from experiment import agent_environment, archive_output, capacity_performance, jvm_flags
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, database_work, epoch_seconds,
                       events, grant_window, inspect_receipts, load_counts, percentile, reply_code, stable_recovery,
@@ -78,8 +82,9 @@ def elapsed_cpu(before, after, seconds):
 class Services:
     """为一次评测持有自己的网络、服务和临时数据。"""
 
-    def __init__(self, out):
+    def __init__(self, out, redis):
         self.out = out
+        self.redis = redis
         self.prefix = "vx06-" + secrets.token_hex(5)
         self.containers = []
         self.root_password = secrets.token_hex(16)
@@ -110,7 +115,10 @@ class Services:
                                MYSQL_PASSWORD=self.app_password, MYSQL_USER="voucherx", MYSQL_DATABASE="voucherx")
             self.container("mysql", "-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_PASSWORD",
                            "-e", "MYSQL_USER", "-e", "MYSQL_DATABASE", MYSQL, environment=environment)
-            self.container("redis", "-p", "127.0.0.1::6379", REDIS, "redis-server", "--save", "", "--appendonly", "no")
+            rdb_save = " ".join(str(value) for pair in self.redis["rdb_save"] for value in pair)
+            self.container("redis", "-p", "127.0.0.1::6379", REDIS, "redis-server",
+                           "--save", rdb_save, "--appendonly", "yes" if self.redis["appendonly"] else "no",
+                           "--appendfsync", self.redis["appendfsync"])
             self.container("namesrv", "-p", "127.0.0.1::9876",
                            "-e", "HEAP_OPTS=-Xms96m -Xmx128m -Xmn32m", MQ, "sh", "mqnamesrv")
             conf = self.out / "broker.conf"
@@ -193,12 +201,42 @@ class Services:
                 process.communicate()
                 raise
 
-    def initialize_broker(self, topic, consumer):
-        for action, flag, name in (("updateTopic", "-t", topic), ("updateSubGroup", "-g", consumer)):
+    def initialize_broker(self, topic, consumer, queues):
+        commands = (("updateTopic", "-t", topic, "-r", str(queues["read_queues"]),
+                     "-w", str(queues["write_queues"])), ("updateSubGroup", "-g", consumer))
+        for action, *flags in commands:
             result = self.docker("exec", self.name("broker"), "sh", "mqadmin", action, "-n", "namesrv:9876",
-                                 "-b", f"127.0.0.1:{self.broker_port}", flag, name, check=False)
-            if result.returncode or "Exception" in result.stderr:
+                                 "-b", f"127.0.0.1:{self.broker_port}", *flags, check=False)
+            if result.returncode or "Exception" in result.stderr or "Exception" in result.stdout:
                 raise RuntimeError(result.stdout + result.stderr)
+
+    def topic_queues(self, topic):
+        def read():
+            result = self.docker("exec", self.name("broker"), "sh", "mqadmin", "topicRoute",
+                                 "-n", "namesrv:9876", "-t", topic, check=False, timeout=8)
+            if result.returncode:
+                return None
+            # RocketMQ 5.3.4 以未加引号的数字键输出 brokerAddrs，只解码标准 JSON 的队列数组。
+            marker = re.search(r'"queueDatas"\s*:\s*', result.stdout)
+            if not marker:
+                return None
+            try:
+                queues, _ = json.JSONDecoder().raw_decode(result.stdout[marker.end():])
+            except ValueError:
+                return None
+            return [{"broker": row["brokerName"], "read_queues": row["readQueueNums"],
+                     "write_queues": row["writeQueueNums"]} for row in queues]
+
+        try:
+            return eventually(read, 8)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return None
+
+    def redis_config(self):
+        output = self.docker("exec", self.name("redis"), "redis-cli", "--raw",
+                             "CONFIG", "GET", "appendonly", "appendfsync", "save").stdout
+        fields = output.splitlines()
+        return dict(zip(fields[::2], fields[1::2], strict=True))
 
     def reset_data(self):
         self.sql("DELETE FROM coupon_redemption; DELETE FROM user_coupon; DELETE FROM claim_request;"
@@ -286,20 +324,21 @@ class Application:
             DELIVERY + "topic": topic,
             DELIVERY + "consumer-group": consumer,
         }
+        otel = options.environment["otel"]
         self.metadata = {**round_archive(trial), "app": self.settings,
-                         "jvm": ["-Xms256m", "-Xmx512m", "-XX:ActiveProcessorCount=4"],
-                         "otel": {"agent": options.agent.name, "sampler": "always_on", "exporter": "logging"}
-                         if trial.tracing else None}
+                         "jvm": jvm_flags(options.environment["jvm"]),
+                         "otel": {"agent": options.agent.name, "sampler": otel["sampler"],
+                                  "exporter": otel["traces_exporter"]} if trial.tracing else None}
         self.flags = list(self.metadata["jvm"])
         ignored = ("SPRING_", "VOUCHERX_", "SERVER_", "MANAGEMENT_", "MYBATIS_PLUS_", "LOGGING_", "OTEL_")
         self.environment = {key: value for key, value in os.environ.items()
                             if not key.startswith(ignored)
                             and key not in {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"}}
+        if otel["headers_env"]:
+            self.environment.pop(otel["headers_env"], None)
         if trial.tracing:
             self.flags.append(f"-javaagent:{options.agent}")
-            self.environment.update(OTEL_SERVICE_NAME="voucherx-spec06", OTEL_TRACES_EXPORTER="logging",
-                                    OTEL_LOGS_EXPORTER="none", OTEL_METRICS_EXPORTER="none",
-                                    OTEL_TRACES_SAMPLER="always_on", OTEL_BSP_SCHEDULE_DELAY="200")
+            self.environment.update(agent_environment(otel))
         credentials = [{"token": services.token + "-merchant", "role": "MERCHANT", "merchant-id": 1}]
         credentials += [{"token": f"{services.token}-{user}", "role": "USER", "user-id": user}
                         for user in range(1, users + 1)]
@@ -316,11 +355,17 @@ class Application:
                 for index, credential in enumerate(self.credentials):
                     for key, value in credential.items():
                         payload.write(f"voucherx.dev-auth.credentials[{index}].{key}={value}\n")
-            with self.log.open("w") as log:
-                self.process = subprocess.Popen(
-                    ["java", *self.flags, "-jar", str(self.options.jar), "--spring.config.location=classpath:/",
-                     "--spring.config.additional-location=" + credentials.as_uri()],
-                    stdout=log, stderr=subprocess.STDOUT, env=self.environment)
+            self.log.touch(exist_ok=False)
+            self.process = subprocess.Popen(
+                ["java", *self.flags, "-jar", str(self.options.jar), "--spring.config.location=classpath:/",
+                 "--spring.config.additional-location=" + credentials.as_uri()],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.environment, encoding="utf-8",
+                errors="replace")
+            secrets_to_filter = (self.services.root_password, self.services.app_password, self.services.token,
+                                 self.environment.get("OTEL_EXPORTER_OTLP_HEADERS"))
+            self.log_writer = threading.Thread(target=archive_output,
+                                               args=(self.process.stdout, self.log, secrets_to_filter))
+            self.log_writer.start()
             try:
                 def ready():
                     if (code := self.process.poll()) is not None:
@@ -344,6 +389,7 @@ class Application:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(5)
+        self.log_writer.join(5)
 
     def request(self, path, role=None, body=None, management=False):
         host_port = self.management_port if management else self.http_port
@@ -369,10 +415,11 @@ class Application:
     def metric(self, name, *tags):
         query = "?" + urlencode({"tag": tags}, doseq=True) if tags else ""
         status, response = self.request(f"/actuator/metrics/{quote(name)}{query}", management=True)
-        return response.get("measurements", []) if status == 200 else []
+        return response.get("measurements", []) if status == 200 and isinstance(response, dict) else []
 
     def gauge(self, name):
-        return next((item["value"] for item in self.metric(name) if item["statistic"] == "VALUE"), None)
+        return next((value for item in self.metric(name) if item["statistic"] == "VALUE"
+                     and type(value := item["value"]) in (int, float) and math.isfinite(value)), None)
 
     def publish(self, label, quantity, buckets):
         now = datetime.now(timezone.utc)
@@ -483,12 +530,18 @@ def perform(app, row, budget, starting):
         budget.release()
 
 
+def sample_admission(app, starting):
+    return {"at_s": time.monotonic() - starting,
+            **{name: app.gauge(f"voucherx.admission.{name}")
+               for name in ("pending", "paused", "rate", "round", "sample.age.seconds")}}
+
+
 def observe_admission(app, stop, observations, starting):
+    interval = app.options.observation["sample_interval_ms"] / 1000
     while not stop.is_set():
-        observations.append({"at_s": time.monotonic() - starting,
-                             **{name: app.gauge(f"voucherx.admission.{name}")
-                                for name in ("pending", "paused", "rate", "round", "sample.age.seconds")}})
-        stop.wait(0.25)
+        sample = sample_admission(app, starting)
+        observations.append(sample)
+        stop.wait(max(0, interval - (time.monotonic() - starting - sample["at_s"])))
 
 
 def run_load(options, app, rows, seconds, during=None):
@@ -516,7 +569,8 @@ def run_load(options, app, rows, seconds, during=None):
                     "window_end_at": iso(utc_start + timedelta(seconds=seconds), timespec="microseconds")}
         stop.set()
     monitor.join(options.request_timeout + 1)
-    return sorted(omissions + [future.result() for future in futures], key=lambda row: row["offset"]), readings, measured
+    replies = sorted(omissions + [future.result() for future in futures], key=lambda row: row["offset"])
+    return replies, readings, measured, starting
 
 
 def metric_snapshot(app):
@@ -603,12 +657,15 @@ def round_route(label):
     return f"VoucherX_S06_{suffix}", f"vx06_{suffix}"
 
 
-def run_round(db, trial):
+def run_round(db, trial, thresholds=None):
     label, args = trial.name, trial.options
     print(f"开始 {label}", flush=True)
     work = db.out / label
     work.mkdir()
-    db.initialize_broker(*round_route(label))
+    route = round_route(label)
+    db.initialize_broker(*route, args.environment["rocketmq"])
+    effective_thresholds = {**(thresholds or {}), **args.thresholds}
+    write_json(work / "thresholds.json", effective_thresholds)
     buckets = args.buckets
     activity_ids = list(range(1, args.fixtures["activity_count"] + 1))
     if args.workload:
@@ -636,27 +693,30 @@ def run_round(db, trial):
         write_json(work / "plan.json", {"at": plan_time, "seconds": duration, "rows": template,
                                        "logical_sha256": args.workload.logical_sha256 if args.workload else None,
                                        "token_ledger_before": token_state.stdout.splitlines()})
-        before_metrics = metric_snapshot(app)
+        expected = args.effective_app[DELIVERY + "consumer-concurrency"]
+        consumer = app.gauge("voucherx.claim.delivery.consumer.concurrency")
         if args.mode == "capacity":
-            expected_consumers = str(args.effective_app[DELIVERY + "consumer-concurrency"])
-            def consumer_started():
-                return next((event for event in events(app.log) if event["event"] == "grant_consumer_started"
-                             and event.get("consumer_concurrency") == expected_consumers), None)
+            def ready_to_consume():
+                actual = app.gauge("voucherx.claim.delivery.consumer.concurrency")
+                return actual if actual == expected else None
 
-            consumer = eventually(consumer_started, 20)
-            write_json(work / "observed-config.json", {
-                "grant_consumer": consumer,
-                "initial_token_rate": app.gauge("voucherx.admission.rate"),
-                "pools": before_metrics["pools"],
-                "fixture_accounts": int(db.sql("SELECT COUNT(*) FROM `user`")[0][0]),
-                "last_claim_account_checked": claim_ids if claim_ids else None,
-            })
+            consumer = eventually(ready_to_consume, 20)
+        queues = db.topic_queues(route[0])
+        before_metrics = metric_snapshot(app)
+        write_json(work / "observed-config.json", {
+            "grant_consumer_concurrency": consumer,
+            "initial_token_rate": app.gauge("voucherx.admission.rate"),
+            "pools": before_metrics["pools"],
+            "rocketmq_queues": queues,
+            "fixture_accounts": int(db.sql("SELECT COUNT(*) FROM `user`")[0][0]) if args.workload else None,
+            "last_claim_account_checked": claim_ids if args.workload and claim_ids else None,
+        })
         mysql_before = db.database_counters()
         cpu_before = {"java": cpu_seconds(app.process.pid), "mysql": cpu_seconds(db.mysql_pid)}
         faults = []
         during = None if trial.suite != "admission" else lambda starting: stage_locks(db, activities, args.seconds,
                                                                                  starting, faults)
-        replies, samples, at_end = run_load(args, app, template, duration, during)
+        replies, samples, at_end, _ = run_load(args, app, template, duration, during)
         mysql_after = db.database_counters()
         after_metrics = metric_snapshot(app)
         verified_unknown = verify_uncertain(app, replies)
@@ -727,6 +787,9 @@ def run_round(db, trial):
             "business_violations": receipt_errors, "drained": fully_drained, "pending": sorted(pending),
             "faults": faults, "sampled_recovery_after_unlock_s": recovery, "window_start_at": at_end["window_start_at"], "window_end_at": at_end["window_end_at"], "request_start_lag_p99_ms": percentile(start_lag),
         }
+        metrics["thresholds"] = effective_thresholds
+        if args.mode == "capacity":
+            metrics.update(kind=trial.kind, performance=capacity_performance(metrics, trial.kind, effective_thresholds))
         write_json(work / "responses.json", replies)
         write_json(work / "unknown-rechecks.json", verified_unknown)
         write_json(work / "database.json", snapshot)
@@ -736,8 +799,11 @@ def run_round(db, trial):
         write_json(work / "confirmation-pairs.json", pairs)
         write_json(work / "grant-window.json", grants)
         write_json(work / "summary.json", metrics)
+        redemption_p99 = metrics["redemption_p99_ms"]
+        redemption_display = (f"{redemption_p99:.2f} ms" if redemption_p99 is not None else
+                              "不适用" if trial.kind == "claim" else "未知")
         print(f"{label}: 发券 {metrics['actual_grants_per_second']:.1f}/s，"
-              f"核销 P99 {metrics['redemption_p99_ms']} ms，业务违规 {len(receipt_errors)}", flush=True)
+              f"核销 P99 {redemption_display}，业务违规 {len(receipt_errors)}", flush=True)
         return metrics
 
 
@@ -799,13 +865,26 @@ def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadlin
             release_started.append(workers.submit(release_pending, db, originals, start))
 
         try:
-            replies, samples, window = run_load(args, app, rows, args.seconds, launch_release)
+            replies, samples, window, started = run_load(args, app, rows, args.seconds, launch_release)
             released = release_started[0].result()
             completed, polls, original_replies = observed.result()
         finally:
             stopped.set()
-    limit = app.settings["voucherx.claim.admission.resume-limit"]
-    recovered = stable_recovery(samples, limit, released[-1]["offset_s"], 0.5)
+    limit = args.effective_app["voucherx.claim.admission.resume-limit"]
+    stable_for = args.observation["recovery_stable_seconds"]
+    sample_validity = args.observation["admission_sample_validity_seconds"]
+    latest_release = released[-1]["offset_s"]
+    interval = args.observation["sample_interval_ms"] / 1000
+    recovered = stable_recovery(samples, limit, latest_release, stable_for, sample_validity)
+    while recovered is None and time.monotonic() < deadline:
+        sample = sample_admission(app, started)
+        if time.monotonic() > deadline:
+            break
+        samples.append(sample)
+        recovered = stable_recovery(samples, limit, latest_release, stable_for, sample_validity)
+        if recovered is None:
+            time.sleep(max(0, min(interval - (time.monotonic() - started - sample["at_s"]),
+                                  deadline - time.monotonic())))
     if recovered is not None:
         recovered += (datetime.fromisoformat(window["window_start_at"]) - starting_at).total_seconds()
     redemption_calls = [row for row in replies if row["kind"] == "redeem" and row["sent"]]
@@ -813,19 +892,22 @@ def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadlin
         "mix_window": window, "admission_samples": samples, "release_stages": released,
         "mix_plan": {"seconds": args.seconds, "claims_per_second": args.claim_rate,
                      "redemptions_per_second": args.redemption_rate},
-        "pending_recovery_limit": limit, "pending_stability_s": 0.5, "global_pending_recovered_s": recovered,
+        "pending_recovery_limit": limit, "pending_stability_s": stable_for,
+        "sample_validity_s": sample_validity, "sample_interval_ms": args.observation["sample_interval_ms"],
+        "global_pending_recovered_s": recovered,
         "new_load": load_counts(rows, replies),
         "redemption_p99_ms": percentile((row["done_s"] - row["start_s"]) * 1000 for row in redemption_calls),
         "redemption_success": sum(row["status"] == 200 for row in redemption_calls),
     }
 
 
-def restart_trial(db, trial):
+def restart_trial(db, trial, thresholds):
     args = trial.options
     mixed = trial.name == "restart-mixed"
     work = db.out / trial.name
     work.mkdir()
-    db.initialize_broker(*round_route(trial.name))
+    db.initialize_broker(*round_route(trial.name), args.environment["rocketmq"])
+    write_json(work / "thresholds.json", {**thresholds, **args.thresholds})
     amount = 12 if mixed else 4
     rows, _ = planned_rows(args, [1, 2], "mixed", args.buckets, "ordinary") if mixed else ([], 0)
     new_count = sum(row["kind"] == "claim" for row in rows)
@@ -866,7 +948,8 @@ def restart_trial(db, trial):
     if pending_before != originals:
         raise RuntimeError("停机同步点没有固定预期的 PENDING 集合")
     reboot_at = datetime.now(timezone.utc)
-    deadline = time.monotonic() + args.drain_timeout
+    recovery_timeout = args.observation["recovery_timeout_seconds"]
+    deadline = time.monotonic() + recovery_timeout
     with Application(db, work, trial, amount + new_count, "after") as restarted:
         stopped = threading.Event()
         if mixed:
@@ -913,7 +996,7 @@ def restart_trial(db, trial):
                                                          unresolved_claims(new_replies)))
         report = {"originals": originals, "stop_before_first_send": True,
                   "restart_at": iso(reboot_at, timespec="microseconds"),
-                  "recovery_deadline_s": args.drain_timeout, "poll_interval_s": 0.10, "queries": polls,
+                  "recovery_deadline_s": recovery_timeout, "poll_interval_s": 0.10, "queries": polls,
                   "terminal_count": len(valid), "remaining": remaining, "longest_pending_wait_s": max(waits, default=None),
                   "first_terminal_observed_s": min(recorded, default=None),
                   "all_terminal_observed_s": max(recorded) if len(valid) == len(originals) else None,
@@ -931,11 +1014,13 @@ def restart_trial(db, trial):
         return report
 
 
-def audit_trial(db, trial):
+def audit_trial(db, trial, thresholds):
     work = db.out / trial.name
     work.mkdir()
     route = round_route("audit_diff")
-    db.initialize_broker(*route)
+    db.initialize_broker(*route, trial.options.environment["rocketmq"])
+    gates = {**thresholds, **trial.options.thresholds}
+    write_json(work / "thresholds.json", gates)
     with Application(db, work, trial, 1, "app", route=route) as app:
         db.reset_data()
         stock_id, missing_id = seed_fixtures(db, app, [{"kind": "claim"}], trial.options.buckets, "audit-diff")
@@ -958,7 +1043,8 @@ def audit_trial(db, trial):
         latencies = [(datetime.fromisoformat(row["line_time"]) - injected).total_seconds() for row in found]
         report = {"injected_at": iso(injected), "request_id": injector, "differences": found,
                   "initial_violations": before["violations"], "detected_after_s": latencies,
-                  "after_restore": db.snapshot()["violations"], "cleared": cleared}
+                  "after_restore": db.snapshot()["violations"], "cleared": cleared,
+                  "detection_pass": max(latencies) <= gates["audit_detection_seconds_max"]}
         write_json(work / "detections.json", report)
         return report
 
@@ -980,12 +1066,13 @@ def paired_report(round_pairs, thresholds):
             def grade(item):
                 success = item["redemption_success_rate"]
                 latency = item["redemption_p99_ms"]
-                floor = thresholds["grant_rate_min"]
+                gates = {**thresholds, **item.get("thresholds", {})}
+                floor = gates["grant_rate_min"]
                 grant_gate = (True if item["actual_grants_per_second"] >= floor else
                               False if item.get("possible_grants_per_second", item["actual_grants_per_second"]) < floor
                               else None)
-                return {"redemption_success": success is not None and success >= thresholds["redemption_success_min"],
-                        "redemption_p99": latency is not None and latency <= thresholds["redemption_p99_ms_max"],
+                return {"redemption_success": success is not None and success >= gates["redemption_success_min"],
+                        "redemption_p99": latency is not None and latency <= gates["redemption_p99_ms_max"],
                         "actual_grant_rate": grant_gate,
                         "business": not item["business_violations"],
                         "generator": item["shed"] == 0,
@@ -993,6 +1080,11 @@ def paired_report(round_pairs, thresholds):
                         "fault_hit": any("released_offset_s" in fault for fault in item["faults"])
                         if suite == "admission" else None}
             a_p99, b_p99 = left["redemption_p99_ms"], right["redemption_p99_ms"]
+            grant_drop = (100 * (1 - right["actual_grants_per_second"] / left["actual_grants_per_second"])
+                          if suite == "audit" and left["actual_grants_per_second"] else None)
+            redemption_increase = (100 * (b_p99 / a_p99 - 1)
+                                   if suite == "audit" and a_p99 and b_p99 is not None else None)
+            audit_gates = {**thresholds, **right.get("thresholds", {})}
             results[suite].append({
                 "a": left["label"], "b": right["label"], "a_pass": grade(left), "b_pass": grade(right),
                 "grant_rate_delta": right["actual_grants_per_second"] - left["actual_grants_per_second"],
@@ -1002,10 +1094,12 @@ def paired_report(round_pairs, thresholds):
                 "java_cpu_delta_points": right["java_cpu_percent_single_core"] - left["java_cpu_percent_single_core"]
                 if right["java_cpu_percent_single_core"] is not None and left["java_cpu_percent_single_core"] is not None
                 else None,
-                "audit_grant_drop_pct": 100 * (1 - right["actual_grants_per_second"] / left["actual_grants_per_second"])
-                if suite == "audit" and left["actual_grants_per_second"] else None,
-                "audit_redemption_p99_increase_pct": 100 * (b_p99 / a_p99 - 1)
-                if suite == "audit" and a_p99 and b_p99 is not None else None,
+                "audit_grant_drop_pct": grant_drop,
+                "audit_redemption_p99_increase_pct": redemption_increase,
+                "audit_grant_drop_pass": grant_drop <= audit_gates["audit_grant_drop_pct_max"]
+                if grant_drop is not None and "audit_grant_drop_pct_max" in audit_gates else None,
+                "audit_redemption_increase_pass": redemption_increase <= audit_gates["audit_redemption_p99_increase_pct_max"]
+                if redemption_increase is not None and "audit_redemption_p99_increase_pct_max" in audit_gates else None,
             })
     return results
 
@@ -1045,7 +1139,8 @@ def summarize_pairs(pairs, thresholds):
 
 def run_capacity(db, options):
     rounds = [run_round(db, trial) for trial in options.rounds.values()]
-    result = {"mode": "capacity", "rounds": rounds, "baseline": [], "comparisons": {}, "thresholds": {}}
+    result = {"mode": "capacity", "rounds": rounds, "baseline": [], "comparisons": {},
+              "thresholds": options.thresholds}
     write_json(options.out / "summary.json", result)
     if any(result["business_violations"] or result["shed"] or not result["drained"] for result in rounds):
         raise RuntimeError("容量轮存在业务违规、漏发或未排清，详见逐轮证据")
@@ -1059,7 +1154,7 @@ def run_spec06(db, options):
                   "redemption_p99_ms_max": max(50, 2 * (redeem["redemption_p99_ms"] or 0)),
                   "grant_rate_min": min(grant["actual_grants_per_second"], by_name["baseline-grant"].options.claim_rate) * 0.7,
                   "audit_grant_drop_pct_max": 10, "audit_redemption_p99_increase_pct_max": 25,
-                  "audit_detection_seconds_max": 3}
+                  "audit_detection_seconds_max": 3, **options.thresholds}
     write_json(options.out / "thresholds.json", thresholds)
     if any(row["business_violations"] or row["shed"] or not row["drained"] for row in (redeem, grant)):
         raise RuntimeError("基线存在业务违规、漏发或未排清，请先核查基础回执与末态")
@@ -1067,11 +1162,11 @@ def run_spec06(db, options):
     pairs = {}
     for name, trial in list(by_name.items())[2:]:
         if name == "audit-differences":
-            audit_trial(db, trial)
+            audit_trial(db, trial, thresholds)
         elif name.startswith("restart-"):
-            results[name] = restart_trial(db, trial)
+            results[name] = restart_trial(db, trial, thresholds)
         else:
-            results[name] = run_round(db, trial)
+            results[name] = run_round(db, trial, thresholds)
             pairs = {key: [(results[left], results[right]) for left, right in names
                            if left in results and right in results]
                      for key, names in options.pairs.items()}
@@ -1101,19 +1196,24 @@ def main():
                       **{arg: getattr(first, arg) for arg in LOAD_CLI.values()}},
         "mode": args.mode, "config": str(args.config) if args.config else None,
         "config_sha256": args.config_sha256, "explicit_cli": args.cli,
+        "declared_thresholds": args.thresholds, "redis": args.redis,
         "rounds": {name: round_archive(trial) for name, trial in args.rounds.items()},
         "commit": command("git", "rev-parse", "HEAD").stdout.strip(),
         "worktree_dirty": bool(command("git", "status", "--porcelain").stdout),
         "jar_sha256": hashlib.file_digest(args.jar.open("rb"), "sha256").hexdigest(),
         "agent_sha256": hashlib.file_digest(args.agent.open("rb"), "sha256").hexdigest() if args.agent else None,
+        "runner_source_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                 for path in sorted(Path(__file__).resolve().parent.glob("*.py"))
+                                 if not path.name.startswith("test_")},
         "platform": platform.platform(), "machine": command("lscpu").stdout,
         "java": command("java", "-version").stderr,
         "docker": command("docker", "version", "--format", "{{.Server.Version}}").stdout.strip(),
     })
-    with Services(args.out) as db:
+    with Services(args.out, args.redis) as db:
         images = {name: db.docker("image", "inspect", "-f", "{{.Id}} {{json .RepoDigests}}", name).stdout.strip()
                   for name in (MYSQL, REDIS, MQ)}
         write_json(args.out / "images.json", images)
+        write_json(args.out / "observed-services.json", {"redis": db.redis_config()})
         if args.mode == "capacity":
             run_capacity(db, args)
         else:

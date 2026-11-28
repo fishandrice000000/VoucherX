@@ -65,3 +65,39 @@ python3 scripts/spec06/run.py --config scripts/spec06/consumer-compare.toml --ou
 `[fixtures]` 支持 `activity_count`、`buckets`、`quantity_per_activity`、`max_users`。省略库存时按计划分配充足库存，显式库存可用于售罄。省略 `hot_activity_share` 时新原号按活动轮转，指定后按比例向第一场活动分配新原号。 `user_distribution` 默认 `unique`，每个新原号一个用户。使用 `round-robin` 或 `uniform` 时须指定 `claim_users`，可让同一用户在同场活动提交不同原号。核销预发券使用独立账号，合计账号须在 `max_users` 内。
 
 `plan.json` 的逻辑哈希在写入每轮实际活动 ID 前计算。应用凭据由仅本次进程可读的临时配置提供，JAR 完成启动后即清理。实际账号数和最后一个抢券账号的查询验证记入 `observed-config.json`，凭据查找计时见 `meters.json` 的 `voucherx.auth.token.lookup`。
+
+### 运行环境、观察和门槛
+
+可选的顶层 `jar` 与 `[environment.otel].agent` 路径相对 TOML 文件解析，显式 `--jar`、`--agent` 优先。以下设置可以加入消费并发示例的公共配置，也可以按轮覆盖 JVM、主题与遥测设置。
+
+```toml
+[environment.jvm]
+heap_initial_mib = 256
+heap_max_mib = 512
+active_processors = 4
+
+[environment.redis]
+appendonly = true
+appendfsync = "everysec"
+rdb_save = [[60, 100]]
+
+[environment.rocketmq]
+read_queues = 4
+write_queues = 4
+
+[observation]
+sample_interval_ms = 250
+recovery_stable_seconds = 0.5
+recovery_timeout_seconds = 20
+
+[thresholds]
+grant_rate_min = 15
+redemption_success_min = 0.99
+redemption_p99_ms_max = 150
+```
+
+Redis 设置在整个实验内共享，比较两套持久化配置时分别运行两份实验。默认关闭 AOF 与 RDB。主题队列可以逐轮设置。写队列数须不大于读队列数，以便发出的消息都有可消费的队列。启用 Agent 时可指定 `sampler`、`sampler_arg`、`traces_exporter`、`logs_exporter`、`metrics_exporter`、`protocol`、`endpoint`、`service_name` 和 `bsp_schedule_delay_ms`。OTLP 导出头通过 `headers_env` 指向环境变量，归档只记录变量名。容量轮可通过 `enabled` 逐轮启停 Agent，SPEC 06 由场景决定启停。
+
+`observed-services.json` 读回 Redis 持久化参数。`observed-config.json` 记录 RocketMQ 主题路由、应用消费并发、Redis 初始速率、Hikari 连接池与夹具读数。每轮的 `thresholds.json` 保存评分时使用的门槛。容量轮缺少门槛时报告 `ungraded`，缺少足够证据时保留空值，纯抢券轮的核销评分为 `not_applicable`。业务正确性、排空与发生器漏发独立验收。
+
+混合重启使用合并后的采样周期、稳定观察时长、恢复预算和应用样本有效期。复算同时支持新的容量归档和原 SPEC 06 归档，容量评分沿用原轮归档的门槛。

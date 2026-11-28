@@ -162,3 +162,58 @@ claim_users = 2
         self.assertEqual(2, len({row["user"] for row in small.rows}))
         self.assertEqual(9, len({row["request_id"] for row in small.rows}))
         self.assertFalse(any(row["planned_replay"] for row in small.rows))
+
+    def test_environment_and_observation_are_resolved_per_round(self):
+        document = """
+version = 1
+mode = "capacity"
+
+[environment.jvm]
+heap_initial_mib = 192
+heap_max_mib = 384
+active_processors = 3
+[environment.redis]
+appendonly = true
+rdb_save = [[60, 10]]
+[environment.rocketmq]
+read_queues = 5
+write_queues = 4
+[observation]
+sample_interval_ms = 125
+[thresholds]
+grant_rate_min = 20
+[[rounds]]
+name = "first"
+[rounds.app]
+"voucherx.claim.admission.sample-validity" = "3s"
+[rounds.environment.rocketmq]
+write_queues = 2
+[rounds.thresholds]
+grant_rate_min = 21
+[[rounds]]
+name = "second"
+"""
+        result = self.parse(document)
+        first, second = (trial.options for trial in result.rounds.values())
+        self.assertEqual(3, first.observation["admission_sample_validity_seconds"])
+        self.assertEqual(5, second.observation["admission_sample_validity_seconds"])
+        self.assertEqual((2, 4), (first.environment["rocketmq"]["write_queues"], second.environment["rocketmq"]["write_queues"]))
+        self.assertEqual((21, 20), (first.thresholds["grant_rate_min"], second.thresholds["grant_rate_min"]))
+        self.assertEqual([[60, 10]], result.redis["rdb_save"])
+        self.assertEqual(first.environment["redis"], second.environment["redis"])
+
+    def test_resource_scope_and_environment_validation_precede_output(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        base = 'version = 1\nmode = "capacity"\n[[rounds]]\nname = "first"\n'
+        for settings in ('[rounds.environment.redis]\nappendonly=true',
+                         '[environment.jvm]\nheap_initial_mib=1024',
+                         '[environment.otel]\nendpoint="http://user:secret@localhost"',
+                         '[environment.otel]\nheaders="direct-secret"',
+                         '[environment.otel]\nsampler="traceidratio"\nsampler_arg=1.5',
+                         '[thresholds]\nredemption_success_min=1.1',
+                         '[environment.rocketmq]\nread_queues=4\nwrite_queues=5'):
+            with self.subTest(settings=settings), redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+                self.parse(base + settings)
+            self.assertFalse(self.output.exists())
+            self.assertNotIn("secret", stderr.getvalue())

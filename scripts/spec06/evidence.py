@@ -364,7 +364,7 @@ def activity_rejections(replies, records):
             for key, counts in activities.items()}
 
 
-def stable_recovery(samples, limit, after, stable_for):
+def stable_recovery(samples, limit, after, stable_for, sample_validity):
     """确认积压曾高于恢复线，并在释放最后一批之后持续低于恢复线。"""
     saw_backlog = False
     since = None
@@ -375,7 +375,7 @@ def stable_recovery(samples, limit, after, stable_for):
             saw_backlog = True
         age = sample.get("sample.age.seconds")
         if (not saw_backlog or at < after or sample["paused"] != 0 or not isinstance(pending, (int, float))
-                or pending > limit or not isinstance(age, (int, float)) or not 0 <= age < 2):
+                or pending > limit or not isinstance(age, (int, float)) or not 0 <= age < sample_validity):
             since = None
         elif since is None:
             since = at

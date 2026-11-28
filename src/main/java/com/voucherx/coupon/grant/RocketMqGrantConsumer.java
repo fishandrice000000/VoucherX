@@ -83,6 +83,7 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
                     (MessageListenerConcurrently) (messages, context) -> onDelivery(messages.getFirst()));
             candidate.start();
             consumer = candidate;
+            metrics.recordGrantConsumerConcurrency(candidate.getConsumeThreadMax());
             LOGGER.atInfo().addKeyValue("event", "grant_consumer_started")
                     .addKeyValue("consumer_group", properties.consumerGroup())
                     .addKeyValue("consumer_concurrency", candidate.getConsumeThreadMax())
@@ -191,12 +192,13 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
         }
     }
 
-    /** 关闭 Broker 的交付入口。 */
+    /** 关闭 Broker 的交付入口，并清空当前消费并发指标。 */
     @PreDestroy
     synchronized void stopSubscription() {
         stopped = true;
         if (consumer != null) {
             consumer.shutdown();
+            metrics.recordGrantConsumerConcurrency(0);
         }
     }
 }

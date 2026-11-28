@@ -1,0 +1,115 @@
+version = 1
+mode = "capacity"
+
+[load]
+kind = "mixed"
+seconds = 90
+claim_rate = 75
+redemption_rate = 10
+concurrency = 64
+request_timeout_seconds = 4
+drain_timeout_seconds = 30
+seed = 20261129
+
+[fixtures]
+activity_count = 1
+buckets = 4
+quantity_per_activity = 24000
+user_distribution = "round-robin"
+claim_users = 16384
+max_users = 18000
+
+[environment.cpu]
+service_cpus = "4-7"
+driver_cpus = "8-9"
+
+[environment.jvm]
+heap_initial_mib = 256
+heap_max_mib = 512
+active_processors = 4
+
+[observation]
+sample_interval_ms = 1000
+
+[environment.otel]
+enabled = false
+service_name = "voucherx-002"
+sampler = "always_on"
+traces_exporter = "otlp"
+metrics_exporter = "none"
+logs_exporter = "none"
+protocol = "http/protobuf"
+endpoint = "http://127.0.0.1:14318"
+bsp_schedule_delay_ms = 200
+
+[[rounds]]
+name = "mix-75-p1-off"
+[rounds.load]
+claim_rate = 75
+
+[[rounds]]
+name = "mix-75-p1-on"
+[rounds.load]
+claim_rate = 75
+[rounds.environment.otel]
+enabled = true
+
+[[rounds]]
+name = "mix-75-p2-on"
+[rounds.load]
+claim_rate = 75
+[rounds.environment.otel]
+enabled = true
+
+[[rounds]]
+name = "mix-75-p2-off"
+[rounds.load]
+claim_rate = 75
+
+[[rounds]]
+name = "mix-75-p3-off"
+[rounds.load]
+claim_rate = 75
+
+[[rounds]]
+name = "mix-75-p3-on"
+[rounds.load]
+claim_rate = 75
+[rounds.environment.otel]
+enabled = true
+
+[[rounds]]
+name = "mix-100-p1-off"
+[rounds.load]
+claim_rate = 100
+
+[[rounds]]
+name = "mix-100-p1-on"
+[rounds.load]
+claim_rate = 100
+[rounds.environment.otel]
+enabled = true
+
+[[rounds]]
+name = "mix-100-p2-on"
+[rounds.load]
+claim_rate = 100
+[rounds.environment.otel]
+enabled = true
+
+[[rounds]]
+name = "mix-100-p2-off"
+[rounds.load]
+claim_rate = 100
+
+[[rounds]]
+name = "mix-100-p3-off"
+[rounds.load]
+claim_rate = 100
+
+[[rounds]]
+name = "mix-100-p3-on"
+[rounds.load]
+claim_rate = 100
+[rounds.environment.otel]
+enabled = true

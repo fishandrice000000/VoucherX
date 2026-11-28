@@ -17,6 +17,7 @@ import com.voucherx.identity.DevelopmentCredentials.Credential;
 import com.voucherx.identity.DevelopmentCredentials.Role;
 import com.voucherx.redemption.RedemptionController;
 
+import io.micrometer.core.instrument.Timer;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
@@ -30,18 +31,22 @@ final class PublicationAuthentication implements HandlerInterceptor {
 
     /** 当前环境允许使用的服务端凭据列表。 */
     private final List<Credential> credentials;
+    /** 记录受保护入口查找凭据的用时。 */
+    private final Timer tokenLookup;
 
     /**
      * 保存当前环境允许认证的凭据。列表为空时发布入口会要求有效认证。
      *
      * @param credentials 开发或测试环境中启用的令牌和角色绑定
+     * @param tokenLookup 记录身份查找成功和失败的用时
      */
-    PublicationAuthentication(List<Credential> credentials) {
+    PublicationAuthentication(List<Credential> credentials, Timer tokenLookup) {
         this.credentials = credentials;
+        this.tokenLookup = tokenLookup;
     }
 
     /**
-     * 识别发布、抢券和核销入口，在服务端绑定该操作要求的身份。
+     * 识别发布、抢券和核销入口，记录查找耗时并绑定操作要求的身份。
      *
      * @param request 当前 HTTP 请求
      * @param response 当前 HTTP 响应
@@ -60,7 +65,7 @@ final class PublicationAuthentication implements HandlerInterceptor {
         if (!merchantOperation && !claim) {
             return true;
         }
-        Credential credential = authenticate(request.getHeader(HttpHeaders.AUTHORIZATION));
+        Credential credential = tokenLookup.record(() -> authenticate(request.getHeader(HttpHeaders.AUTHORIZATION)));
         if (merchantOperation && credential.role() == Role.MERCHANT) {
             request.setAttribute(ActivityController.MERCHANT_ID, credential.merchantId());
         } else if (claim && credential.role() == Role.USER && credential.userId() != null) {

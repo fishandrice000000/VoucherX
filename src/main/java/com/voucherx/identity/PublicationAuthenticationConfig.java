@@ -11,6 +11,8 @@ import org.springframework.web.servlet.handler.MappedInterceptor;
 
 import com.voucherx.identity.DevelopmentCredentials.Credential;
 
+import io.micrometer.core.instrument.MeterRegistry;
+
 /**
  * 为发布、抢券和核销路由注册认证检查。预置凭据只在显式启用 dev 或 test 的配置环境中参与认证。
  */
@@ -29,15 +31,17 @@ public class PublicationAuthenticationConfig {
      *
      * @param developmentCredentials 外部配置中预置的凭据和身份
      * @param environment 判断是否显式启用了 dev 或 test 的应用环境
-     * @return 注册到 MVC 的身份检查拦截器
+     * @param meters 注册凭据查找计时器的指标目录
+     * @return 注册到 MVC 并记录凭据查找耗时的身份检查拦截器
      */
     @Bean
     MappedInterceptor publicationAuthentication(DevelopmentCredentials developmentCredentials,
-            Environment environment) {
+            Environment environment, MeterRegistry meters) {
         List<Credential> available = List.of();
         if (environment.matchesProfiles("dev", "test")) {
             available = developmentCredentials.credentials();
         }
-        return new MappedInterceptor(null, new PublicationAuthentication(available));
+        return new MappedInterceptor(null,
+                new PublicationAuthentication(available, meters.timer("voucherx.auth.token.lookup")));
     }
 }

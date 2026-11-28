@@ -9,6 +9,8 @@ import re
 import tomllib
 from zipfile import ZipFile
 
+from workload import capacity_workload
+
 RATE = "voucherx.claim.redis.tokens-per-second"
 CAPACITY = "voucherx.claim.redis.token-capacity"
 ADMISSION = "voucherx.claim.admission."
@@ -21,10 +23,12 @@ SUITES = ("admission", "audit", "isolation", "buckets", "restart", "otel")
 LOAD_DEFAULTS = {
     "seconds": 3, "claim_rate": 24, "burst_rate": 75, "redemption_rate": 12,
     "concurrency": 64, "seed": 20261128, "request_timeout_seconds": 4, "drain_timeout_seconds": 20,
+    "replay_share": 0.0,
 }
-LOAD_CLI = {key: key for key in LOAD_DEFAULTS}
+LOAD_CLI = {key: key for key in LOAD_DEFAULTS if key != "replay_share"}
 LOAD_CLI.update(request_timeout_seconds="request_timeout", drain_timeout_seconds="drain_timeout")
-FIXTURE_DEFAULTS = {"activity_count": 2, "buckets": 4, "quantity_per_activity": None, "max_users": 1000}
+FIXTURE_DEFAULTS = {"activity_count": 2, "buckets": 4, "quantity_per_activity": None, "max_users": 1000,
+                    "hot_activity_share": None, "user_distribution": "unique", "claim_users": None}
 SPEC_APP = {
     ORDINARY_MAX: 8,
     POOL + "connection-timeout": 1000,
@@ -228,7 +232,10 @@ def resolve_load(mode, layers, cli, kind, source):
             kind = entry["kind"]
     load.update({key: cli[arg] for key, arg in LOAD_CLI.items() if arg in cli})
     for key, value in load.items():
-        if key in {"request_timeout_seconds", "drain_timeout_seconds"}:
+        if key == "replay_share":
+            require(type(value) in (int, float) and 0 <= value < 1, f"{source}.load.replay_share 须在 [0, 1) 内")
+            require(mode == "capacity" or not value, f"{source} 的 spec06 保留原有请求画像")
+        elif key in {"request_timeout_seconds", "drain_timeout_seconds"}:
             require(type(value) in (int, float) and math.isfinite(value) and value > 0,
                     f"{source}.load.{key} 须为正数，单位秒")
         elif key == "seed":
@@ -250,14 +257,25 @@ def resolve_fixtures(mode, layers, cli, forced, source):
         fixtures["buckets"] = cli["buckets"]
     if forced is not None:
         fixtures["buckets"] = forced
-    for key, value in fixtures.items():
-        if key == "quantity_per_activity" and value is None:
+    for key in ("activity_count", "buckets", "quantity_per_activity", "max_users", "claim_users"):
+        value = fixtures[key]
+        if key in {"quantity_per_activity", "claim_users"} and value is None:
             continue
         require(type(value) is int and value > 0, f"{source}.fixtures.{key} 须为正整数")
     require(fixtures["buckets"] <= 256, f"{source}.fixtures.buckets 不得超过 256")
     qty = fixtures["quantity_per_activity"]
     require(qty is None or fixtures["buckets"] <= qty <= 2**63 - 1,
             f"{source}.fixtures.quantity_per_activity 须不小于桶数，且在 Java long 范围内")
+    hot_share = fixtures["hot_activity_share"]
+    require(hot_share is None or (type(hot_share) in (int, float) and 0 <= hot_share <= 1),
+            f"{source}.fixtures.hot_activity_share 须在 [0, 1] 内")
+    require(fixtures["activity_count"] > 1 or hot_share in (None, 1),
+            f"{source} 的单活动夹具要求 hot_activity_share = 1")
+    distribution = fixtures["user_distribution"]
+    require(distribution in ("unique", "round-robin", "uniform"),
+            f"{source}.fixtures.user_distribution 须为 unique、round-robin 或 uniform")
+    require((distribution == "unique") == (fixtures["claim_users"] is None),
+            f"{source}.fixtures.claim_users 仅用于 round-robin 或 uniform，且这两类需明确账号池大小")
     return fixtures
 
 
@@ -383,15 +401,12 @@ def configure(cli, root):
         if mode == "spec06":
             require(load["seconds"] * (load["claim_rate"] + load["burst_rate"]) * 2 <= 1000,
                     f"{name} 的 SPEC 06 单机夹具最多 1000 个新用户")
-        else:
-            users = (load["seconds"] * load["claim_rate"] if kind != "redeem" else 0)
-            users += load["seconds"] * load["redemption_rate"] if kind != "claim" else 0
-            require(users <= fixtures["max_users"], f'{name} 需要 {users} 个账号，超过 fixtures.max_users')
         if name == "restart-mixed":
             load.update(seconds=8, claim_rate=min(load["claim_rate"], 24), redemption_rate=min(load["redemption_rate"], 12))
         options = Namespace(**{arg: load[key] for key, arg in LOAD_CLI.items()},
                             jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
                             bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
+                            workload=capacity_workload(load, fixtures, kind, name) if mode == "capacity" else None,
                             rate=effective[RATE], capacity=effective[CAPACITY])
         rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
                              flags.get("tracing", False) or (mode == "capacity" and agent is not None),
@@ -421,5 +436,15 @@ def round_archive(trial):
         else:
             source = "dependency_default"
         effective[key] = {"value": value, "source": source}
-    return {"mode": options.mode, "kind": trial.kind, "suite": trial.suite, "load": options.load,
-            "fixtures": options.fixtures, "app_overrides": options.app, "effective_app": effective}
+    result = {"mode": options.mode, "kind": trial.kind, "suite": trial.suite, "load": options.load,
+              "fixtures": options.fixtures, "app_overrides": options.app, "effective_app": effective}
+    if workload := options.workload:
+        result["logical_sha256"] = workload.logical_sha256
+        result["fixture_plan"] = {
+            "claim_users": workload.claim_users, "redemption_coupons": workload.redemption_coupons,
+            "accounts": max(1, workload.claim_users + workload.redemption_coupons),
+            "quantity_per_activity": workload.quantity_per_activity,
+            "total_quantity": workload.quantity_per_activity * options.fixtures["activity_count"]
+            + workload.redemption_coupons,
+        }
+    return result

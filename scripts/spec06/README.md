@@ -57,3 +57,11 @@ python3 scripts/spec06/run.py --config scripts/spec06/consumer-compare.toml --ou
 配置按模式预设、公共配置、轮次覆盖、显式 CLI 依次合并。Spring 完整属性名在 `[app]` 和 `[rounds.app]` 中加引号。可用属性来自 JAR 的配置和脚本补充的连接池、日志和 HTTP 键。服务地址、凭据、主题、消费组及监听端口由评测创建。配置错误在创建输出目录和容器之前报出。每轮 `app-config.json` 保留启动覆盖值与 JAR、依赖来源，顶层 `environment.json` 保存输入摘要和哈希。
 
 核销专池可配置 `voucherx.redemption.database.minimum-idle`，默认 0，范围为 0 到专池连接上限。活动恢复页长、单活动版本巡检上限、旧版清理 SCAN COUNT 提示、零配额核查页长分别由 `voucherx.claim.entry-scan-page-size`、`voucherx.claim.redis.inspection-per-version-limit`、`voucherx.claim.redis.cleanup-scan-count`、`voucherx.claim.zero-quota-page-size` 控制，默认 64、8、32、32。四项均接受正整数。默认值随 JAR 发布，均可在 `[app]` 中覆盖。
+
+### 负载与夹具
+
+容量轮的 `[load]` 支持 `seconds`、`claim_rate`、`redemption_rate`、`concurrency`、`seed`、`request_timeout_seconds`、`drain_timeout_seconds` 及 `replay_share`。重放占比取 `[0, 1)`，从此前计划发送过的原号选择，同一原号沿用活动和账号。在途调度可能让后发的请求先抵达服务，实际首次与重放按回执窗口和入口事件核对。报告同时记录发生器计划的首次、重放及各自实发数。
+
+`[fixtures]` 支持 `activity_count`、`buckets`、`quantity_per_activity`、`max_users`。省略库存时按计划分配充足库存，显式库存可用于售罄。省略 `hot_activity_share` 时新原号按活动轮转，指定后按比例向第一场活动分配新原号。 `user_distribution` 默认 `unique`，每个新原号一个用户。使用 `round-robin` 或 `uniform` 时须指定 `claim_users`，可让同一用户在同场活动提交不同原号。核销预发券使用独立账号，合计账号须在 `max_users` 内。
+
+`plan.json` 的逻辑哈希在写入每轮实际活动 ID 前计算。应用凭据由仅本次进程可读的临时配置提供，JAR 完成启动后即清理。实际账号数和最后一个抢券账号的查询验证记入 `observed-config.json`，凭据查找计时见 `meters.json` 的 `voucherx.auth.token.lookup`。

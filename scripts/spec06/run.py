@@ -17,6 +17,7 @@ import selectors
 import socket
 import statistics
 import subprocess
+from tempfile import TemporaryDirectory
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -302,28 +303,35 @@ class Application:
         credentials = [{"token": services.token + "-merchant", "role": "MERCHANT", "merchant-id": 1}]
         credentials += [{"token": f"{services.token}-{user}", "role": "USER", "user-id": user}
                         for user in range(1, users + 1)]
-        self.environment["SPRING_APPLICATION_JSON"] = json.dumps({
-            **self.settings, "spring.datasource.password": services.app_password,
-            "voucherx.dev-auth.credentials": credentials,
-        }, separators=(",", ":"))
+        self.credentials = credentials
+        self.environment["SPRING_APPLICATION_JSON"] = json.dumps(self.settings, separators=(",", ":"))
 
     def __enter__(self):
         write_json(self.work / f"{self.log.stem}-config.json", self.metadata)
-        with self.log.open("w") as log:
-            self.process = subprocess.Popen(["java", *self.flags, "-jar", str(self.options.jar),
-                                             "--spring.config.location=classpath:/"],
-                                            stdout=log, stderr=subprocess.STDOUT, env=self.environment)
-        try:
-            def ready():
-                if (code := self.process.poll()) is not None:
-                    raise RuntimeError(f"评测应用启动退出 {code}，日志位于 {self.log}")
-                return self.request("/actuator/health", management=True)[0] == 200
+        with TemporaryDirectory(prefix="voucherx-trial-") as private_dir:
+            credentials = Path(private_dir) / "credentials.properties"
+            descriptor = os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w") as payload:
+                payload.write(f"spring.datasource.password={self.services.app_password}\n")
+                for index, credential in enumerate(self.credentials):
+                    for key, value in credential.items():
+                        payload.write(f"voucherx.dev-auth.credentials[{index}].{key}={value}\n")
+            with self.log.open("w") as log:
+                self.process = subprocess.Popen(
+                    ["java", *self.flags, "-jar", str(self.options.jar), "--spring.config.location=classpath:/",
+                     "--spring.config.additional-location=" + credentials.as_uri()],
+                    stdout=log, stderr=subprocess.STDOUT, env=self.environment)
+            try:
+                def ready():
+                    if (code := self.process.poll()) is not None:
+                        raise RuntimeError(f"评测应用启动退出 {code}，日志位于 {self.log}")
+                    return self.request("/actuator/health", management=True)[0] == 200
 
-            eventually(ready, 45)
-            return self
-        except BaseException:
-            self.stop()
-            raise
+                eventually(ready, 45)
+                return self
+            except BaseException:
+                self.stop()
+                raise
 
     def __exit__(self, *args):
         self.stop()
@@ -423,29 +431,38 @@ def planned_rows(options, activity_ids, kind, buckets, suite):
     return sorted(rows, key=lambda row: row["offset"]), offset
 
 
+def inserts(prefix, values, size=250):
+    """切分隔离库造数的 INSERT，避免单条语句随账号数线性增大。"""
+    for start in range(0, len(values), size):
+        yield prefix + ",".join(values[start:start + size])
+
+
 def seed_fixtures(db, app, rows, buckets, label):
-    count = max(1, sum(row["kind"] == "claim" for row in rows) + sum(row["kind"] == "redeem" for row in rows))
-    users = ", ".join(f"({user},'trial-user')" for user in range(1, count + 1))
-    db.sql(f"INSERT INTO merchant(id,name) VALUES(1,'trial'); INSERT INTO `user`(id,nickname) VALUES {users};")
+    workload = app.options.workload
+    claim_count = workload.claim_users if workload else sum(row["kind"] == "claim" for row in rows)
+    redeem_count = workload.redemption_coupons if workload else sum(row["kind"] == "redeem" for row in rows)
+    count = max(1, claim_count + redeem_count)
+    users = [f"({user},'trial-user')" for user in range(1, count + 1)]
+    user_sql = inserts("INSERT INTO `user`(id,nickname) VALUES ", users)
+    db.sql("; ".join(["START TRANSACTION", "INSERT INTO merchant(id,name) VALUES(1,'trial')", *user_sql, "COMMIT;"]))
     fixtures = app.options.fixtures
-    quantity = fixtures["quantity_per_activity"] or max(2 * count, buckets)
+    quantity = workload.quantity_per_activity if workload else max(2 * count, buckets)
     activities = [app.publish(f"grab-{index}-{label}", quantity, buckets)
                   for index in range(1, fixtures["activity_count"] + 1)]
-    redeem_count = sum(row["kind"] == "redeem" for row in rows)
     if redeem_count:
         redemption = app.publish(f"redemption-{label}", redeem_count, 1)
         claims, coupons = [], []
-        first_user = 1 + sum(row["kind"] == "claim" for row in rows)
         for index in range(1, redeem_count + 1):
             request = uuid.uuid5(uuid.NAMESPACE_OID, f"preissued-voucherx-{index}")
-            user = first_user + index - 1
+            user = claim_count + index
             claims.append(f"(UNHEX('{request.hex}'),{redemption},{user},1,1,1,'SUCCEEDED',1)")
             coupons.append(f"({index},UNHEX('{request.hex}'),{user},{redemption},1)")
-        db.sql("START TRANSACTION; INSERT INTO claim_request (request_id,activity_id,user_id,reservation_version,"
-               "arrived_at,accepted_at,status,completed_at) VALUES " + ",".join(claims)
-               + "; INSERT INTO user_coupon(id,claim_request_id,user_id,activity_id,granted_at) VALUES "
-               + ",".join(coupons) + f"; UPDATE stock_bucket SET remaining_quantity=0 WHERE activity_id={redemption};"
-               " COMMIT;")
+        claim_sql = inserts("INSERT INTO claim_request (request_id,activity_id,user_id,reservation_version,"
+                            "arrived_at,accepted_at,status,completed_at) VALUES ", claims)
+        coupon_sql = inserts("INSERT INTO user_coupon(id,claim_request_id,user_id,activity_id,granted_at) VALUES ",
+                             coupons)
+        db.sql("; ".join(["START TRANSACTION", *claim_sql, *coupon_sql,
+                          f"UPDATE stock_bucket SET remaining_quantity=0 WHERE activity_id={redemption}", "COMMIT;"]))
     return activities
 
 
@@ -508,7 +525,7 @@ def metric_snapshot(app):
         "voucherx.dependency.breaker.state", "voucherx.dependency.breaker.rejected",
         "voucherx.claim.pending.oldest.seconds", "voucherx.claim.grant.first",
         "voucherx.claim.grant.unpaired", "voucherx.claim.acceptance.to.terminal",
-        "voucherx.background.run", "process.cpu.usage", "jvm.gc.pause",
+        "voucherx.background.run", "voucherx.auth.token.lookup", "process.cpu.usage", "jvm.gc.pause",
         "hikaricp.connections.active", "hikaricp.connections.pending",
         "hikaricp.connections.acquire", "hikaricp.connections.timeout",
     )}
@@ -594,8 +611,12 @@ def run_round(db, trial):
     db.initialize_broker(*round_route(label))
     buckets = args.buckets
     activity_ids = list(range(1, args.fixtures["activity_count"] + 1))
-    template, duration = planned_rows(args, activity_ids, trial.kind, buckets, trial.suite)
-    claim_ids = sum(row["kind"] == "claim" for row in template)
+    if args.workload:
+        template = [dict(row) for row in args.workload.rows]
+        duration, claim_ids = args.seconds, args.workload.claim_users
+    else:
+        template, duration = planned_rows(args, activity_ids, trial.kind, buckets, trial.suite)
+        claim_ids = sum(row["kind"] == "claim" for row in template)
     with Application(db, work, trial, claim_ids, "app") as app:
         db.reset_data()
         activities = seed_fixtures(db, app, template, buckets, label)
@@ -603,11 +624,17 @@ def run_round(db, trial):
             if row["kind"] == "claim":
                 row["activity"] = activities[row["activity"] - 1]
         run_id = app.await_entry(activities)
-        app.request("/api/claims/00000000-0000-4000-8000-000000000000", 1)
+        probe = "/api/claims/00000000-0000-4000-8000-000000000000"
+        app.request(probe, 1)
+        if args.workload and claim_ids:
+            status, _ = app.request(probe, claim_ids)
+            if status != 404:
+                raise RuntimeError(f"{label} 最后一个夹具账号无法完成原号查询，HTTP {status}")
         plan_time = iso()
         token_state = db.docker("exec", db.name("redis"), "redis-cli", "--raw", "HMGET",
                                 f"voucherx:reservation-ledger:{run_id}", "rate-round", "rate", "credit", "last")
         write_json(work / "plan.json", {"at": plan_time, "seconds": duration, "rows": template,
+                                       "logical_sha256": args.workload.logical_sha256 if args.workload else None,
                                        "token_ledger_before": token_state.stdout.splitlines()})
         before_metrics = metric_snapshot(app)
         if args.mode == "capacity":
@@ -621,6 +648,8 @@ def run_round(db, trial):
                 "grant_consumer": consumer,
                 "initial_token_rate": app.gauge("voucherx.admission.rate"),
                 "pools": before_metrics["pools"],
+                "fixture_accounts": int(db.sql("SELECT COUNT(*) FROM `user`")[0][0]),
+                "last_claim_account_checked": claim_ids if claim_ids else None,
             })
         mysql_before = db.database_counters()
         cpu_before = {"java": cpu_seconds(app.process.pid), "mysql": cpu_seconds(db.mysql_pid)}
@@ -647,6 +676,15 @@ def run_round(db, trial):
         grants = grant_window(snapshot, ids, records, epoch_seconds(at_end["window_start_at"]),
                               epoch_seconds(at_end["window_end_at"]), unresolved_claims(replies))
         receipt_errors = inspect_receipts([*replies, *verified_unknown], snapshot)
+        if args.workload:
+            claim_calls = [row for row in replies if row["kind"] == "claim"]
+            counted["planned_claim_identity"] = {
+                name: {"planned": len(calls), "sent": sum(row["sent"] for row in calls)}
+                for name, calls in (
+                    ("first_attempt", [row for row in claim_calls if not row["planned_replay"]]),
+                    ("same_id_replay", [row for row in claim_calls if row["planned_replay"]]),
+                )
+            }
         expected = [row for row in replies if row["kind"] == "redeem" and row["sent"]]
         red_success = len([row for row in expected if row.get("status") == 200])
         histogram = [(row["done_s"] - row["start_s"]) * 1000 for row in expected]

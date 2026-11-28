@@ -6,7 +6,7 @@ import unittest
 from zipfile import ZipFile
 
 from config import ADMISSION, DELIVERY, ORDINARY_MAX, RATE
-from run import ROOT, arguments, planned_rows
+from run import ROOT, arguments
 
 
 class ConfigurationTest(unittest.TestCase):
@@ -48,8 +48,7 @@ class ConfigurationTest(unittest.TestCase):
                          {key for key in left.app if left.app[key] != right.app[key]})
         self.assertEqual((4, 8), (left.app[DELIVERY + "consumer-concurrency"],
                                   right.app[DELIVERY + "consumer-concurrency"]))
-        self.assertEqual(planned_rows(left, [1], "mixed", 4, "ordinary"),
-                         planned_rows(right, [1], "mixed", 4, "ordinary"))
+        self.assertEqual(left.workload, right.workload)
 
     def test_cli_rate_alias_overrides_round_and_uses_final_value_for_derivation(self):
         result = self.parse("""
@@ -94,3 +93,72 @@ name = "admission-aimd-1"
                 self.parse(common + "[app]\n" + value)
             self.assertIn("isolation-", stderr.getvalue())
             self.assertFalse(self.output.exists())
+
+    def test_hot_activity_replay_and_fixtures_are_reproducible(self):
+        document = """
+version = 1
+mode = "capacity"
+[load]
+seconds = 2
+claim_rate = 20
+redemption_rate = 3
+replay_share = 0.25
+[fixtures]
+activity_count = 3
+hot_activity_share = 0.8
+user_distribution = "round-robin"
+claim_users = 32
+max_users = 38
+buckets = 1
+quantity_per_activity = 1
+[[rounds]]
+name = "first"
+[[rounds]]
+name = "second"
+"""
+        result = self.parse(document)
+        left, right = (trial.options.workload for trial in result.rounds.values())
+        self.assertEqual(left, right)
+        self.assertEqual((32, 6, 1), (left.claim_users, left.redemption_coupons, left.quantity_per_activity))
+        originals = {}
+        replays = 0
+        for row in left.rows:
+            if row["kind"] == "claim":
+                identity = (row["user"], row["activity"], row["request_id"])
+                if row["planned_replay"]:
+                    self.assertEqual(originals[row["logical_request"]], identity)
+                    replays += 1
+                else:
+                    originals[row["logical_request"]] = identity
+        self.assertEqual((30, 24, 10), (len(originals), sum(v[1] == 1 for v in originals.values()), replays))
+        from contextlib import redirect_stderr
+        from io import StringIO
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.parse(document.replace("max_users = 38", "max_users = 37"))
+        self.assertIn("需要 38 个账号", stderr.getvalue())
+        self.assertFalse(self.output.exists())
+
+    def test_large_fixture_plan_can_reuse_users_with_distinct_request_ids(self):
+        result = self.parse("""
+version = 1
+mode = "capacity"
+[load]
+kind = "claim"
+seconds = 1
+claim_rate = 9
+[fixtures]
+user_distribution = "round-robin"
+claim_users = 1105
+max_users = 1105
+[[rounds]]
+name = "large"
+[[rounds]]
+name = "repeated-users"
+[rounds.fixtures]
+claim_users = 2
+""")
+        large, small = (trial.options.workload for trial in result.rounds.values())
+        self.assertEqual(1105, large.claim_users)
+        self.assertEqual(2, len({row["user"] for row in small.rows}))
+        self.assertEqual(9, len({row["request_id"] for row in small.rows}))
+        self.assertFalse(any(row["planned_replay"] for row in small.rows))

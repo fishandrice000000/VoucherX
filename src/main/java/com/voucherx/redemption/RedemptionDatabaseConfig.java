@@ -33,7 +33,7 @@ class RedemptionDatabaseConfig {
     }
 
     /**
-     * 复用已有主库地址与凭据。异步创建物理连接，使冷池借用也遵守独立的借连接预算。
+     * 复用已有主库地址与凭据。按配置维持专池的空闲连接。物理连接异步创建，冷池借用也遵守独立预算。
      *
      * @param ordinary 普通业务实际使用的数据源，提供生效的 JDBC 地址与凭据
      * @param properties 核销独立预算和等待上限
@@ -52,7 +52,7 @@ class RedemptionDatabaseConfig {
         pool.setDataSourceProperties(primary.getDataSourceProperties());
         pool.setPoolName("voucherx-redemption");
         pool.setMaximumPoolSize(properties.maximumPoolSize());
-        pool.setMinimumIdle(0);
+        pool.setMinimumIdle(properties.minimumIdle());
         pool.setInitializationFailTimeout(-1);
         pool.setConnectionTimeout(properties.connectionTimeout().toMillis());
         pool.setValidationTimeout(Math.min(1_000, properties.connectionTimeout().toMillis()));

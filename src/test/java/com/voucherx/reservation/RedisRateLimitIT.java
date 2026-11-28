@@ -1,11 +1,14 @@
 package com.voucherx.reservation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.UUID;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -14,6 +17,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.voucherx.activity.ActivityVersion;
 import com.voucherx.activity.TimeWindow;
 import com.voucherx.admission.RedisRateLimitStore.AppliedRate;
+import com.voucherx.claim.SubmitClaimCommand;
 import com.voucherx.observation.ClaimPipelineMetrics;
 
 import io.lettuce.core.RedisClient;
@@ -32,6 +36,15 @@ final class RedisRateLimitIT {
     }
 
     /**
+     * 清空仅供本测试类使用的 Redis，给每个用例相同账本起点。
+     * @throws Exception 不能访问测试容器
+     */
+    @BeforeEach
+    void clearRedis() throws Exception {
+        assertThat(REDIS.execInContainer("redis-cli", "FLUSHDB").getExitCode()).isZero();
+    }
+
+    /**
      * 旧轮次及确认丢失后重试的同轮均只读状态，继续使用原余额和补充时刻。
      * @throws Exception 无法执行测试 Redis 客户端操作
      */
@@ -39,7 +52,7 @@ final class RedisRateLimitIT {
     void appliesNewRateOnceWithoutRefillingOnOldOrRepeatedRounds() throws Exception {
         String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
         var config = new RedisClaimProperties(endpoint, Duration.ofSeconds(1), 10, 100, Duration.ofSeconds(15),
-                Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2);
+                Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2, 8, 32);
         var store = new LuaReservationStore(config, Clock.systemUTC(), new ClaimPipelineMetrics(
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Clock.systemUTC()));
         var client = RedisClient.create(endpoint);
@@ -65,5 +78,67 @@ final class RedisRateLimitIT {
             store.shutdown();
             client.shutdown();
         }
+    }
+
+    /**
+     * Redis 实际按单版上限和总预算的较小值返回到期成员。小 COUNT 沿游标清理完旧版。
+     * @throws Exception 无法读取真实 Redis 或核对清理命令
+     */
+    @Test
+    void usesConfiguredInspectionBudgetAndCleanupHint() throws Exception {
+        assertThatThrownBy(() -> properties("", 0, 1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> properties("", 10, 0)).isInstanceOf(IllegalArgumentException.class);
+        String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
+        Clock clock = Clock.systemUTC();
+        var store = new LuaReservationStore(properties(endpoint, 10, 1), clock,
+                new ClaimPipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock));
+        var client = RedisClient.create(endpoint);
+        try (var connection = client.connect()) {
+            Instant now = clock.instant();
+            var window = new TimeWindow(now.minusSeconds(1), now.plusSeconds(120));
+            var oldVersion = new ActivityVersion(11, 1);
+            String server = store.serverId();
+            assertThat(store.prepareIfAbsent(oldVersion, server, 20, window)).isTrue();
+            assertThat(store.enableIfReady(oldVersion, server, 20, window)).isTrue();
+            for (long user = 1; user <= 11; user++) {
+                var command = new SubmitClaimCommand(user, 11, UUID.randomUUID(), now, false);
+                assertThat(store.reserveOrReuse(command, oldVersion, server, true))
+                        .isInstanceOf(ClaimReservationResult.Held.class);
+            }
+            assertThat(store.findDue(now.plusSeconds(30), 32).due()).hasSize(10);
+            assertThat(store.findDue(now.plusSeconds(30), 3).due()).hasSize(3);
+
+            var commands = connection.sync();
+            commands.configSet("slowlog-log-slower-than", "0");
+            var target = new ActivityVersion(11, 2);
+            assertThat(store.fenceBefore(target, server)).isTrue();
+            String cursor = "H:0";
+            for (int page = 0; page < 100 && !"DONE".equals(cursor); page++) {
+                cursor = store.cleanBefore(target, server, cursor);
+            }
+            assertThat(cursor).isEqualTo("DONE");
+            assertThat(commands.hlen("voucherx:active-claims:" + server)).isZero();
+            assertThat(commands.exists("voucherx:activity:11:1")).isZero();
+            assertThat(commands.hget("voucherx:reservation-ledger:" + server, "count")).isEqualTo("0");
+            String calls = REDIS.execInContainer("redis-cli", "--raw", "SLOWLOG", "GET", "100").getStdout();
+            assertThat(calls).containsPattern("(?i)hscan\\nvoucherx:active-claims:.*\\n[0-9]+\\ncount\\n1");
+            assertThat(calls).containsPattern("(?i)sscan\\nvoucherx:versions-with-holds:.*\\n[0-9]+\\ncount\\n1");
+            commands.configSet("slowlog-log-slower-than", "-1");
+        } finally {
+            store.shutdown();
+            client.shutdown();
+        }
+    }
+
+    /**
+     * 创建使用真实 Redis 地址和指定巡检、清理预算的属性。
+     * @param endpoint Redis URI 或校验用空值
+     * @param perVersion 单版预算
+     * @param cleanupCount 清理 COUNT 提示
+     * @return 测试用抢券属性
+     */
+    private static RedisClaimProperties properties(String endpoint, int perVersion, int cleanupCount) {
+        return new RedisClaimProperties(endpoint, Duration.ofSeconds(1), 100, 100, Duration.ofSeconds(15),
+                Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2, perVersion, cleanupCount);
     }
 }

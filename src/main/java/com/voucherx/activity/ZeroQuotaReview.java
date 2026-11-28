@@ -26,8 +26,6 @@ import com.voucherx.reservation.RedisReservationStore;
 final class ZeroQuotaReview {
     /** 记录连续观察的余额和占用分类。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(ZeroQuotaReview.class);
-    /** 单次核查读取的最大占用数。 */
-    private static final int PAGE_SIZE = 32;
     /** 本进程观察到的真实零名额拒绝，以活动编号合并。 */
     private final ConcurrentHashMap<Long, Signal> signals = new ConcurrentHashMap<>();
     /** 单活动当前的分段核查和上次完成的差异。 */
@@ -44,6 +42,8 @@ final class ZeroQuotaReview {
     private final Duration sustained;
     /** 最近没有新的拒绝达到该时间时，旧信号结束。 */
     private final Duration quietPeriod;
+    /** 每次核查最多从 Redis 读取的占用数。 */
+    private final int pageSize;
     /** 普通池每页占用分类所用的短快照。 */
     private final TransactionTemplate reads;
 
@@ -56,12 +56,17 @@ final class ZeroQuotaReview {
      * @param manager 普通池事务管理器
      * @param sustained 首末零名额拒绝的最短间隔
      * @param quietPeriod 零名额信号的有效期限
-     * @throws IllegalArgumentException 信号间隔配置无效
+     * @param pageSize 一次 Redis 读取的占用页长
+     * @throws IllegalArgumentException 页长小于一或信号间隔配置无效
      */
     ZeroQuotaReview(RedisReservationStore reservations, StockBucketMapper stock, ClaimRequestMapper requests,
             Clock clock, PlatformTransactionManager manager,
             @Value("${voucherx.claim.zero-quota-sustained}") Duration sustained,
-            @Value("${voucherx.claim.zero-quota-quiet-period}") Duration quietPeriod) {
+            @Value("${voucherx.claim.zero-quota-quiet-period}") Duration quietPeriod,
+            @Value("${voucherx.claim.zero-quota-page-size}") int pageSize) {
+        if (pageSize < 1) {
+            throw new IllegalArgumentException("零名额核查页长须为正数");
+        }
         if (sustained.isNegative() || sustained.isZero() || quietPeriod.compareTo(sustained) <= 0) {
             throw new IllegalArgumentException("持续零名额信号间隔配置无效");
         }
@@ -71,6 +76,7 @@ final class ZeroQuotaReview {
         this.clock = clock;
         this.sustained = sustained;
         this.quietPeriod = quietPeriod;
+        this.pageSize = pageSize;
         this.reads = new TransactionTemplate(manager);
         reads.setReadOnly(true);
         reads.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -105,7 +111,7 @@ final class ZeroQuotaReview {
     }
 
     /**
-     * 先给到期巡检机会，再确认同一修订号的持有关系。两个完整观察仍有无法解释的同一差额才建议暂停。
+     * 先给到期巡检机会，再以配置页长确认同一修订号的持有关系。两次完整观察仍有同一未解释差额才建议暂停。
      * @param version 仍开放的目标版
      * @param entry 主库入口状态和实例基线
      * @return 同版差额确认重复出现时为真
@@ -126,7 +132,7 @@ final class ZeroQuotaReview {
             return false;
         }
         Review before = progress.getOrDefault(version, new Review("", 0, Counts.EMPTY, null));
-        var page = reservations.readZeroQuota(version, entry.redisServerId(), before.offset(), PAGE_SIZE,
+        var page = reservations.readZeroQuota(version, entry.redisServerId(), before.offset(), pageSize,
                 before.revision()).orElse(null);
         if (page == null) {
             progress.remove(version);

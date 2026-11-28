@@ -55,3 +55,5 @@ python3 scripts/spec06/run.py --config scripts/spec06/consumer-compare.toml --ou
 `version = 1`。省略 `--config` 时沿用原有 SPEC 06 CLI。配置文件中的 `mode = "spec06"` 沿用稳定性评测预设，可在 `[spec06]` 声明 `suite` 和 `repeat`，并在 `[[rounds]]` 按归档名覆盖选定轮次。 `mode = "capacity"` 从 JAR 内的业务默认起步，只运行文件声明的轮次，可用 `[load]` 选择 `claim`、`redeem` 或 `mixed`。
 
 配置按模式预设、公共配置、轮次覆盖、显式 CLI 依次合并。Spring 完整属性名在 `[app]` 和 `[rounds.app]` 中加引号。可用属性来自 JAR 的配置和脚本补充的连接池、日志和 HTTP 键。服务地址、凭据、主题、消费组及监听端口由评测创建。配置错误在创建输出目录和容器之前报出。每轮 `app-config.json` 保留启动覆盖值与 JAR、依赖来源，顶层 `environment.json` 保存输入摘要和哈希。
+
+核销专池可配置 `voucherx.redemption.database.minimum-idle`，默认 0，范围为 0 到专池连接上限。活动恢复页长、单活动版本巡检上限、旧版清理 SCAN COUNT 提示、零配额核查页长分别由 `voucherx.claim.entry-scan-page-size`、`voucherx.claim.redis.inspection-per-version-limit`、`voucherx.claim.redis.cleanup-scan-count`、`voucherx.claim.zero-quota-page-size` 控制，默认 64、8、32、32。四项均接受正整数。默认值随 JAR 发布，均可在 `[app]` 中覆盖。

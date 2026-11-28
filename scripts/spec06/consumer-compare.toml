@@ -20,6 +20,7 @@ max_users = 500
 [app]
 "spring.datasource.hikari.maximum-pool-size" = 8
 "voucherx.redemption.database.maximum-pool-size" = 4
+"voucherx.redemption.database.minimum-idle" = 2
 
 [[rounds]]
 name = "consumer-4"

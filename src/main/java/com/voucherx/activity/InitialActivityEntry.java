@@ -7,6 +7,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -25,8 +26,6 @@ import com.voucherx.reservation.RedisReservationVersionStore.State;
 final class InitialActivityEntry implements ActivityEntryService, ActivityEntryRecoveryJob {
     /** 记录同版连续性与恢复步骤的证据。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(InitialActivityEntry.class);
-    /** 每轮最多访问的活动行数。 */
-    private static final int PAGE_SIZE = 64;
     /** 活动行和恢复时的库存查询。 */
     private final CouponActivityMapper activities;
     /** 原号补发仍由自己的任务负责；这里仅检查旧版是否排清。 */
@@ -45,6 +44,8 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
     private final ConcurrentHashMap<Long, CleanupProgress> cleanup = new ConcurrentHashMap<>();
     /** 已授权目标在上轮读到的数据缺失，供下一轮复查。 */
     private final ConcurrentHashMap<Long, ActivityVersion> absent = new ConcurrentHashMap<>();
+    /** 每轮最多访问的活动行数，用于查询及判定游标何时归零。 */
+    private final int pageSize;
     /** 活动主键轮转位置。 */
     private long cursor;
 
@@ -57,10 +58,17 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
      * @param properties Redis 连接与开关
      * @param zeroQuota 活动零名额核查
      * @param manager 普通池事务管理器
+     * @param pageSize 活动扫描页长
+     * @throws IllegalArgumentException 页长小于一
      */
     InitialActivityEntry(CouponActivityMapper activities, ClaimRequestMapper requests,
             RedisReservationVersionStore versions, Clock clock, RedisClaimProperties properties,
-            ZeroQuotaReview zeroQuota, PlatformTransactionManager manager) {
+            ZeroQuotaReview zeroQuota, PlatformTransactionManager manager,
+            @Value("${voucherx.claim.entry-scan-page-size}") int pageSize) {
+        if (pageSize < 1) {
+            throw new IllegalArgumentException("活动扫描页长须为正数");
+        }
+        this.pageSize = pageSize;
         this.activities = activities;
         this.requests = requests;
         this.versions = versions;
@@ -73,18 +81,18 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
         reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
-    /** 启动后及每轮间隔到达时轮转一页，Redis 重连后由同一任务核实实例并接续。 */
+    /** 按配置页长轮转，短页或空页将游标归零。Redis 重连后由同一任务核实实例并接续。 */
     @Scheduled(fixedDelayString = "${voucherx.claim.entry-scan-delay}")
     void scanPublished() {
         if (!properties.enabled()) {
             return;
         }
-        var page = activities.scanForRecovery(cursor, PAGE_SIZE);
+        var page = activities.scanForRecovery(cursor, pageSize);
         for (CouponActivity activity : page) {
             recover(new ActivityVersion(activity.id(), activity.reservationVersion()));
             cursor = activity.id();
         }
-        if (page.size() < PAGE_SIZE) {
+        if (page.size() < pageSize) {
             cursor = 0;
         }
     }

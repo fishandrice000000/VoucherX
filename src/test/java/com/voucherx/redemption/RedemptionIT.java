@@ -440,7 +440,7 @@ final class RedemptionIT {
             source.setJdbcUrl("jdbc:mysql://127.0.0.1:" + hanging.getLocalPort() + "/test");
             source.setUsername("test");
             var config = new RedemptionDatabaseConfig();
-            var limits = new RedemptionDatabaseProperties(2, Duration.ofMillis(600), 2, 4);
+            var limits = new RedemptionDatabaseProperties(2, 0, Duration.ofMillis(600), 2, 4);
             try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits, false)) {
                 var service = new MySqlRedemptionService(config.redemptionMapper(pool, limits),
                         config.redemptionTransactionManager(pool), new com.voucherx.observation.ClaimPipelineMetrics(
@@ -459,6 +459,27 @@ final class RedemptionIT {
     }
 
     /**
+     * 专池的最低空闲数进入实际 Hikari 配置，共享分支沿用普通池。
+     * @throws Exception 无法从实际数据源读取 Hikari 配置
+     */
+    @Test
+    void appliesMinimumIdleOnlyToTheDedicatedPool() throws Exception {
+        var config = new RedemptionDatabaseConfig();
+        var limits = new RedemptionDatabaseProperties(2, 2, Duration.ofSeconds(1), 2, 4);
+        try (var dedicated = (HikariDataSource) config.redemptionDataSource(ordinaryPool, limits, false)) {
+            assertThat(dedicated.getMinimumIdle()).isEqualTo(2);
+            assertThat(dedicated.getMaximumPoolSize()).isEqualTo(2);
+            assertThat(config.redemptionDataSource(ordinaryPool, limits, true).unwrap(HikariDataSource.class))
+                    .isSameAs(ordinaryPool);
+            assertThat(ordinaryPool.getMinimumIdle()).isZero();
+        }
+        assertThatThrownBy(() -> new RedemptionDatabaseProperties(2, -1, Duration.ofSeconds(1), 2, 4))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new RedemptionDatabaseProperties(2, 3, Duration.ofSeconds(1), 2, 4))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /**
      * 用真实 JDBC 连接验证两池参数能覆盖 URL 超时，并保留其他连接选项。
      *
      * @throws Exception 无法创建实际 MySQL 连接或读取驱动属性
@@ -473,7 +494,7 @@ final class RedemptionIT {
             source.setUsername(MYSQL.getUsername());
             source.setPassword(MYSQL.getPassword());
             var config = new RedemptionDatabaseConfig();
-            var limits = new RedemptionDatabaseProperties(2, Duration.ofSeconds(1), 2, 4);
+            var limits = new RedemptionDatabaseProperties(2, 0, Duration.ofSeconds(1), 2, 4);
             try (var pool = (HikariDataSource) config.redemptionDataSource(source, limits, false);
                     var redemption = pool.getConnection()) {
                 var driver = redemption.unwrap(JdbcConnection.class).getPropertySet();

@@ -15,13 +15,15 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param breakerMinimum 新预占的最小样本数
  * @param breakerFailurePercent 新预占熔断的失败百分比
  * @param breakerProbes 新预占半开试探数
+ * @param inspectionPerVersionLimit 一轮巡检从单个活动版本最多读取的到期占用数
+ * @param cleanupScanCount 旧版清理传给 Redis SCAN 系列命令的 COUNT 提示
  */
 @ConfigurationProperties("voucherx.claim.redis")
 public record RedisClaimProperties(String uri, Duration timeout, int tokensPerSecond, int tokenCapacity,
         Duration inspectionDelay, Duration breakerWindow, Duration breakerCooldown, int breakerMinimum,
-        int breakerFailurePercent, int breakerProbes) {
+        int breakerFailurePercent, int breakerProbes, int inspectionPerVersionLimit, int cleanupScanCount) {
     /**
-     * 验证时间和令牌配置处于可用范围。
+     * 验证等待时间、令牌及巡检清理配置处于可用范围。
      * @param uri Redis 连接地址
      * @param timeout 连接及脚本等待上限
      * @param tokensPerSecond 每秒补充的令牌数
@@ -32,12 +34,14 @@ public record RedisClaimProperties(String uri, Duration timeout, int tokensPerSe
      * @param breakerMinimum 熔断最少样本
      * @param breakerFailurePercent 熔断故障百分比
      * @param breakerProbes 半开试探数
-     * @throws IllegalArgumentException 等待时间或令牌配置无效
+     * @param inspectionPerVersionLimit 每活动版本的巡检记录上限
+     * @param cleanupScanCount 每页旧版清理的 Redis COUNT 提示
+     * @throws IllegalArgumentException 等待时间或令牌配置无效，或巡检上限、清理提示非正
      */
     public RedisClaimProperties {
         if (timeout.toMillis() < 1 || inspectionDelay.toMillis() < 1
                 || inspectionDelay.compareTo(Duration.ofDays(1)) > 0
-                || tokensPerSecond < 1 || tokenCapacity < 1) {
+                || tokensPerSecond < 1 || tokenCapacity < 1 || inspectionPerVersionLimit < 1 || cleanupScanCount < 1) {
             throw new IllegalArgumentException("无效的 Redis 抢券配置");
         }
     }

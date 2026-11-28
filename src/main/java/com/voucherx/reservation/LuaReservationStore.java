@@ -47,10 +47,6 @@ import jakarta.annotation.PreDestroy;
 final class LuaReservationStore implements RedisReservationStore, RedisReservationVersionStore, RedisRateLimitStore {
     /** 记录不能定位归属的残留 Redis 条目。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(LuaReservationStore.class);
-    /** Redis 旧数据逐段扫描所用的 COUNT 提示。 */
-    private static final String CLEANUP_PAGE = "32";
-    /** 每次巡检为单个活动版本保留的最大条数。 */
-    private static final int DUE_PER_VERSION = 8;
     /** 待轮转的目录页。 */
     private final Deque<ActivityVersion> inspectionPage = new ArrayDeque<>();
     /** Redis 目录扫描游标，重新到零后开始下一轮。 */
@@ -264,7 +260,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     }
 
     /**
-     * 持目录游标的进程内锁扫描一页，连接重建使用独立同步边界。
+     * 持进程内目录游标扫描一页，每版最多取配置上限和本轮剩余预算的较小值。连接重建使用独立同步边界。
      * @param now 本次确认到期的上限
      * @param limit 最多访问的版本及最多返回的成员数
      * @return 已核对的到期原占用和异常版本
@@ -297,7 +293,8 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
         for (int visited = 0; visited < limit && found.size() < limit && !inspectionPage.isEmpty(); visited++) {
             ActivityVersion version = inspectionPage.removeFirst();
             String[] page = versionCall("due", version, Long.toString(now.toEpochMilli()),
-                    Integer.toString(Math.min(limit - found.size(), DUE_PER_VERSION))).split("\\|");
+                    Integer.toString(Math.min(limit - found.size(), properties.inspectionPerVersionLimit())))
+                    .split("\\|");
             if ("UNTRUSTED".equals(page[0])) {
                 untrusted.add(version);
             } else if (!"ABSENT".equals(page[0])) {
@@ -414,7 +411,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     }
 
     /**
-     * 逐段清理该活动低于目标版的全局归属和版本目录，保留无法解析的记录供核查。
+     * 按 Redis COUNT 提示逐段清理旧版归属和版本目录，保留无法解析的记录供核查。
      * @param version 已封版并排清的目标版
      * @param serverId 目标版绑定的实例
      * @param cursor 脚本上次已确认的游标
@@ -424,7 +421,8 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     @Override
     public String cleanBefore(ActivityVersion version, String serverId, String cursor)
             throws ResultUnavailableException {
-        String[] page = versionCall("cleanup", version, serverId, cursor, CLEANUP_PAGE).split("\\|");
+        String count = Integer.toString(properties.cleanupScanCount());
+        String[] page = versionCall("cleanup", version, serverId, cursor, count).split("\\|");
         if (page.length != 2) {
             throw untrusted("cleanup");
         }

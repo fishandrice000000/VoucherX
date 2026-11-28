@@ -274,7 +274,8 @@ def validate_app(settings, source):
          "核销池 minimum-idle 超过 maximum-pool-size")
     for key in ("voucherx.claim.lock-wait-seconds", REDEMPTION + "lock-wait-seconds"):
         need(s[key] <= 1073741824, f"{key} 超过 MySQL 行锁等待上限")
-    need(s[REDEMPTION + "database-timeout-seconds"] <= (2**31 - 1) // 1000, "核销数据库时限过大")
+    need(s[REDEMPTION + "lock-wait-seconds"] < s[REDEMPTION + "database-timeout-seconds"] <= (2**31 - 1) // 1000,
+         "核销数据库时限须大于行锁等待且能换算为毫秒")
     need(s[ADMISSION + "resume-limit"] < s[ADMISSION + "warning-limit"] < s[ADMISSION + "protection-limit"],
          "须满足 resume-limit < warning-limit < protection-limit")
     delay = duration_seconds(s[ADMISSION + "sample-delay"])

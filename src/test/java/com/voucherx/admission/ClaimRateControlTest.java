@@ -177,7 +177,7 @@ final class ClaimRateControlTest {
             var clock = mock(Clock.class);
             when(clock.instant()).thenAnswer(call -> time.get());
             var redis = new RedisClaimProperties("redis://fixture", Duration.ofSeconds(1), 100, 10,
-                    Duration.ofSeconds(15), Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2);
+                    Duration.ofSeconds(15), Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2, 8, 32);
             var config = new ClaimAdmissionProperties(adaptive, Duration.ofSeconds(1), Duration.ofSeconds(4),
                     100, 60, 20, 2, 2, 10, 200, 30, 10, 0.5);
             when(rates.current()).thenAnswer(call -> Optional.of(applied.get()));

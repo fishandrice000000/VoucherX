@@ -100,6 +100,28 @@ Redis 设置在整个实验内共享，比较两套持久化配置时分别运�
 
 `observed-services.json` 读回 Redis 持久化参数。`observed-config.json` 记录 RocketMQ 主题路由、应用消费并发、Redis 初始速率、Hikari 连接池与夹具读数。每轮的 `thresholds.json` 保存评分时使用的门槛。容量轮缺少门槛时报告 `ungraded`，缺少足够证据时保留空值，纯抢券轮的核销评分为 `not_applicable`。业务正确性、排空与发生器漏发独立验收。
 
+### CPU 亲和性
+
+可选的 `[environment.cpu]` 对整次实验生效，所有轮和重启前后的 JVM 共用同一分组。省略该表时沿用原有调度行为。启用时需要 Linux、`taskset` 和支持 cpuset 的 Docker Engine。
+
+```toml
+[environment.cpu]
+service_cpus = "4-7"
+driver_cpus = "8-9"
+```
+
+两组都必须填写且互斥，支持逗号分隔的 CPU 编号和闭区间。启动 Python 时，调用者有效掩码及其所在 cgroup 的 `AllowedCPUs` 需要包含两组。Python 将发压和采样线程限制在 `driver_cpus`。每次 JVM 启动用 `taskset` 切换到 `service_cpus`，MySQL、Redis、RocketMQ NameServer 和 Broker 容器通过 `--cpuset-cpus` 共用同一组。JVM 的 `ActiveProcessorCount` 沿用 `[environment.jvm]`。
+
+`environment.json` 保存请求分组、调用者掩码和 Python 实际掩码。`observed-services.json` 保存各容器的 Docker cpuset 配置和容器 PID 1 的实际掩码。`app-config.json` 保存 JVM PID 和实际掩码，重启轮分别保存为 `before-config.json` 和 `after-config.json`。调用进程或服务掩码校验失败时，本轮业务请求不会启动。
+
+构建 JAR 后，在具有示例 CPU 分组的 WSL 目录运行 [低负载冒烟配置](remote-smoke.toml)。
+
+```bash
+python3 scripts/spec06/run.py --config scripts/spec06/remote-smoke.toml --out /tmp/voucherx-remote-smoke
+```
+
+请使用尚未存在的输出目录。示例计划在 8 秒内发 32 次抢券和 16 次核销。耗时、漏发和 CPU 掩码分别核对。`responses.json` 中的 `dispatch_late` 表示调度循环抵达计划点时已晚于 100 ms，`concurrency_full` 表示当时并发槽已用完。结合 `dispatch_lag_ms`、已发送请求的开始与完成时间判断瓶颈，再决定是否增加发压端 vCPU。
+
 混合重启使用合并后的采样周期、稳定观察时长、恢复预算和应用样本有效期。运行与复算均从重启起算，预算内完成的样本才能确认积压恢复。截止前未满足稳定条件时，报告记录 `timed_out`，恢复耗时留空。复算同时支持新的容量归档和原 SPEC 06 归档，容量评分沿用原轮归档的门槛。
 
 SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].buckets`。与场景桶数冲突时，启动前会报出轮名和两个桶数。公共桶数和旧 CLI 的 `--buckets` 仍用于多桶组，单桶组始终使用 1 桶。容量轮的名称用于标识归档，负载按该轮解析后的配置生成。

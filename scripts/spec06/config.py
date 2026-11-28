@@ -352,7 +352,7 @@ def specs(suites, repeat, agent):
 def configure(cli, root):
     doc, digest = parse_document(cli.get("config"))
     mode = doc.get("mode", "spec06")
-    raw_environment, redis, jar, agent = preflight_environment(doc, cli, cli.get("config"))
+    raw_environment, redis, jar, agent, cpu = preflight_environment(doc, cli, cli.get("config"))
     jar = jar or root / "target/voucherx-0.1.0-SNAPSHOT.jar"
     thresholds = configured_thresholds(doc.get("thresholds", {}), {}, "实验")
     require(jar.is_file() and (agent is None or agent.is_file()), "先构建应用并检查传入的 Agent 文件")
@@ -438,7 +438,7 @@ def configure(cli, root):
     require(not out.exists(), f"输出目录已经存在 {out}")
     return Namespace(out=out, jar=jar, agent=agent, mode=mode, rounds=rounds, pairs=pairs,
                      suite=suites, repeat=repeat, config=cli.get("config"), config_sha256=digest,
-                     redis=redis, thresholds=thresholds,
+                     redis=redis, cpu=cpu, thresholds=thresholds,
                      cli={key: str(value) if isinstance(value, Path) else value for key, value in cli.items()})
 
 

@@ -1,0 +1,25 @@
+version = 1
+mode = "capacity"
+
+[load]
+kind = "mixed"
+seconds = 8
+claim_rate = 4
+redemption_rate = 2
+concurrency = 4
+request_timeout_seconds = 4
+drain_timeout_seconds = 20
+seed = 20261128
+
+[fixtures]
+activity_count = 1
+buckets = 1
+quantity_per_activity = 100
+max_users = 100
+
+[environment.cpu]
+service_cpus = "4-7"
+driver_cpus = "8-9"
+
+[[rounds]]
+name = "smoke"

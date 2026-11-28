@@ -7,12 +7,12 @@ from subprocess import CompletedProcess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from evidence import stable_recovery
-from experiment import agent_environment, archive_output, capacity_performance
+from experiment import CpuAffinity, JVM, OTEL, agent_environment, archive_output, capacity_performance
 from recount import recount_recovery
-from run import Services, restart_mixed
+from run import Application, Services, bind_driver, restart_mixed
 
 
 class ExperimentEvidenceTest(unittest.TestCase):
@@ -108,3 +108,51 @@ class ExperimentEvidenceTest(unittest.TestCase):
         db = Services(Path("unused"), {})
         with patch.object(db, "docker", return_value=CompletedProcess([], 0, route, "")):
             self.assertEqual([{"broker": "vx", "read_queues": 4, "write_queues": 5}], db.topic_queues("trial"))
+
+
+class CpuAffinityTest(unittest.TestCase):
+    cpu = CpuAffinity({"service_cpus": "4-7", "driver_cpus": "8-9"}, frozenset(range(4, 8)),
+                      frozenset({8, 9}), frozenset(range(10)), "/usr/bin/taskset")
+
+    def test_driver_checks_dependencies_then_sets_and_reads_affinity(self):
+        with (patch("run.command", return_value=CompletedProcess([], 0, "linux true\n", "")) as command,
+              patch("run.os.sched_setaffinity") as set_affinity,
+              patch("run.os.sched_getaffinity", return_value={8, 9}) as get_affinity):
+            self.assertEqual({8, 9}, bind_driver(self.cpu))
+        self.assertIn(self.cpu.taskset, command.call_args_list[1].args)
+        set_affinity.assert_called_once_with(0, self.cpu.driver)
+        get_affinity.assert_called_once_with(0)
+
+    def test_all_service_launches_receive_the_same_cpuset(self):
+        roles = {"mysql", "redis", "namesrv", "broker"}
+        with tempfile.TemporaryDirectory() as directory:
+            db = Services(Path(directory), {"rdb_save": [], "appendonly": False, "appendfsync": "everysec"}, self.cpu)
+            responses = {"port": "127.0.0.1:3306", "inspect": "42"}
+            with (patch.object(db, "docker", side_effect=lambda action, *_args, **_kwargs:
+                               CompletedProcess([], 0, responses.get(action, ""), "")) as docker,
+                  patch("run.eventually"), db):
+                calls = [call.args for call in docker.call_args_list if call.args[0] == "run"]
+                self.assertEqual(4, len(calls))
+                self.assertEqual(roles, {args[args.index("--network-alias") + 1] for args in calls})
+                for args in calls:
+                    self.assertIn("--cpuset-cpus=4-7", args)
+                responses.update(inspect="4-7\n", exec="Name:\ttest\nCpus_allowed_list:\t4-7\n")
+                self.assertEqual({db.name(role): {"docker_cpuset_cpus": "4-7", "effective_cpus": "4-7"}
+                                  for role in roles}, db.observe_cpus())
+
+    def test_both_jvm_launches_use_service_cpus_and_archive_readback(self):
+        services = SimpleNamespace(cpu=self.cpu, mysql_port=3306, redis_port=6379, namesrv_port=9876,
+                                   token="test-token", root_password="test-root", app_password="test-password")
+        options = SimpleNamespace(app={}, jar=Path("app.jar"), environment={"otel": OTEL, "jvm": JVM})
+        trial = SimpleNamespace(name="restart-off", options=options, tracing=False)
+        processes = [Mock(pid=1234, stdout=io.StringIO()), Mock(pid=1235, stdout=io.StringIO())]
+        with (tempfile.TemporaryDirectory() as directory, patch("run.round_archive", return_value={}),
+              patch("run.subprocess.Popen", side_effect=processes) as popen, patch("run.eventually"),
+              patch("run.os.sched_getaffinity", return_value=self.cpu.service) as affinity):
+            for label, process in zip(("before", "after"), processes):
+                with Application(services, Path(directory), trial, 1, label):
+                    self.assertEqual([self.cpu.taskset, "-c", "4-7", "java"], popen.call_args.args[0][:4])
+                    self.assertIn("-XX:ActiveProcessorCount=4", popen.call_args.args[0])
+                    affinity.assert_called_with(process.pid)
+                    report = json.loads((Path(directory) / f"{label}-config.json").read_text())
+                    self.assertEqual({"pid": process.pid, "effective_cpus": "4-7"}, report["cpu"])

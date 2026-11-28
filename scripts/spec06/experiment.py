@@ -1,9 +1,12 @@
 """解析压测环境、观察预算与门槛，生成供运行和复算使用的口径。"""
 
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
 import re
+import shutil
+import sys
 from urllib.parse import unquote, urlsplit
 
 JVM = {"heap_initial_mib": 256, "heap_max_mib": 512, "active_processors": 4}
@@ -19,6 +22,68 @@ THRESHOLDS = {
     "audit_grant_drop_pct_max", "audit_redemption_p99_increase_pct_max", "audit_detection_seconds_max",
 }
 OBSERVATION = {"sample_interval_ms": 250, "recovery_stable_seconds": 0.5, "recovery_timeout_seconds": None}
+CPU_ITEM = re.compile(r"([0-9]+)(?:-([0-9]+))?")
+
+
+@dataclass(frozen=True)
+class CpuAffinity:
+    requested: dict[str, str]
+    service: frozenset[int]
+    driver: frozenset[int]
+    caller: frozenset[int]
+    taskset: str
+
+
+def parse_cpu_list(value, label, available=None):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} 须为非空 CPU 列表，如 4-7 或 4,6-7")
+    cpus = set()
+    for item in value.split(","):
+        match = CPU_ITEM.fullmatch(item.strip())
+        if not match:
+            raise ValueError(f"{label} 含非法 CPU 编号或区间：{item!r}")
+        first = int(match[1])
+        last = int(match[2]) if match[2] is not None else first
+        if first > last:
+            raise ValueError(f"{label} 含反向 CPU 区间：{item!r}")
+        if available is not None and (last > max(available) or
+                                      any(cpu not in available for cpu in range(first, last + 1))):
+            raise ValueError(f"{label} 的 {item!r} 超出调用者有效 CPU 掩码 {cpu_list(available)}")
+        cpus.update(range(first, last + 1))
+    return frozenset(cpus)
+
+
+def cpu_list(cpus):
+    ranges = []
+    for cpu in sorted(cpus):
+        if ranges and ranges[-1][1] + 1 == cpu:
+            ranges[-1][1] = cpu
+        else:
+            ranges.append([cpu, cpu])
+    return ",".join(str(first) if first == last else f"{first}-{last}" for first, last in ranges)
+
+
+def configured_cpu(value):
+    label = "environment.cpu"
+    settings = fields(value, {"service_cpus", "driver_cpus"}, label)
+    if not sys.platform.startswith("linux") or not all(
+        hasattr(os, method) for method in ("sched_getaffinity", "sched_setaffinity")
+    ):
+        raise ValueError(f"{label} 需要支持 CPU 亲和性的 Linux")
+    caller = frozenset(os.sched_getaffinity(0))
+    service = parse_cpu_list(settings.get("service_cpus"), f"{label}.service_cpus", caller)
+    driver = parse_cpu_list(settings.get("driver_cpus"), f"{label}.driver_cpus", caller)
+    if overlap := service & driver:
+        raise ValueError(f"{label} 的两组 CPU 须互斥，重叠掩码为 {cpu_list(overlap)}")
+    taskset = shutil.which("taskset")
+    if taskset is None:
+        raise ValueError(f"{label} 需要可执行的 taskset")
+    return CpuAffinity(dict(settings), service, driver, caller, taskset)
+
+
+def require_cpu_mask(effective, expected, label):
+    if effective != expected:
+        raise RuntimeError(f"{label} 的实际 CPU 掩码 {cpu_list(effective)} 与预期 {cpu_list(expected)} 不符")
 
 
 def fields(value, allowed, label):
@@ -40,8 +105,8 @@ def positive_integer(value, upper=2**31 - 1):
 
 
 def preflight_environment(document, cli, config):
-    """解析只在实验级生效的路径和 Redis 设置。"""
-    env = fields(document.get("environment", {}), {"jvm", "redis", "rocketmq", "otel"}, "environment")
+    """解析只在实验级生效的路径、Redis 设置和 CPU 分组。"""
+    env = fields(document.get("environment", {}), {"jvm", "redis", "rocketmq", "otel", "cpu"}, "environment")
     otel = fields(env.get("otel", {}), set(OTEL) | {"enabled", "agent"}, "environment.otel")
     directory = config.resolve().parent if config else Path.cwd()
 
@@ -64,7 +129,8 @@ def preflight_environment(document, cli, config):
         for pair in save
     ):
         raise ValueError("environment.redis.rdb_save 须为 [[秒数, 写入次数], ...]，空数组关闭 RDB")
-    return env, redis, file("jar", document.get("jar")), file("agent", otel.get("agent"))
+    cpu = configured_cpu(env["cpu"]) if "cpu" in env else None
+    return env, redis, file("jar", document.get("jar")), file("agent", otel.get("agent")), cpu
 
 
 def round_environment(common, local, agent, mode, tracing, source):

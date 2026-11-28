@@ -5,6 +5,7 @@ from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from config import ADMISSION, DELIVERY, ORDINARY_MAX, RATE
@@ -30,7 +31,9 @@ class ConfigurationTest(unittest.TestCase):
         return arguments(cli)
 
     def test_old_cli_presets_and_round_constraints(self):
-        experiment = self.parse(None, "--rate", "35", "--suite", "isolation", "--repeat", "1")
+        with patch("experiment.shutil.which", return_value=None):
+            experiment = self.parse(None, "--rate", "35", "--suite", "isolation", "--repeat", "1")
+        self.assertIsNone(experiment.cpu)
         shared = experiment.rounds["isolation-shared-1"].options.app
         dedicated = experiment.rounds["isolation-dedicated-1"].options.app
         self.assertEqual((shared[ORDINARY_MAX], dedicated[ORDINARY_MAX]), (12, 8))
@@ -263,3 +266,32 @@ name = "second"
                 self.parse(base + settings)
             self.assertFalse(self.output.exists())
             self.assertNotIn("secret", stderr.getvalue())
+
+    def test_cpu_lists_are_validated_against_caller_affinity(self):
+        base = 'version = 1\nmode = "capacity"\n[environment.cpu]\n'
+        round_def = '\n[[rounds]]\nname = "first"\n'
+        valid = 'service_cpus = "4, 6-7"\ndriver_cpus = "8-9"'
+        with (patch("experiment.os.sched_getaffinity", return_value={4, 6, 7, 8, 9}),
+              patch("experiment.shutil.which", return_value="/usr/bin/taskset")):
+            cpu = self.parse(base + valid + round_def).cpu
+            self.assertEqual({4, 6, 7}, cpu.service)
+            self.assertEqual({8, 9}, cpu.driver)
+            self.assertEqual("4, 6-7", cpu.requested["service_cpus"])
+
+            for replacement, message in (("7-6", "反向"), ("4,,7", "非法"), ("", "非空"),
+                                         ("4-6", "有效 CPU 掩码"), ("4,8", "重叠"),
+                                         ("4-999999999999", "有效 CPU 掩码")):
+                with (self.subTest(replacement=replacement), redirect_stderr(StringIO()) as stderr,
+                      self.assertRaises(SystemExit)):
+                    self.parse(base + valid.replace("4, 6-7", replacement) + round_def)
+                self.assertIn(message, stderr.getvalue())
+                self.assertFalse(self.output.exists())
+
+            with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+                self.parse(base + valid + round_def + '[rounds.environment.cpu]\nservice_cpus = "4"')
+            self.assertIn("first.environment 含未知字段 cpu", stderr.getvalue())
+
+            with (patch("experiment.shutil.which", return_value=None), redirect_stderr(StringIO()) as stderr,
+                  self.assertRaises(SystemExit)):
+                self.parse(base + valid + round_def)
+            self.assertIn("需要可执行的 taskset", stderr.getvalue())

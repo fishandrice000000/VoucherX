@@ -16,6 +16,7 @@ import random
 import re
 import secrets
 import selectors
+import signal
 import socket
 import statistics
 import subprocess
@@ -30,7 +31,8 @@ from zipfile import BadZipFile
 
 from config import DELIVERY, LOAD_CLI, SUITES, configure, round_archive
 
-from experiment import agent_environment, archive_output, capacity_performance, jvm_flags
+from experiment import (agent_environment, archive_output, capacity_performance, cpu_list, jvm_flags,
+                        parse_cpu_list, require_cpu_mask)
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, database_work, epoch_seconds,
                       events, grant_window, inspect_receipts, load_counts, mixed_recovery_elapsed, percentile, reply_code,
@@ -45,6 +47,26 @@ REDEEM_PATH = "/api/merchant/redemptions"
 def command(*args, env=None, timeout=90, check=True, input=None):
     return subprocess.run(args, cwd=ROOT, env=env, timeout=timeout, check=check, input=input,
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def bind_driver(cpu):
+    """在创建报告和服务前验证执行环境，并在创建线程前绑定 Python。"""
+    try:
+        engine = command("docker", "info", "--format", "{{.OSType}} {{.CPUSet}}", timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("environment.cpu 需要可访问的 Linux Docker Engine 和 cpuset 支持") from error
+    if engine != "linux true":
+        raise RuntimeError(f"environment.cpu 需要支持 cpuset 的 Linux Docker Engine，实际为 {engine!r}")
+    try:
+        command(cpu.taskset, "-c", cpu_list(cpu.service), "true", timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"taskset 无法在当前进程环境使用服务 CPU {cpu_list(cpu.service)}") from error
+    try:
+        os.sched_setaffinity(0, cpu.driver)
+        effective = os.sched_getaffinity(0)
+    except OSError as error:
+        raise RuntimeError(f"Python 无法绑定发压 CPU {cpu_list(cpu.driver)}：{error.strerror}") from error
+    return effective
 
 
 def port():
@@ -82,9 +104,10 @@ def elapsed_cpu(before, after, seconds):
 class Services:
     """为一次评测持有自己的网络、服务和临时数据。"""
 
-    def __init__(self, out, redis):
+    def __init__(self, out, redis, cpu=None):
         self.out = out
         self.redis = redis
+        self.cpu = cpu
         self.prefix = "vx06-" + secrets.token_hex(5)
         self.containers = []
         self.root_password = secrets.token_hex(16)
@@ -96,11 +119,22 @@ class Services:
         return command("docker", *args, **kwargs)
 
     def container(self, role, *args, environment=None):
-        name = f"{self.prefix}-{role}"
-        result = self.docker("run", "-d", "--name", name, "--network", self.prefix, "--network-alias", role,
-                             *args, env=environment)
+        name = self.name(role)
+        cpuset = [f"--cpuset-cpus={cpu_list(self.cpu.service)}"] if self.cpu else []
         self.containers.append(name)
+        result = self.docker("run", "-d", "--name", name, "--network", self.prefix, "--network-alias", role,
+                             *cpuset, *args, env=environment)
         return result.stdout.strip()
+
+    def observe_cpus(self):
+        observations = {}
+        for name in self.containers:
+            configured = self.docker("inspect", "-f", "{{.HostConfig.CpusetCpus}}", name).stdout.strip()
+            status = self.docker("exec", name, "cat", "/proc/1/status").stdout
+            effective = next((line.partition(":")[2].strip() for line in status.splitlines()
+                              if line.startswith("Cpus_allowed_list:")), "")
+            observations[name] = {"docker_cpuset_cpus": configured, "effective_cpus": effective}
+        return observations
 
     def name(self, role):
         return f"{self.prefix}-{role}"
@@ -109,8 +143,8 @@ class Services:
         return int(self.docker("port", self.name(role), f"{inner}/tcp").stdout.strip().rsplit(":", 1)[-1])
 
     def __enter__(self):
-        self.docker("network", "create", self.prefix)
         try:
+            self.docker("network", "create", self.prefix)
             environment = dict(os.environ, MYSQL_ROOT_PASSWORD=self.root_password,
                                MYSQL_PASSWORD=self.app_password, MYSQL_USER="voucherx", MYSQL_DATABASE="voucherx")
             self.container("mysql", "-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_PASSWORD",
@@ -346,7 +380,10 @@ class Application:
         self.environment["SPRING_APPLICATION_JSON"] = json.dumps(self.settings, separators=(",", ":"))
 
     def __enter__(self):
-        write_json(self.work / f"{self.log.stem}-config.json", self.metadata)
+        report = self.work / f"{self.log.stem}-config.json"
+        write_json(report, self.metadata)
+        cpu = self.services.cpu
+        launcher = [cpu.taskset, "-c", cpu_list(cpu.service)] if cpu else []
         with TemporaryDirectory(prefix="voucherx-trial-") as private_dir:
             credentials = Path(private_dir) / "credentials.properties"
             descriptor = os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -357,7 +394,7 @@ class Application:
                         payload.write(f"voucherx.dev-auth.credentials[{index}].{key}={value}\n")
             self.log.touch(exist_ok=False)
             self.process = subprocess.Popen(
-                ["java", *self.flags, "-jar", str(self.options.jar), "--spring.config.location=classpath:/",
+                [*launcher, "java", *self.flags, "-jar", str(self.options.jar), "--spring.config.location=classpath:/",
                  "--spring.config.additional-location=" + credentials.as_uri()],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.environment, encoding="utf-8",
                 errors="replace")
@@ -373,6 +410,11 @@ class Application:
                     return self.request("/actuator/health", management=True)[0] == 200
 
                 eventually(ready, 45)
+                if cpu:
+                    effective = os.sched_getaffinity(self.process.pid)
+                    write_json(report, {**self.metadata, "cpu": {"pid": self.process.pid,
+                                                                 "effective_cpus": cpu_list(effective)}})
+                    require_cpu_mask(effective, cpu.service, self.log.stem + " JVM")
                 return self
             except BaseException:
                 self.stop()
@@ -560,8 +602,11 @@ def run_load(options, app, rows, seconds, during=None):
         for row in rows:
             due = starting + row["offset"]
             time.sleep(max(0, due - time.monotonic()))
-            if time.monotonic() - due > 0.10 or not budget.acquire(blocking=False):
-                omissions.append({**row, "sent": False})
+            lag = time.monotonic() - due
+            too_late = lag > 0.10
+            if too_late or not budget.acquire(blocking=False):
+                omissions.append({**row, "sent": False, "dispatch_lag_ms": lag * 1000,
+                                  "omission_reason": "dispatch_late" if too_late else "concurrency_full"})
                 continue
             futures.append(pool.submit(perform, app, row, budget, starting))
         stop.wait(max(0, starting + seconds - time.monotonic()))
@@ -1192,6 +1237,11 @@ def run_spec06(db, options):
 
 def main():
     args = arguments()
+    cpu_report = {}
+    if args.cpu:
+        effective = bind_driver(args.cpu)
+        cpu_report = {"cpu": {"requested": args.cpu.requested, "caller_cpus": cpu_list(args.cpu.caller),
+                              "driver": {"pid": os.getpid(), "effective_cpus": cpu_list(effective)}}}
     args.out.mkdir(parents=True, exist_ok=False)
     first = next(iter(args.rounds.values())).options
     write_json(args.out / "environment.json", {
@@ -1213,17 +1263,35 @@ def main():
         "platform": platform.platform(), "machine": command("lscpu").stdout,
         "java": command("java", "-version").stderr,
         "docker": command("docker", "version", "--format", "{{.Server.Version}}").stdout.strip(),
+        **cpu_report,
     })
-    with Services(args.out, args.redis) as db:
+    if args.cpu:
+        require_cpu_mask(effective, args.cpu.driver, "Python")
+    with Services(args.out, args.redis, args.cpu) as db:
+        observations = {}
+        if args.cpu:
+            containers = db.observe_cpus()
+            observations["cpu"] = {"network": db.prefix, "containers": containers}
+            write_json(args.out / "observed-services.json", observations)
+            for name, masks in containers.items():
+                for field, mask in masks.items():
+                    label = f"{name} {field}"
+                    require_cpu_mask(parse_cpu_list(mask, label), args.cpu.service, label)
         images = {name: db.docker("image", "inspect", "-f", "{{.Id}} {{json .RepoDigests}}", name).stdout.strip()
                   for name in (MYSQL, REDIS, MQ)}
         write_json(args.out / "images.json", images)
-        write_json(args.out / "observed-services.json", {"redis": db.redis_config()})
+        write_json(args.out / "observed-services.json", {**observations, "redis": db.redis_config()})
         if args.mode == "capacity":
             run_capacity(db, args)
         else:
             run_spec06(db, args)
 
 
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
     main()

@@ -1,6 +1,6 @@
 """VoucherX 稳定性评测的回执、提交事件和主库证据核验。"""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -9,6 +9,8 @@ import re
 
 KEY_VALUE = re.compile(r'(\w+)="([^"]*)"')
 TRACE_ID = re.compile(r"\btrace_id=([0-9a-f]{32})\b")
+ACCEPTED_STATES = {"PENDING", "SUCCEEDED", "FAILED"}
+FAILURE_REASONS = {"USE_WINDOW_ENDED", "ALREADY_CLAIMED", "SOLD_OUT"}
 
 
 def write_json(path, value):
@@ -43,6 +45,12 @@ def epoch_seconds(iso_time):
     return Decimal(seconds.days * 86400 + seconds.seconds) + Decimal("0." + (fraction or "0"))
 
 
+def accepted_ids(snapshot, ids):
+    """从主库受理事实确定应有确认事件的原号集合。"""
+    return {key for key in ids if (row := snapshot["claims"].get(key))
+            and row["status"] in ACCEPTED_STATES and row.get("accepted_at", "legacy") is not None}
+
+
 def confirmation_pairs(records, ids):
     accepted, completed = {}, {}
     for record in records:
@@ -63,11 +71,94 @@ def confirmation_pairs(records, ids):
             reversed_clocks.append(request_id)
     return {
         "paired_ms": paired,
-        "missing_acceptance": sorted(completed.keys() - accepted.keys()),
-        "missing_terminal": sorted(accepted.keys() - completed.keys()),
+        "missing_acceptance": sorted(ids - accepted.keys()),
+        "missing_terminal": sorted(ids - completed.keys()),
+        "missing_both": sorted(ids - (accepted.keys() | completed.keys())),
         "reversed_clocks": sorted(reversed_clocks),
         "p99_ms": percentile(paired.values()),
     }
+
+
+def unresolved_claims(replies):
+    """标识已发出却未确认受理结果的申请。"""
+    return {row["request_id"] for row in replies if row["kind"] == "claim" and row["sent"]
+            and (row["status"] is None or (row.get("body") or {}).get("code") == "OUTCOME_UNKNOWN")}
+
+
+def grant_window(snapshot, ids, records, start, end, unresolved=()):
+    """使用写入时间与应用确认夹住实际提交，单列无法归入固定窗口的券。"""
+    confirmed = {record["claim_request_id"]: record for record in records
+                 if record["event"] == "claim_terminal_confirmed" and record.get("first_completion") == "true"}
+    included, outside, uncertain = [], [], {}
+    for key in sorted(ids):
+        row = snapshot["claims"].get(key)
+        if not row and key in unresolved:
+            uncertain[key] = "unresolved_submission"
+        if not row or row["status"] != "SUCCEEDED" or not row["coupon"]:
+            if row and row["status"] == "PENDING":
+                accepted = row.get("accepted_at")
+                if accepted is None or Decimal(accepted) < end:
+                    uncertain[key] = "still_pending"
+                else:
+                    outside.append(key)
+            continue
+        lower = Decimal(row["completed_at"])
+        event = confirmed.get(key)
+        upper = (epoch_seconds(event["confirmed_at"]) if event and event.get("granted") == "true"
+                 and event.get("coupon_id") == str(row["coupon"]) else None)
+        if upper is not None and upper < lower:
+            uncertain[key] = "clock_order"
+        elif lower >= end or (upper is not None and upper < start):
+            outside.append(key)
+        elif upper is None:
+            uncertain[key] = "missing_commit_confirmation"
+        elif lower >= start and upper < end:
+            included.append(key)
+        else:
+            uncertain[key] = "straddles_window_edge"
+    duration = end - start
+    return {"confirmed_in_window": included, "outside_window": outside, "uncertain": uncertain,
+            "actual_grants_per_second": float(len(included) / duration),
+            "possible_grants_per_second": float((len(included) + len(uncertain)) / duration)}
+
+
+def claim_receipt_error(reply, stored):
+    body = reply.get("body")
+    if not isinstance(body, dict):
+        return "successful claim receipt is missing its body"
+    if not stored or stored["activity"] != reply["activity"] or stored["user"] != reply["user"]:
+        return "successful claim receipt has no matching row"
+    if body.get("requestId") != reply["request_id"] or body.get("activityId") != stored["activity"]:
+        return "claim receipt has a different request or activity"
+    state = body.get("status")
+    read_only = reply.get("method", "POST") == "GET"
+    expected_http = 200 if read_only or state != "PENDING" else 202
+    if not isinstance(state, str) or state not in ACCEPTED_STATES | {"CLOSED"} or reply["status"] != expected_http:
+        return "claim receipt HTTP status disagrees with its claim status"
+    if (state in ACCEPTED_STATES and
+            (stored["status"] not in ACCEPTED_STATES or stored.get("accepted_at", "legacy") is None)):
+        return "claim receipt has no accepted request"
+    if state != "PENDING" and state != stored["status"]:
+        return "terminal receipt disagrees with the stored claim status"
+    coupon, failure = body.get("coupon"), body.get("failureReason")
+    if state == "SUCCEEDED":
+        if (not isinstance(coupon, dict) or not stored["coupon"]
+                or coupon.get("id") != stored["coupon"] or coupon.get("claimRequestId") != reply["request_id"]
+                or coupon.get("activityId") != stored["activity"] or coupon.get("userId") != stored["user"]
+                or failure is not None):
+            return "successful receipt has missing or mismatched voucher evidence"
+        if "coupon_source" in stored and (stored["coupon_source"] != coupon["claimRequestId"].replace("-", "").upper()
+                or stored["coupon_activity"] != coupon["activityId"] or stored["coupon_user"] != coupon["userId"]):
+            return "voucher evidence disagrees with MySQL"
+    elif coupon is not None:
+        return "a non-successful claim receipt contains a voucher"
+    if state == "FAILED":
+        if (not isinstance(failure, str) or failure not in FAILURE_REASONS
+                or ("failure_reason" in stored and stored["failure_reason"] != failure)):
+            return "failed claim receipt has an invalid failure reason"
+    elif failure is not None:
+        return "failure reason supplied for a non-failed claim"
+    return None
 
 
 def inspect_receipts(replies, snapshot):
@@ -77,20 +168,21 @@ def inspect_receipts(replies, snapshot):
         body = reply.get("body")
         if reply["kind"] == "claim" and reply.get("status") in (200, 202):
             request_id = reply["request_id"]
-            stored = snapshot["claims"].get(request_id)
-            if not stored or stored["activity"] != reply["activity"] or stored["user"] != reply["user"]:
-                errors[request_id] = "successful claim receipt has no matching row"
-            elif body.get("requestId") != request_id:
-                errors[request_id] = "successful claim receipt has a different original number"
-            elif body.get("coupon") and int(body["coupon"]["id"]) != stored["coupon"]:
-                errors[request_id] = "claim receipt has a different voucher"
+            error = claim_receipt_error(reply, snapshot["claims"].get(request_id))
+            if error:
+                errors[request_id] = error
         elif reply["kind"] == "redeem" and reply.get("status") == 200:
             original = reply["request_no"]
             stored = snapshot["redemptions"].get(original)
-            if (not stored or stored["coupon"] != reply["coupon"] or int(body["couponId"]) != stored["coupon"]
-                    or body.get("requestNo") != original):
+            if (not isinstance(body, dict) or not stored or stored["coupon"] != reply["coupon"]
+                    or body.get("couponId") != stored["coupon"] or body.get("requestNo") != original):
                 errors[original] = "successful redemption receipt has no matching row"
-            elif epoch_seconds(body["redeemedAt"]) != Decimal(stored["redeemed_at"]):
+                continue
+            try:
+                matches_time = epoch_seconds(body.get("redeemedAt")) == Decimal(stored["redeemed_at"])
+            except (TypeError, ValueError):
+                matches_time = False
+            if not matches_time:
                 errors[original] = "redemption receipt timestamp disagrees with MySQL"
     return errors
 
@@ -145,24 +237,84 @@ def database_work(before, after, sent):
     }
 
 
-def activity_rejections(replies):
-    """各活动本轮唯一首申请号按回执分类，并标出发生器漏发和回执未知。"""
-    activities = {}
+def activity_rejections(replies, records):
+    """按归属和首次实际提交去重。逐笔证据缺失的 BUSY 单列为原因未知。"""
+    outcomes = defaultdict(list)
+    for record in records:
+        if record["event"] == "claim_entry_outcome" and record.get("verify_only") == "false":
+            key = (record["activity_id"], record["user_id"], record["claim_request_id"])
+            outcomes[key].append((epoch_seconds(record["arrived_at"]), record["outcome"]))
+    requests = defaultdict(list)
     for row in replies:
-        if row["kind"] != "claim":
-            continue
-        counts = activities.setdefault(str(row["activity"]), Counter())
+        if row["kind"] == "claim":
+            requests[(str(row["activity"]), str(row["user"]), row["request_id"])].append(row)
+    reasons = {"OVERLOADED": "overload", "BREAKER_OPEN": "breaker", "CONNECTION_FAILED": "connection_failure",
+               "NO_QUOTA_AVAILABLE": "no_quota", "REPLAY": "replay", "NEW_RESERVATION": "new_reservation"}
+    activities = {}
+    for key, attempts in requests.items():
+        counts = activities.setdefault(key[0], Counter())
         counts["planned"] += 1
-        if not row["sent"]:
+        sent = sorted((row for row in attempts if row["sent"]), key=lambda row: row.get("start_s", row.get("offset", 0)))
+        if not sent:
             counts["generator_omitted"] += 1
             continue
         counts["sent"] += 1
-        if row["status"] in (200, 202):
+        first = sent[0]
+        code = (first.get("body") or {}).get("code")
+        if first["status"] in (200, 202):
             counts["recorded"] += 1
-        elif row["status"] is None:
+        elif first["status"] is None:
             counts["unknown_transport"] += 1
-        else:
-            code = row["body"].get("code", f"http_{row['status']}")
+        by_dispatch = {}
+        for row in sent:
+            by_dispatch.setdefault(row.get("sent_at", row.get("start_s")), row)
+        unique_attempts = list(by_dispatch.values())
+        counts["retry_attempts"] += len(unique_attempts) - 1
+        attempt_reasons = []
+        if first.get("sent_at"):
+            for index, attempt in enumerate(unique_attempts):
+                start = epoch_seconds(attempt["sent_at"])
+                end = epoch_seconds(attempt["reply_at"])
+                if index + 1 < len(unique_attempts):
+                    end = min(end, epoch_seconds(unique_attempts[index + 1]["sent_at"]))
+                attempt_reasons.append(next((reasons[outcome] for at, outcome in sorted(outcomes[key])
+                                             if start <= at < end and outcome in reasons), None))
+        reason = attempt_reasons[0] if attempt_reasons else None
+        counts["replay_attempts"] += attempt_reasons.count("replay")
+        if reason != "replay":
+            counts["first_new_candidates"] += 1
+        if first["status"] is None and not reason:
+            counts["unclassified_transport"] += 1
+        if reason:
+            counts[reason] += 1
+        elif code == "BUSY":
+            counts["unknown_busy_reason"] += 1
+        elif code == "NO_QUOTA_AVAILABLE":
+            counts["no_quota"] += 1
+        elif code:
             counts[code] += 1
-    return {key: {**counts, "busy_rate": counts["BUSY"] / counts["sent"] if counts["sent"] else None}
+    return {key: {**counts,
+                  "overload_rate": counts["overload"] / counts["first_new_candidates"]
+                  if (counts["first_new_candidates"] and not counts["unknown_busy_reason"]
+                      and not counts["unclassified_transport"]) else None}
             for key, counts in activities.items()}
+
+
+def stable_recovery(samples, limit, after, stable_for):
+    """确认积压曾高于恢复线，并在释放最后一批之后持续低于恢复线。"""
+    saw_backlog = False
+    since = None
+    for sample in samples:
+        pending = sample["pending"]
+        at = sample["at_s"]
+        if isinstance(pending, (int, float)) and pending > limit:
+            saw_backlog = True
+        age = sample.get("sample.age.seconds")
+        if (not saw_backlog or at < after or sample["paused"] != 0 or not isinstance(pending, (int, float))
+                or pending > limit or not isinstance(age, (int, float)) or not 0 <= age < 2):
+            since = None
+        elif since is None:
+            since = at
+        elif at - since >= stable_for:
+            return at
+    return None

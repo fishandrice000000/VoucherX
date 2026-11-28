@@ -86,6 +86,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
                     command.requestId());
             if (existing.isPresent()) {
                 metrics.recordClaim(ClaimEvent.REPLAY);
+                observeEntry(command, ClaimEvent.REPLAY.name());
                 return new ClaimSubmissionResult.Recorded(existing.orElseThrow());
             }
         } catch (ClaimRequestConflictException conflict) {
@@ -121,12 +122,14 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
                 .filter(snapshot -> !snapshot.paused() && clock.instant().isBefore(snapshot.validUntil())).isPresent();
         return switch (reservations.reserveOrReuse(command, version, redisServerId, allowed)) {
             case ClaimReservationResult.Held held -> {
-                metrics.recordClaim(held.newlyReserved() ? ClaimEvent.NEW_RESERVATION : ClaimEvent.REPLAY);
+                ClaimEvent event = held.newlyReserved() ? ClaimEvent.NEW_RESERVATION : ClaimEvent.REPLAY;
+                metrics.recordClaim(event);
+                observeEntry(command, event.name());
                 yield register(command, held.reservation(), redisServerId);
             }
             case ClaimReservationResult.OtherRequestInProgress other ->
                 new ClaimSubmissionResult.OtherRequestInProgress(other.existingRequestId());
-            case ClaimReservationResult.Problem problem -> reject(version, problem);
+            case ClaimReservationResult.Problem problem -> reject(command, version, problem);
         };
     }
 
@@ -143,6 +146,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
                     command.userId(), command.requestId());
             if (held.isPresent()) {
                 metrics.recordClaim(ClaimEvent.REPLAY);
+                observeEntry(command, ClaimEvent.REPLAY.name());
                 return register(command, held.orElseThrow(), redisServerId);
             }
             return activities.findRedisServer(version).filter(redisServerId::equals).isPresent()
@@ -186,11 +190,14 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
 
     /**
      * 将 Redis 的拒绝映射为入口结果并记录本地计数。
+     * @param command 用于关联评测回执的原号、归属和本次到达时刻
      * @param version 本次操作的入口版本
      * @param problem Redis 操作的结果
      * @return 面向入口的结果
      */
-    private ClaimSubmissionResult.Problem reject(ActivityVersion version, ClaimReservationResult.Problem problem) {
+    private ClaimSubmissionResult.Problem reject(SubmitClaimCommand command, ActivityVersion version,
+            ClaimReservationResult.Problem problem) {
+        observeEntry(command, problem.name());
         return switch (problem) {
             case OVERLOADED -> {
                 metrics.recordClaim(ClaimEvent.OVERLOAD_REJECTION);
@@ -209,6 +216,19 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
             case VERSION_NOT_READY -> ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
             default -> ClaimSubmissionResult.Problem.valueOf(problem.name());
         };
+    }
+
+    /**
+     * 在开启逐笔入口日志时记录本次请求的内部原因，供评测区分相同的 HTTP 忙碌答复。
+     * @param command 当前请求的原号、可信归属和服务端到达时刻
+     * @param outcome 预占、查回或依赖的已知内部结果
+     */
+    private void observeEntry(SubmitClaimCommand command, String outcome) {
+        LOGGER.atDebug().addKeyValue("event", "claim_entry_outcome")
+                .addKeyValue("claim_request_id", command.requestId()).addKeyValue("activity_id", command.activityId())
+                .addKeyValue("user_id", command.userId()).addKeyValue("arrived_at", command.arrivedAt())
+                .addKeyValue("verify_only", command.verifyExistingReservation()).addKeyValue("outcome", outcome)
+                .log("抢券入口内部结果");
     }
 
 }

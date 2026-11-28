@@ -3,6 +3,7 @@ package com.voucherx.claim;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -30,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -71,6 +73,10 @@ import com.voucherx.reservation.RedisReservationVersionStore;
 import com.voucherx.reservation.ReservationInspectionJob;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -243,6 +249,44 @@ final class ClaimDeliveryIT {
                 activity)).isZero();
         await().atMost(Duration.ofSeconds(10)).untilAsserted(
                 () -> assertThat(redis("HLEN", "voucherx:activity:" + activity + ":1:holders")).isEqualTo("0"));
+    }
+
+    /**
+     * 三种忙碌原因沿用同一 HTTP 答复，逐笔事件保留各自的内部原因。
+     * @throws Exception 测试无法发布活动或发送 HTTP 请求
+     */
+    @Test
+    void recordsDifferentEntryReasonsForTheSameBusyReply() throws Exception {
+        long activity = publish(2);
+        var logger = (Logger) LoggerFactory.getLogger(DefaultClaimSubmissionService.class);
+        Level originalLevel = logger.getLevel();
+        var events = new ListAppender<ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        logger.setLevel(Level.DEBUG);
+        try {
+            for (var problem : List.of(ClaimReservationResult.Problem.OVERLOADED,
+                    ClaimReservationResult.Problem.BREAKER_OPEN, ClaimReservationResult.Problem.CONNECTION_FAILED)) {
+                UUID id = UUID.randomUUID();
+                doReturn(problem).when(reservations).reserveOrReuse(
+                        argThat(command -> command != null && command.requestId().equals(id)),
+                        any(ActivityVersion.class), anyString(), anyBoolean());
+                Reply reply = submit(activity, id, "user-fixture", false);
+                assertThat(reply.status()).isEqualTo(503);
+                assertThat(reply.body().path("code").asString()).isEqualTo("BUSY");
+                assertThat(events.list).anySatisfy(event -> {
+                    var fields = event.getKeyValuePairs();
+                    assertThat(fields).anyMatch(field -> "claim_request_id".equals(field.key)
+                            && id.equals(field.value));
+                    assertThat(fields).anyMatch(field -> "outcome".equals(field.key)
+                            && problem.name().equals(field.value));
+                });
+            }
+        } finally {
+            logger.setLevel(originalLevel);
+            logger.detachAppender(events);
+            events.stop();
+        }
     }
 
     /**

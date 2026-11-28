@@ -4,7 +4,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import copy
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -23,8 +25,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 import uuid
 
-from evidence import (activity_rejections, confirmation_pairs, database_work, events, inspect_receipts,
-                      load_counts, percentile, write_json)
+from evidence import (accepted_ids, activity_rejections, confirmation_pairs, database_work, epoch_seconds,
+                      events, grant_window, inspect_receipts, load_counts, percentile, stable_recovery, unresolved_claims, write_json)
 
 ROOT = Path(__file__).resolve().parents[2]
 MYSQL, REDIS, MQ = "mysql:8.0", "redis:7.4-alpine", "apache/rocketmq:5.3.4"
@@ -43,8 +45,8 @@ def port():
         return listener.getsockname()[1]
 
 
-def iso(value=None):
-    return (value or datetime.now(timezone.utc)).isoformat(timespec="milliseconds")
+def iso(value=None, timespec="milliseconds"):
+    return (value or datetime.now(timezone.utc)).isoformat(timespec=timespec)
 
 
 def eventually(operation, limit=30):
@@ -222,7 +224,9 @@ class Services:
         queries = [f"SELECT '{name}', ({sql})" for name, sql in violations.items()]
         queries += [
             "SELECT 'claim', INSERT(INSERT(INSERT(INSERT(LOWER(HEX(c.request_id)),9,0,'-'),14,0,'-'),19,0,'-'),24,0,'-'),"
-            "c.activity_id,c.user_id,c.status,IFNULL(u.id,0),IFNULL(c.completed_at,0) "
+            "c.activity_id,c.user_id,c.status,IFNULL(u.id,0),IFNULL(c.completed_at,0),"
+            "IFNULL(c.accepted_at,''),IFNULL(c.failure_reason,''),IFNULL(HEX(u.claim_request_id),''),"
+            "IFNULL(u.activity_id,0),IFNULL(u.user_id,0) "
             "FROM claim_request c LEFT JOIN user_coupon u ON c.request_id=u.claim_request_id",
             "SELECT 'redeem',CONVERT(request_no USING utf8mb4),coupon_id,redeemed_at FROM coupon_redemption",
         ]
@@ -233,7 +237,10 @@ class Services:
         for tag, key, *values in rows:
             if tag == "claim":
                 result["claims"][key] = {"activity": int(values[0]), "user": int(values[1]), "status": values[2],
-                                         "coupon": int(values[3]), "completed_at": values[4]}
+                                         "coupon": int(values[3]), "completed_at": values[4],
+                                         "accepted_at": values[5] or None, "failure_reason": values[6] or None,
+                                         "coupon_source": values[7] or None, "coupon_activity": int(values[8]),
+                                         "coupon_user": int(values[9])}
             elif tag == "redeem":
                 result["redemptions"][key] = {"coupon": int(values[0]), "redeemed_at": values[1]}
             else:
@@ -271,6 +278,7 @@ class Application:
             "spring.datasource.hikari.maximum-pool-size": 12 if shared else 8,
             "spring.datasource.hikari.pool-name": "voucherx-ordinary",
             "spring.datasource.hikari.connection-timeout": 1000,
+            "spring.flyway.connect-retries": 2,
             "voucherx.claim.lock-wait-seconds": 2,
             "mybatis-plus.configuration.default-statement-timeout": 4,
             "voucherx.database.ordinary.connect-timeout-millis": 4000,
@@ -303,6 +311,7 @@ class Application:
             "voucherx.audit.scan-delay": "400ms",
             "logging.level.com.voucherx.audit": "DEBUG",
             "logging.level.com.voucherx.admission": "DEBUG",
+            "logging.level.com.voucherx.claim.DefaultClaimSubmissionService": "DEBUG",
             "spring.output.ansi.enabled": "never",
         }
         self.metadata = {"app": self.settings, "jvm": ["-Xms256m", "-Xmx512m", "-XX:ActiveProcessorCount=4"],
@@ -329,7 +338,12 @@ class Application:
             self.process = subprocess.Popen(["java", *self.flags, "-jar", str(self.options.jar)],
                                             stdout=log, stderr=subprocess.STDOUT, env=self.environment)
         try:
-            eventually(lambda: self.request("/actuator/health", management=True)[0] == 200, 45)
+            def ready():
+                if (code := self.process.poll()) is not None:
+                    raise RuntimeError(f"评测应用启动退出 {code}，日志位于 {self.log}")
+                return self.request("/actuator/health", management=True)[0] == 200
+
+            eventually(ready, 45)
             return self
         except BaseException:
             self.stop()
@@ -456,6 +470,7 @@ def seed_fixtures(db, app, rows, buckets, label):
 
 def perform(app, row, budget, starting):
     started = time.monotonic()
+    sent_at = iso(datetime.now(timezone.utc), timespec="microseconds")
     try:
         if row["kind"] == "claim":
             status, body = app.request(CLAIM_PATH.format(row["activity"]), row["user"],
@@ -464,7 +479,8 @@ def perform(app, row, budget, starting):
             status, body = app.request(REDEEM_PATH, "merchant",
                                        {"requestNo": row["request_no"], "couponId": row["coupon"]})
         return {**row, "sent": True, "status": status, "body": body,
-                "start_s": started - starting, "done_s": time.monotonic() - starting}
+                "start_s": started - starting, "done_s": time.monotonic() - starting,
+                "sent_at": sent_at, "reply_at": iso(datetime.now(timezone.utc), timespec="microseconds")}
     finally:
         budget.release()
 
@@ -481,7 +497,9 @@ def run_load(options, app, rows, seconds, during=None):
     stop = threading.Event()
     budget = threading.BoundedSemaphore(options.concurrency)
     futures, omissions, readings = [], [], []
-    starting = time.monotonic() + 0.2
+    monotonic_anchor, utc_anchor = time.monotonic(), datetime.now(timezone.utc)
+    starting = monotonic_anchor + 0.2
+    utc_start = utc_anchor + timedelta(seconds=0.2)
     monitor = threading.Thread(target=observe_admission, args=(app, stop, readings, starting), daemon=True)
     monitor.start()
     if during:
@@ -496,7 +514,8 @@ def run_load(options, app, rows, seconds, during=None):
             futures.append(pool.submit(perform, app, row, budget, starting))
         stop.wait(max(0, starting + seconds - time.monotonic()))
         measured = {"java_cpu": cpu_seconds(app.process.pid), "mysql_cpu": cpu_seconds(app.services.mysql_pid),
-                    "window_end_at": iso(), "window_coupons": int(app.services.sql("SELECT COUNT(*) FROM user_coupon")[0][0])}
+                    "window_start_at": iso(utc_start, timespec="microseconds"),
+                    "window_end_at": iso(utc_start + timedelta(seconds=seconds), timespec="microseconds")}
         stop.set()
     monitor.join(options.request_timeout + 1)
     return sorted(omissions + [future.result() for future in futures], key=lambda row: row["offset"]), readings, measured
@@ -567,15 +586,17 @@ def verify_uncertain(app, replies):
     for row in replies:
         if not row["sent"] or (row["status"] is not None and row["body"].get("code") != "OUTCOME_UNKNOWN"):
             continue
+        method = "GET"
         if row["kind"] == "claim":
             status, body = app.request(f"/api/claims/{row['request_id']}", row["user"])
             if status == 404:
+                method = "POST"
                 status, body = app.request(CLAIM_PATH.format(row["activity"]), row["user"],
                                            {"requestId": row["request_id"], "verifyExistingReservation": True})
         else:
             query = urlencode({"requestNo": row["request_no"]})
             status, body = app.request(f"{REDEEM_PATH}?{query}", "merchant")
-        checked.append({**row, "status": status, "body": body})
+        checked.append({**row, "status": status, "body": body, "method": method})
     return checked
 
 
@@ -603,7 +624,6 @@ def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
         write_json(work / "plan.json", {"at": plan_time, "seconds": duration, "rows": template,
                                        "token_ledger_before": token_state.stdout.splitlines()})
         before_metrics = metric_snapshot(app)
-        before_coupons = int(db.sql("SELECT COUNT(*) FROM user_coupon")[0][0])
         mysql_before = db.database_counters()
         cpu_before = {"java": cpu_seconds(app.process.pid), "mysql": cpu_seconds(db.mysql_pid)}
         faults = []
@@ -625,7 +645,9 @@ def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
 
         records = list(events(app.log))
         ids = {row["request_id"] for row in template if row["kind"] == "claim"}
-        pairs = confirmation_pairs(records, ids)
+        pairs = confirmation_pairs(records, accepted_ids(snapshot, ids))
+        grants = grant_window(snapshot, ids, records, epoch_seconds(at_end["window_start_at"]),
+                              epoch_seconds(at_end["window_end_at"]), unresolved_claims(replies))
         receipt_errors = inspect_receipts([*replies, *verified_unknown], snapshot)
         expected = [row for row in replies if row["kind"] == "redeem" and row["sent"]]
         red_success = len([row for row in expected if row.get("status") == 200])
@@ -649,22 +671,25 @@ def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
         metrics = {
             "label": label, "entry_counts": entry_counts,
             "entry_rate": {key: count / duration for key, count in entry_counts.items()},
-            "activity_rejections": activity_rejections(replies),
-            "database_work": database_work(mysql_before, mysql_after, len(sent_in_window)), "confirmed_new_vouchers": at_end["window_coupons"] - before_coupons,
-            "actual_grants_per_second": (at_end["window_coupons"] - before_coupons) / duration,
+            "activity_rejections": activity_rejections(replies, records),
+            "database_work": database_work(mysql_before, mysql_after, len(sent_in_window)),
+            "confirmed_new_vouchers": len(grants["confirmed_in_window"]),
+            "actual_grants_per_second": grants["actual_grants_per_second"],
+            "possible_grants_per_second": grants["possible_grants_per_second"],
+            "uncertain_grant_count": len(grants["uncertain"]),
             "redemption_samples": len(expected), "redemption_success": red_success,
             "redemption_success_rate": red_success / len(expected) if expected else None,
             "redemption_p99_ms": percentile(histogram), "terminal_p99_ms": pairs["p99_ms"],
             "paired_terminals": len(pairs["paired_ms"]),
             "missing_acceptance": len(pairs["missing_acceptance"]),
-            "missing_terminal": len(pairs["missing_terminal"]),
+            "missing_terminal": len(pairs["missing_terminal"]), "missing_both": len(pairs["missing_both"]),
             "java_cpu_percent_single_core": elapsed_cpu(cpu_before["java"], at_end["java_cpu"], duration),
             "mysql_cpu_percent_single_core": elapsed_cpu(cpu_before["mysql"], at_end["mysql_cpu"], duration),
             "pending_peak_sampled": max((point["pending"] or 0 for point in samples), default=0),
             "observed_rates": sorted({point["rate"] for point in samples if point["rate"] is not None}),
             "shed": sum(counted["shed_by_generator"].values()), "load": counted,
             "business_violations": receipt_errors, "drained": fully_drained, "pending": sorted(pending),
-            "faults": faults, "sampled_recovery_after_unlock_s": recovery, "window_end_at": at_end["window_end_at"], "request_start_lag_p99_ms": percentile(start_lag),
+            "faults": faults, "sampled_recovery_after_unlock_s": recovery, "window_start_at": at_end["window_start_at"], "window_end_at": at_end["window_end_at"], "request_start_lag_p99_ms": percentile(start_lag),
         }
         write_json(work / "responses.json", replies)
         write_json(work / "unknown-rechecks.json", verified_unknown)
@@ -673,78 +698,197 @@ def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
         write_json(work / "meters.json", {"before": before_metrics, "after": after_metrics})
         write_json(work / "admission.json", samples)
         write_json(work / "confirmation-pairs.json", pairs)
+        write_json(work / "grant-window.json", grants)
         write_json(work / "summary.json", metrics)
         print(f"{label}: 发券 {metrics['actual_grants_per_second']:.1f}/s，"
               f"核销 P99 {metrics['redemption_p99_ms']} ms，业务违规 {len(receipt_errors)}", flush=True)
         return metrics
 
 
-def restart_trial(db, args, tracing):
-    mode = "on" if tracing else "off"
+def collect_originals(app, originals, activity, deadline, stopped):
+    completed, polls = {}, 0
+    while len(completed) < len(originals) and time.monotonic() < deadline and not stopped.is_set():
+        for request_id, user in originals.items():
+            if time.monotonic() >= deadline or stopped.is_set():
+                return completed, polls
+            if request_id in completed:
+                continue
+            status, body = app.request(f"/api/claims/{request_id}", user)
+            polls += 1
+            if (time.monotonic() <= deadline and status == 200
+                    and body.get("status") in ("SUCCEEDED", "FAILED")):
+                completed[request_id] = {"kind": "claim", "method": "GET", "request_id": request_id,
+                                         "activity": activity, "user": user, "status": status, "body": body,
+                                         "time": iso(timespec="microseconds")}
+        stopped.wait(0.10)
+    return completed, polls
+
+
+def release_pending(db, originals, starting):
+    """在首次重获原终态且新抢券已受理以后，再放开其余固定原号。"""
+    keys = list(originals)
+    released = []
+
+    def restore(batch):
+        ids = ",".join("'" + uuid.UUID(key).hex + "'" for key in batch)
+        updated = db.sql("UPDATE claim_request SET next_retry_at=UNIX_TIMESTAMP()-1 "
+                         f"WHERE status='PENDING' AND HEX(request_id) IN ({ids}); SELECT ROW_COUNT();")
+        if updated != [[str(len(batch))]]:
+            raise RuntimeError("未按计划释放暂缓补发的原申请")
+        released.append({"offset_s": time.monotonic() - starting, "at": iso(timespec="microseconds"),
+                         "request_ids": batch})
+
+    time.sleep(max(0, starting + 0.35 - time.monotonic()))
+    restore(keys[:4])
+    # 原批使用最小的用户编号。预置核销券的固定受理时间为 1。
+    eventually(lambda: db.sql(
+        "SELECT EXISTS(SELECT 1 FROM claim_request "
+        f"WHERE user_id>{len(originals)} AND accepted_at>1) AND EXISTS(SELECT 1 FROM claim_request "
+        f"WHERE user_id<={len(originals)} AND status IN ('SUCCEEDED','FAILED'))") == [["1"]], 5)
+    restore(keys[4:])
+    return released
+
+
+def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadline):
+    release_started = []
+    stopped = threading.Event()
+    with ThreadPoolExecutor(2) as workers:
+        observed = workers.submit(collect_originals, app, originals, activity, deadline, stopped)
+
+        def launch_release(start):
+            release_started.append(workers.submit(release_pending, db, originals, start))
+
+        try:
+            replies, samples, window = run_load(args, app, rows, args.seconds, launch_release)
+            released = release_started[0].result()
+            completed, polls = observed.result()
+        finally:
+            stopped.set()
+    limit = app.settings["voucherx.claim.admission.resume-limit"]
+    recovered = stable_recovery(samples, limit, released[-1]["offset_s"], 0.5)
+    if recovered is not None:
+        recovered += (datetime.fromisoformat(window["window_start_at"]) - starting_at).total_seconds()
+    redemption_calls = [row for row in replies if row["kind"] == "redeem" and row["sent"]]
+    return completed, polls, replies, {
+        "mix_window": window, "admission_samples": samples, "release_stages": released,
+        "mix_plan": {"seconds": args.seconds, "claims_per_second": args.claim_rate,
+                     "redemptions_per_second": args.redemption_rate},
+        "pending_recovery_limit": limit, "pending_stability_s": 0.5, "global_pending_recovered_s": recovered,
+        "new_load": load_counts(rows, replies),
+        "redemption_p99_ms": percentile((row["done_s"] - row["start_s"]) * 1000 for row in redemption_calls),
+        "redemption_success": sum(row["status"] == 200 for row in redemption_calls),
+    }
+
+
+def restart_trial(db, args, tracing, mixed=False):
+    mode = "mixed" if mixed else ("on" if tracing else "off")
     work = db.out / f"restart-{mode}"
     work.mkdir()
     args.topic, args.consumer = f"VoucherX_S06_restart_{mode}", f"vx06_restart_{mode}"
     db.initialize_broker(args.topic, args.consumer)
-    originals = {}
-    amount = 4
-    with Application(db, work, args, amount, "before", deliver=False, tracing=tracing) as first:
+    args = copy(args)
+    amount = 12 if mixed else 4
+    if mixed:
+        args.seconds = 8
+        args.claim_rate = min(args.claim_rate, 24)
+        args.redemption_rate = min(args.redemption_rate, 12)
+    rows, _ = planned_rows(args, [1, 2], "mixed", 2, "ordinary") if mixed else ([], 0)
+    new_count = sum(row["kind"] == "claim" for row in rows)
+    with Application(db, work, args, amount + new_count, "before", deliver=False, tracing=tracing) as first:
         db.reset_data()
-        rows = [{"kind": "claim"}] * amount
-        activities = seed_fixtures(db, first, rows, 2, f"restart-{mode}")
+        activities = seed_fixtures(db, first, [{"kind": "claim"}] * amount + rows, 2, f"restart-{mode}")
         first.await_entry(activities)
+        for row in rows:
+            if row["kind"] == "claim":
+                row["activity"] = activities[row["activity"] - 1]
+                row["user"] += amount
+        originals = {}
         for user in range(1, amount + 1):
             request_id = str(uuid.uuid4())
-            status, body = first.request(CLAIM_PATH.format(activities[0]), user, {"requestId": request_id})
-            if status != 202:
-                raise RuntimeError(f"重启试验申请受理失败 {status} {body}")
+
+            def submit_original():
+                status, body = first.request(CLAIM_PATH.format(activities[0]), user, {"requestId": request_id})
+                if status == 503 and body.get("code") == "BUSY":
+                    return False
+                if status != 202:
+                    raise RuntimeError(f"重启试验申请受理失败 {status} {body}")
+                return True
+
+            eventually(submit_original, 5)
             originals[request_id] = user
-        before = db.snapshot()
-        if any(before["claims"].get(request, {}).get("status") != "PENDING" for request in originals):
-            raise RuntimeError("停机同步点没有固定一批已提交的 PENDING")
+        if mixed:
+            db.sql("UPDATE claim_request SET next_retry_at=UNIX_TIMESTAMP()+3600 WHERE status='PENDING'")
         if any(event["event"] == "claim_message_sent" for event in events(first.log)):
             raise RuntimeError("停机同步点已经发生首投")
         if tracing:
             time.sleep(0.4)
         first.stop(immediate=True)
+    before = db.snapshot()
+    pending_before = {key: row["user"] for key, row in before["claims"].items() if row["status"] == "PENDING"}
+    if pending_before != originals:
+        raise RuntimeError("停机同步点没有固定预期的 PENDING 集合")
     reboot_at = datetime.now(timezone.utc)
-    with Application(db, work, args, amount, "after", tracing=tracing) as restarted:
-        completed = {}
-        deadline = time.monotonic() + args.drain_timeout
-        while len(completed) < len(originals) and time.monotonic() < deadline:
-            for request_id, user in originals.items():
-                if request_id in completed:
-                    continue
-                status, body = restarted.request(f"/api/claims/{request_id}", user)
-                if status == 200 and body["status"] in ("SUCCEEDED", "FAILED"):
-                    completed[request_id] = {"time": iso(), "body": body}
-            time.sleep(0.10)
+    deadline = time.monotonic() + args.drain_timeout
+    with Application(db, work, args, amount + new_count, "after", tracing=tracing) as restarted:
+        stopped = threading.Event()
+        if mixed:
+            completed, polls, new_replies, mixed_metrics = restart_mixed(
+                db, args, restarted, originals, activities[0], rows, reboot_at, deadline)
+        else:
+            completed, polls = collect_originals(restarted, originals, activities[0], deadline, stopped)
+            new_replies, mixed_metrics = [], {}
         after = db.snapshot()
         combined = list(events(first.log)) + list(events(restarted.log))
-        pairs = confirmation_pairs(combined, set(originals))
+        pairs = confirmation_pairs(combined, accepted_ids(after, originals))
         confirmation_events = [event for event in combined if event.get("claim_request_id") in originals]
-        def confirms(row):
-            stored = after["claims"].get(row["body"]["requestId"], {})
-            result = row["body"]
-            return (stored.get("status") == result["status"]
-                    and (result["status"] != "SUCCEEDED" or stored.get("coupon") == int(result["coupon"]["id"])))
-        invalid = sorted(request for request, row in completed.items() if not confirms(row))
-        recorded = [(datetime.fromisoformat(result["time"]) - reboot_at).total_seconds() for result in completed.values()]
-        confirmations = {event["claim_request_id"]: (datetime.fromisoformat(event["confirmed_at"]) - reboot_at).total_seconds()
+        invalid = inspect_receipts([*completed.values(), *new_replies], after)
+        valid = {key: result for key, result in completed.items() if key not in invalid}
+        recorded = [(datetime.fromisoformat(result["time"]) - reboot_at).total_seconds() for result in valid.values()]
+        restart_epoch = epoch_seconds(iso(reboot_at, timespec="microseconds"))
+        confirmations = {event["claim_request_id"]: epoch_seconds(event["confirmed_at"])
                          for event in confirmation_events if event["event"] == "claim_terminal_confirmed"
-                         and event.get("first_completion") == "true"}
-        report = {"originals": originals, "stop_before_first_send": True, "restart_at": iso(reboot_at),
-                  "terminal_count": len(completed), "remaining": sorted(originals.keys() - completed.keys()),
+                         and event.get("first_completion") == "true" and event["claim_request_id"] in valid}
+        first_terminal = min(confirmations.values(), default=None)
+        last_terminal = max(confirmations.values()) if len(confirmations) == len(originals) else None
+        remaining = sorted(originals.keys() - valid.keys())
+        observed_epoch = epoch_seconds(iso(timespec="microseconds"))
+        waits = [float(observed_epoch - Decimal(row["accepted_at"])) for key in remaining
+                 if (row := after["claims"].get(key)) and row["status"] == "PENDING"]
+        if mixed:
+            new_ids = {row["request_id"] for row in rows if row["kind"] == "claim"}
+            start = epoch_seconds(mixed_metrics["mix_window"]["window_start_at"])
+            end = epoch_seconds(mixed_metrics["mix_window"]["window_end_at"])
+            overlap = 0
+            redemption_overlap = []
+            if first_terminal is not None and last_terminal is not None:
+                overlap = sum(first_terminal <= epoch_seconds(event["confirmed_at"]) <= last_terminal for event in combined
+                              if event["event"] == "claim_acceptance_confirmed"
+                              and event.get("first_acceptance") == "true" and event.get("claim_request_id") in new_ids)
+                redemption_overlap = [(row["done_s"] - row["start_s"]) * 1000 for row in new_replies
+                                      if row["kind"] == "redeem" and row["sent"]
+                                      and first_terminal <= epoch_seconds(row["sent_at"]) <= last_terminal]
+            mixed_metrics.update(new_accepted=len(accepted_ids(after, new_ids)),
+                                 new_accepted_between_original_terminals=overlap,
+                                 redemption_calls_between_original_terminals=len(redemption_overlap),
+                                 redemption_p99_between_original_terminals_ms=percentile(redemption_overlap),
+                                 new_grants=grant_window(after, new_ids, combined, start, end,
+                                                         unresolved_claims(new_replies)))
+        report = {"originals": originals, "stop_before_first_send": True,
+                  "restart_at": iso(reboot_at, timespec="microseconds"),
+                  "recovery_deadline_s": args.drain_timeout, "poll_interval_s": 0.10, "queries": polls,
+                  "terminal_count": len(valid), "remaining": remaining, "longest_pending_wait_s": max(waits, default=None),
                   "first_terminal_observed_s": min(recorded, default=None),
-                  "all_terminal_observed_s": max(recorded) if len(completed) == len(originals) else None,
-                  "first_terminal_confirmed_s": min(confirmations.values(), default=None),
-                  "all_terminal_confirmed_s": max(confirmations.values()) if len(confirmations) == len(originals) else None,
-                  "origins_with_inconsistent_receipt": invalid,
-                  "violations": after["violations"], "trace_ids": sorted({
+                  "all_terminal_observed_s": max(recorded) if len(valid) == len(originals) else None,
+                  "first_terminal_confirmed_s": float(first_terminal - restart_epoch) if first_terminal is not None else None,
+                  "all_terminal_confirmed_s": float(last_terminal - restart_epoch) if last_terminal is not None else None,
+                  "receipt_errors": invalid, "violations": after["violations"], "trace_ids": sorted({
                       event["trace_id"] for event in confirmation_events if "trace_id" in event}),
-                  "snapshot": after, "replies": completed, "pairs": pairs, "events": confirmation_events}
+                  "snapshot": after, "replies": completed, "pairs": pairs, "events": confirmation_events,
+                  **mixed_metrics}
         write_json(work / "database-before.json", before)
+        write_json(work / "new-replies.json", new_replies)
         write_json(work / "recovery.json", report)
-        print(f"restart-{mode}: 原批次终态 {len(completed)}/{len(originals)}", flush=True)
+        print(f"restart-{mode}: 原批次终态 {len(valid)}/{len(originals)}", flush=True)
         return report
 
 
@@ -797,9 +941,13 @@ def paired_report(round_pairs, thresholds):
             def grade(item):
                 success = item["redemption_success_rate"]
                 latency = item["redemption_p99_ms"]
+                floor = thresholds["grant_rate_min"]
+                grant_gate = (True if item["actual_grants_per_second"] >= floor else
+                              False if item.get("possible_grants_per_second", item["actual_grants_per_second"]) < floor
+                              else None)
                 return {"redemption_success": success is not None and success >= thresholds["redemption_success_min"],
                         "redemption_p99": latency is not None and latency <= thresholds["redemption_p99_ms_max"],
-                        "actual_grant_rate": item["actual_grants_per_second"] >= thresholds["grant_rate_min"],
+                        "actual_grant_rate": grant_gate,
                         "business": not item["business_violations"],
                         "generator": item["shed"] == 0,
                         "drained": item["drained"],
@@ -862,6 +1010,22 @@ def arguments():
     return args
 
 
+def summarize_pairs(pairs, thresholds):
+    comparison = paired_report(pairs, thresholds)
+    summaries = {}
+    for suite, rounds in pairs.items():
+        summaries[suite] = {}
+        for index, role in enumerate(("a", "b")):
+            summaries[suite][role] = {}
+            for key, worst in (("redemption_p99_ms", max), ("terminal_p99_ms", max),
+                               ("actual_grants_per_second", min), ("redemption_success_rate", min),
+                               ("java_cpu_percent_single_core", max), ("mysql_cpu_percent_single_core", max)):
+                values = [round_[index][key] for round_ in rounds if round_[index][key] is not None]
+                summaries[suite][role][key] = {"n": len(values), "median": statistics.median(values) if values else None,
+                                                 "worst": worst(values) if values else None}
+    return {"comparisons": comparison, "groups": summaries}
+
+
 def main():
     args = arguments()
     args.out.mkdir(parents=True, exist_ok=False)
@@ -913,23 +1077,16 @@ def main():
         if "audit" in args.suite:
             audit_trial(db, args)
         if "restart" in args.suite:
-            restart_trial(db, args, tracing=False)
+            recoveries = [restart_trial(db, args, tracing=False)]
             if args.agent:
-                restart_trial(db, args, tracing=True)
-        comparison = paired_report(pairs, thresholds)
-        summaries = {}
-        for suite, rounds in pairs.items():
-            summaries[suite] = {}
-            for index, role in enumerate(("a", "b")):
-                summaries[suite][role] = {}
-                for key, worst in (("redemption_p99_ms", max), ("terminal_p99_ms", max),
-                                   ("actual_grants_per_second", min), ("redemption_success_rate", min),
-                                   ("java_cpu_percent_single_core", max), ("mysql_cpu_percent_single_core", max)):
-                    values = [round_[index][key] for round_ in rounds if round_[index][key] is not None]
-                    summaries[suite][role][key] = {"n": len(values), "median": statistics.median(values) if values else None,
-                                                     "worst": worst(values) if values else None}
-        write_json(args.out / "summary.json", {"comparisons": comparison, "groups": summaries,
-                                                 "baseline": [redeem, grant], "thresholds": thresholds})
+                recoveries.append(restart_trial(db, args, tracing=True))
+            mixed = restart_trial(db, args, tracing=False, mixed=True)
+            if (any(result["remaining"] or result["receipt_errors"] for result in [*recoveries, mixed])
+                    or mixed["global_pending_recovered_s"] is None or not mixed["new_accepted_between_original_terminals"]
+                    or not mixed["redemption_success"] or not mixed["redemption_calls_between_original_terminals"]):
+                raise RuntimeError("重启试验未观察到完整的原批终态与混合负载恢复证据")
+        write_json(args.out / "summary.json", {**summarize_pairs(pairs, thresholds),
+                                                "baseline": [redeem, grant], "thresholds": thresholds})
 
 
 if __name__ == "__main__":

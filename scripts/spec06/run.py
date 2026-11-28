@@ -26,7 +26,8 @@ from urllib.request import Request, urlopen
 import uuid
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, database_work, epoch_seconds,
-                      events, grant_window, inspect_receipts, load_counts, percentile, stable_recovery, unresolved_claims, write_json)
+                      events, grant_window, inspect_receipts, load_counts, percentile, reply_code, stable_recovery,
+                      successful_http, unresolved_claims, write_json)
 
 ROOT = Path(__file__).resolve().parents[2]
 MYSQL, REDIS, MQ = "mysql:8.0", "redis:7.4-alpine", "apache/rocketmq:5.3.4"
@@ -370,7 +371,10 @@ class Application:
         request = Request(f"http://127.0.0.1:{host_port}{path}", data=payload, headers=headers)
         try:
             with urlopen(request, timeout=self.options.request_timeout) as response:
-                return response.status, json.load(response)
+                try:
+                    return response.status, json.load(response)
+                except ValueError:
+                    return response.status, None
         except HTTPError as error:
             try:
                 return error.code, json.load(error)
@@ -584,7 +588,7 @@ def verify_uncertain(app, replies):
     """窗口结束后凭原号只读查回未知答复，原始调用仍计为超时或未知。"""
     checked = []
     for row in replies:
-        if not row["sent"] or (row["status"] is not None and row["body"].get("code") != "OUTCOME_UNKNOWN"):
+        if not row["sent"] or (row["status"] is not None and reply_code(row) != "OUTCOME_UNKNOWN"):
             continue
         method = "GET"
         if row["kind"] == "claim":
@@ -707,21 +711,25 @@ def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
 
 def collect_originals(app, originals, activity, deadline, stopped):
     completed, polls = {}, 0
+    replies = []
     while len(completed) < len(originals) and time.monotonic() < deadline and not stopped.is_set():
         for request_id, user in originals.items():
             if time.monotonic() >= deadline or stopped.is_set():
-                return completed, polls
+                return completed, polls, replies
             if request_id in completed:
                 continue
             status, body = app.request(f"/api/claims/{request_id}", user)
             polls += 1
-            if (time.monotonic() <= deadline and status == 200
+            if not successful_http(status):
+                continue
+            reply = {"kind": "claim", "method": "GET", "request_id": request_id, "activity": activity,
+                     "user": user, "status": status, "body": body, "time": iso(timespec="microseconds")}
+            replies.append(reply)
+            if (time.monotonic() <= deadline and status == 200 and isinstance(body, dict)
                     and body.get("status") in ("SUCCEEDED", "FAILED")):
-                completed[request_id] = {"kind": "claim", "method": "GET", "request_id": request_id,
-                                         "activity": activity, "user": user, "status": status, "body": body,
-                                         "time": iso(timespec="microseconds")}
+                completed[request_id] = reply
         stopped.wait(0.10)
-    return completed, polls
+    return completed, polls, replies
 
 
 def release_pending(db, originals, starting):
@@ -761,7 +769,7 @@ def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadlin
         try:
             replies, samples, window = run_load(args, app, rows, args.seconds, launch_release)
             released = release_started[0].result()
-            completed, polls = observed.result()
+            completed, polls, original_replies = observed.result()
         finally:
             stopped.set()
     limit = app.settings["voucherx.claim.admission.resume-limit"]
@@ -769,7 +777,7 @@ def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadlin
     if recovered is not None:
         recovered += (datetime.fromisoformat(window["window_start_at"]) - starting_at).total_seconds()
     redemption_calls = [row for row in replies if row["kind"] == "redeem" and row["sent"]]
-    return completed, polls, replies, {
+    return completed, polls, original_replies, replies, {
         "mix_window": window, "admission_samples": samples, "release_stages": released,
         "mix_plan": {"seconds": args.seconds, "claims_per_second": args.claim_rate,
                      "redemptions_per_second": args.redemption_rate},
@@ -803,15 +811,18 @@ def restart_trial(db, args, tracing, mixed=False):
                 row["activity"] = activities[row["activity"] - 1]
                 row["user"] += amount
         originals = {}
+        initial_replies = []
         for user in range(1, amount + 1):
             request_id = str(uuid.uuid4())
 
             def submit_original():
                 status, body = first.request(CLAIM_PATH.format(activities[0]), user, {"requestId": request_id})
-                if status == 503 and body.get("code") == "BUSY":
+                if status == 503 and isinstance(body, dict) and body.get("code") == "BUSY":
                     return False
                 if status != 202:
-                    raise RuntimeError(f"重启试验申请受理失败 {status} {body}")
+                    raise RuntimeError(f"重启试验申请 {request_id} 受理失败 {status} {body}")
+                initial_replies.append({"kind": "claim", "request_id": request_id, "activity": activities[0],
+                                        "user": user, "status": status, "body": body})
                 return True
 
             eventually(submit_original, 5)
@@ -832,16 +843,16 @@ def restart_trial(db, args, tracing, mixed=False):
     with Application(db, work, args, amount + new_count, "after", tracing=tracing) as restarted:
         stopped = threading.Event()
         if mixed:
-            completed, polls, new_replies, mixed_metrics = restart_mixed(
+            completed, polls, original_replies, new_replies, mixed_metrics = restart_mixed(
                 db, args, restarted, originals, activities[0], rows, reboot_at, deadline)
         else:
-            completed, polls = collect_originals(restarted, originals, activities[0], deadline, stopped)
+            completed, polls, original_replies = collect_originals(restarted, originals, activities[0], deadline, stopped)
             new_replies, mixed_metrics = [], {}
         after = db.snapshot()
         combined = list(events(first.log)) + list(events(restarted.log))
         pairs = confirmation_pairs(combined, accepted_ids(after, originals))
         confirmation_events = [event for event in combined if event.get("claim_request_id") in originals]
-        invalid = inspect_receipts([*completed.values(), *new_replies], after)
+        invalid = inspect_receipts([*initial_replies, *original_replies, *new_replies], after)
         valid = {key: result for key, result in completed.items() if key not in invalid}
         recorded = [(datetime.fromisoformat(result["time"]) - reboot_at).total_seconds() for result in valid.values()]
         restart_epoch = epoch_seconds(iso(reboot_at, timespec="microseconds"))
@@ -887,6 +898,7 @@ def restart_trial(db, args, tracing, mixed=False):
                   **mixed_metrics}
         write_json(work / "database-before.json", before)
         write_json(work / "new-replies.json", new_replies)
+        write_json(work / "original-replies.json", initial_replies + original_replies)
         write_json(work / "recovery.json", report)
         print(f"restart-{mode}: 原批次终态 {len(valid)}/{len(originals)}", flush=True)
         return report

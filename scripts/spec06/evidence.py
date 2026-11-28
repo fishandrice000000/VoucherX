@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
+from heapq import heappop, heappush
 import json
 import math
 import re
@@ -11,6 +12,8 @@ KEY_VALUE = re.compile(r'(\w+)="([^"]*)"')
 TRACE_ID = re.compile(r"\btrace_id=([0-9a-f]{32})\b")
 ACCEPTED_STATES = {"PENDING", "SUCCEEDED", "FAILED"}
 FAILURE_REASONS = {"USE_WINDOW_ENDED", "ALREADY_CLAIMED", "SOLD_OUT"}
+RECEIPT_STATUSES = {("claim", "POST"): (200, 202), ("claim", "GET"): (200,),
+                    ("redeem", "POST"): (200,), ("redeem", "GET"): (200,)}
 
 
 def write_json(path, value):
@@ -82,7 +85,17 @@ def confirmation_pairs(records, ids):
 def unresolved_claims(replies):
     """标识已发出却未确认受理结果的申请。"""
     return {row["request_id"] for row in replies if row["kind"] == "claim" and row["sent"]
-            and (row["status"] is None or (row.get("body") or {}).get("code") == "OUTCOME_UNKNOWN")}
+            and (row["status"] is None or reply_code(row) == "OUTCOME_UNKNOWN")}
+
+
+def reply_code(reply):
+    """读出可用的错误码，保留无效正文供成功回执核验。"""
+    body = reply.get("body")
+    return body.get("code") if isinstance(body, dict) else None
+
+
+def successful_http(status):
+    return status is not None and 200 <= status < 300
 
 
 def grant_window(snapshot, ids, records, start, end, unresolved=()):
@@ -165,14 +178,19 @@ def inspect_receipts(replies, snapshot):
     """用独立主库快照验证每个客户端成功回执。"""
     errors = {name: count for name, count in snapshot["violations"].items() if count}
     for reply in replies:
-        body = reply.get("body")
-        if reply["kind"] == "claim" and reply.get("status") in (200, 202):
-            request_id = reply["request_id"]
-            error = claim_receipt_error(reply, snapshot["claims"].get(request_id))
+        if not successful_http(reply.get("status")):
+            continue
+        kind, method = reply["kind"], reply.get("method", "POST")
+        original = reply["request_id" if kind == "claim" else "request_no"]
+        if reply["status"] not in RECEIPT_STATUSES.get((kind, method), ()):
+            errors[original] = f"unexpected HTTP {reply['status']} for {method} {kind} receipt"
+            continue
+        if kind == "claim":
+            error = claim_receipt_error(reply, snapshot["claims"].get(original))
             if error:
-                errors[request_id] = error
-        elif reply["kind"] == "redeem" and reply.get("status") == 200:
-            original = reply["request_no"]
+                errors[original] = error
+        elif kind == "redeem":
+            body = reply.get("body")
             stored = snapshot["redemptions"].get(original)
             if (not isinstance(body, dict) or not stored or stored["coupon"] != reply["coupon"]
                     or body.get("couponId") != stored["coupon"] or body.get("requestNo") != original):
@@ -195,7 +213,7 @@ def load_counts(plan, replies):
         "shed_by_generator": dict(Counter(row["kind"] for row in replies if not row["sent"])),
         "timed_out_or_transport_unknown": dict(
             Counter(row["kind"] for row in replies if row["sent"] and row.get("status") is None)),
-        "statuses": dict(Counter(f"{row['kind']}:{row.get('status')}:{(row.get('body') or {}).get('code', '')}"
+        "statuses": dict(Counter(f"{row['kind']}:{row.get('status')}:{reply_code(row) or ''}"
                                  for row in replies)),
     }
 
@@ -237,8 +255,61 @@ def database_work(before, after, sent):
     }
 
 
+def entry_events_match(windows, arrived):
+    """检查每次发送能否各对应一个事件。优先使用最早结束的在途窗口。"""
+    if len(windows) != len(arrived):
+        return False
+    open_until = []
+    pending = iter(windows)
+    window = next(pending, None)
+    for at, _ in arrived:
+        while window is not None and window[0] <= at:
+            heappush(open_until, window[1])
+            window = next(pending, None)
+        if not open_until or heappop(open_until) <= at:
+            return False
+    return True
+
+
+def entry_attribution(attempts, events):
+    """归因首次调用并计数重放。相交的调用共享候选事件，每条证据只对应一次发送。"""
+    if not all(attempt.get("sent_at") and attempt.get("reply_at") for attempt in attempts):
+        return None, 0, False
+    windows = sorted(((epoch_seconds(row["sent_at"]), epoch_seconds(row["reply_at"])) for row in attempts),
+                     key=lambda interval: interval[0])
+    ordered_events = sorted(events, key=lambda event: event[0])
+    first_reason, replays, unknown_first = None, 0, False
+    index = 0
+    while index < len(windows):
+        start, end = windows[index]
+        stop = index + 1
+        while stop < len(windows) and windows[stop][0] < end:
+            end = max(end, windows[stop][1])
+            stop += 1
+        group = windows[index:stop]
+        arrived = [(at, reason) for at, reason in ordered_events if start <= at < end]
+        if entry_events_match(group, arrived):
+            replays += sum(outcome == "REPLAY" for _, outcome in arrived)
+            if index == 0:
+                possible = {outcome for _, outcome in arrived}
+                if len(possible) > 1:
+                    # 固定首个窗口的候选，再检查余下调用是否仍能一一匹配。
+                    possible = {outcome for j, (at, outcome) in enumerate(arrived) if at < group[0][1]
+                                and entry_events_match(group[1:], arrived[:j] + arrived[j + 1:])}
+                if len(possible) == 1:
+                    first_reason = possible.pop()
+                else:
+                    unknown_first = True
+        elif index == 0 and (len(group) > 1 or len(arrived) > 1):
+            unknown_first = True
+        index = stop
+    return first_reason, replays, unknown_first
+
+
 def activity_rejections(replies, records):
     """按归属和首次实际提交去重。逐笔证据缺失的 BUSY 单列为原因未知。"""
+    reasons = {"OVERLOADED": "overload", "BREAKER_OPEN": "breaker", "CONNECTION_FAILED": "connection_failure",
+               "NO_QUOTA_AVAILABLE": "no_quota", "REPLAY": "replay", "NEW_RESERVATION": "new_reservation"}
     outcomes = defaultdict(list)
     for record in records:
         if record["event"] == "claim_entry_outcome" and record.get("verify_only") == "false":
@@ -248,8 +319,6 @@ def activity_rejections(replies, records):
     for row in replies:
         if row["kind"] == "claim":
             requests[(str(row["activity"]), str(row["user"]), row["request_id"])].append(row)
-    reasons = {"OVERLOADED": "overload", "BREAKER_OPEN": "breaker", "CONNECTION_FAILED": "connection_failure",
-               "NO_QUOTA_AVAILABLE": "no_quota", "REPLAY": "replay", "NEW_RESERVATION": "new_reservation"}
     activities = {}
     for key, attempts in requests.items():
         counts = activities.setdefault(key[0], Counter())
@@ -260,27 +329,22 @@ def activity_rejections(replies, records):
             continue
         counts["sent"] += 1
         first = sent[0]
-        code = (first.get("body") or {}).get("code")
+        code = reply_code(first)
         if first["status"] in (200, 202):
             counts["recorded"] += 1
         elif first["status"] is None:
             counts["unknown_transport"] += 1
         by_dispatch = {}
         for row in sent:
-            by_dispatch.setdefault(row.get("sent_at", row.get("start_s")), row)
+            by_dispatch.setdefault((row.get("sent_at"), row.get("start_s")), row)
         unique_attempts = list(by_dispatch.values())
         counts["retry_attempts"] += len(unique_attempts) - 1
-        attempt_reasons = []
-        if first.get("sent_at"):
-            for index, attempt in enumerate(unique_attempts):
-                start = epoch_seconds(attempt["sent_at"])
-                end = epoch_seconds(attempt["reply_at"])
-                if index + 1 < len(unique_attempts):
-                    end = min(end, epoch_seconds(unique_attempts[index + 1]["sent_at"]))
-                attempt_reasons.append(next((reasons[outcome] for at, outcome in sorted(outcomes[key])
-                                             if start <= at < end and outcome in reasons), None))
-        reason = attempt_reasons[0] if attempt_reasons else None
-        counts["replay_attempts"] += attempt_reasons.count("replay")
+        outcome, replays, unknown = entry_attribution(unique_attempts, outcomes[key])
+        reason = reasons.get(outcome)
+        counts["replay_attempts"] += replays
+        if unknown:
+            counts["unknown_attribution"] += 1
+            continue
         if reason != "replay":
             counts["first_new_candidates"] += 1
         if first["status"] is None and not reason:
@@ -296,7 +360,7 @@ def activity_rejections(replies, records):
     return {key: {**counts,
                   "overload_rate": counts["overload"] / counts["first_new_candidates"]
                   if (counts["first_new_candidates"] and not counts["unknown_busy_reason"]
-                      and not counts["unclassified_transport"]) else None}
+                      and not counts["unclassified_transport"] and not counts["unknown_attribution"]) else None}
             for key, counts in activities.items()}
 
 

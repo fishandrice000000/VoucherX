@@ -1,12 +1,15 @@
 """回执核验和逐笔确认配对的确定性检查。"""
 
-from decimal import Decimal
-import unittest
-
 import copy
+from decimal import Decimal
+from threading import Event
+import time
+import unittest
+from unittest.mock import Mock
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, database_work, epoch_seconds,
                       grant_window, inspect_receipts, stable_recovery)
+from run import collect_originals, paired_report
 
 
 class EvidenceTest(unittest.TestCase):
@@ -64,6 +67,7 @@ class EvidenceTest(unittest.TestCase):
             wrong = copy.deepcopy(pending)
             wrong["body"][field] = value
             self.assertIn("a", inspect_receipts([wrong], facts))
+
         claims["a"]["status"] = "CLOSED"
         self.assertIn("a", inspect_receipts([pending], facts))
         self.assertEqual(accepted_ids(facts, {"a"}), set())
@@ -78,6 +82,37 @@ class EvidenceTest(unittest.TestCase):
             wrong = copy.deepcopy(success)
             wrong["body"]["coupon"][field] = 99
             self.assertIn("a", inspect_receipts([wrong], facts))
+
+    def test_every_2xx_is_checked_before_inspecting_the_body(self):
+        snapshot = {"claims": {}, "redemptions": {}, "violations": {}}
+        for kind, method, allowed in (("claim", "POST", {200, 202}), ("claim", "GET", {200}),
+                                      ("redeem", "POST", {200}), ("redeem", "GET", {200})):
+            for status in range(200, 300):
+                with self.subTest(kind=kind, method=method, status=status):
+                    reply = {"kind": kind, "method": method, "status": status,
+                             "request_id": "a", "request_no": "a", "body": None, "coupon": 3}
+                    error = inspect_receipts([reply], snapshot)["a"]
+                    self.assertEqual(error.startswith("unexpected HTTP"), status not in allowed)
+        reply = {"kind": "claim", "status": 201, "request_id": "a",
+                 "body": {"status": "SUCCEEDED", "coupon": None}}
+        round_summary = {"label": "trial", "business_violations": inspect_receipts([reply], snapshot),
+                         "redemption_success_rate": 1, "redemption_p99_ms": 1, "actual_grants_per_second": 1,
+                         "terminal_p99_ms": 1, "java_cpu_percent_single_core": 1, "shed": 0, "drained": True}
+        result = paired_report({"audit": [(round_summary, round_summary)]},
+                               {"grant_rate_min": 1, "redemption_success_min": 1, "redemption_p99_ms_max": 1})
+        self.assertFalse(result["audit"][0]["a_pass"]["business"])
+
+    def test_recovery_polling_keeps_unexpected_success_before_the_terminal_receipt(self):
+        app = Mock()
+        app.request.side_effect = [(204, None), (200, {"requestId": "a", "activityId": 1,
+                                                       "status": "FAILED", "failureReason": "SOLD_OUT"})]
+        completed, polls, replies = collect_originals(app, {"a": 2}, 1, time.monotonic() + 3, Event())
+        self.assertIn("a", completed)
+        self.assertEqual(polls, 2)
+        self.assertEqual([reply["status"] for reply in replies], [204, 200])
+        snapshot = {"claims": {"a": {"activity": 1, "user": 2, "status": "FAILED", "failure_reason": "SOLD_OUT"}},
+                    "violations": {}}
+        self.assertEqual(inspect_receipts(replies, snapshot), {"a": "unexpected HTTP 204 for GET claim receipt"})
 
     def test_grant_window_uses_confirmed_bounds_and_exact_end(self):
         start = epoch_seconds("2026-11-27T19:26:19Z")
@@ -124,6 +159,39 @@ class EvidenceTest(unittest.TestCase):
         historical = activity_rejections(first, [])["1"]
         self.assertIsNone(historical["overload_rate"])
         self.assertEqual(historical["unknown_busy_reason"], 3)
+
+    def test_overlapping_replays_and_mixed_outcomes_use_full_in_flight_windows(self):
+        def stamp(ms):
+            return f"2026-11-28T00:00:00.{ms:03}Z"
+
+        def reply(key, begin, end, status):
+            return {"kind": "claim", "sent": True, "activity": 1, "user": 1, "request_id": key,
+                    "status": status, "body": {"code": "BUSY"} if status == 503 else {},
+                    "start_s": begin / 1000, "sent_at": stamp(begin), "reply_at": stamp(end)}
+
+        def event(key, at, outcome):
+            return {"event": "claim_entry_outcome", "verify_only": "false", "activity_id": "1", "user_id": "1",
+                    "claim_request_id": key, "arrived_at": stamp(at), "outcome": outcome}
+
+        new = reply("new", 100, 300, 503)
+        overlapping = [reply("prior", 100, 500, 200), reply("prior", 200, 450, 200)]
+        overload = event("new", 150, "OVERLOADED")
+        cases = [
+            ("all-replays", [event("prior", 225, "REPLAY"), event("prior", 270, "REPLAY")], 1, 2, 100, 0),
+            ("mixed-ambiguous", [event("prior", 225, "REPLAY"), event("prior", 270, "OVERLOADED")], 1, 1, None, 1),
+            ("mixed-resolved", [event("prior", 150, "NEW_RESERVATION"), event("prior", 270, "REPLAY")], 2, 1, 50, 0),
+            ("incomplete", [event("prior", 225, "REPLAY")], 1, 0, None, 1),
+        ]
+        for name, observed, candidates, replays, percent, unknown in cases:
+            with self.subTest(name=name):
+                actual = activity_rejections([new, *overlapping, overlapping[0].copy()],
+                                             [overload, *observed])["1"]
+                self.assertEqual(actual["sent"], 2)
+                self.assertEqual(actual["first_new_candidates"], candidates)
+                self.assertEqual(actual["overload"], 1)
+                self.assertEqual(actual["replay_attempts"], replays)
+                self.assertEqual(actual["overload_rate"], None if percent is None else percent / 100)
+                self.assertEqual(actual.get("unknown_attribution", 0), unknown)
 
     def test_stable_recovery_needs_an_observed_rise_and_a_fresh_stable_interval(self):
         def sample(at, pending, paused=0, age=0.2):

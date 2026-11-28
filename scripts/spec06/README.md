@@ -43,3 +43,15 @@ Agent 组使用本地日志导出、`always_on` 采样，日志输出量计入�
 ```bash
 python3 scripts/spec06/recount.py tmp/spec06/compare --out tmp/spec06/recount.json
 ```
+
+## TOML 实验配置
+
+[消费并发示例](consumer-compare.toml)用同一 JAR、相同的逻辑负载、库存和数据库连接预算运行两轮。应用日志和 `observed-config.json` 记录 RocketMQ 客户端实际启动时的消费并发。
+
+```bash
+python3 scripts/spec06/run.py --config scripts/spec06/consumer-compare.toml --out tmp/spec06/consumer-compare
+```
+
+`version = 1`。省略 `--config` 时沿用原有 SPEC 06 CLI。配置文件中的 `mode = "spec06"` 沿用稳定性评测预设，可在 `[spec06]` 声明 `suite` 和 `repeat`，并在 `[[rounds]]` 按归档名覆盖选定轮次。 `mode = "capacity"` 从 JAR 内的业务默认起步，只运行文件声明的轮次，可用 `[load]` 选择 `claim`、`redeem` 或 `mixed`。
+
+配置按模式预设、公共配置、轮次覆盖、显式 CLI 依次合并。Spring 完整属性名在 `[app]` 和 `[rounds.app]` 中加引号。可用属性来自 JAR 的配置和脚本补充的连接池、日志和 HTTP 键。服务地址、凭据、主题、消费组及监听端口由评测创建。配置错误在创建输出目录和容器之前报出。每轮 `app-config.json` 保留启动覆盖值与 JAR、依赖来源，顶层 `environment.json` 保存输入摘要和哈希。

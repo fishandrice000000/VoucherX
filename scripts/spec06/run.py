@@ -4,7 +4,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from copy import copy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
@@ -24,6 +23,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 import uuid
+from zipfile import BadZipFile
+
+from config import DELIVERY, LOAD_CLI, SUITES, configure, round_archive
 
 from evidence import (accepted_ids, activity_rejections, confirmation_pairs, database_work, epoch_seconds,
                       events, grant_window, inspect_receipts, load_counts, percentile, reply_code, stable_recovery,
@@ -261,13 +263,15 @@ class Services:
 class Application:
     """使用已打包应用和指定的可选 Agent 执行一轮。"""
 
-    def __init__(self, services, work, options, users, label, *, adaptive=False, auditing=False, shared=False,
-                 tracing=False, deliver=True):
-        self.services, self.work, self.options, self.users = services, work, options, users
+    def __init__(self, services, work, trial, users, label, *, deliver=True, route=None):
+        self.services, self.work, self.options, self.users = services, work, trial.options, users
         self.http_port = port()
         self.management_port = port()
         self.log = work / f"{label}.log"
+        options = trial.options
+        topic, consumer = route or round_route(trial.name)
         self.settings = {
+            **options.app,
             "server.address": "127.0.0.1",
             "server.port": self.http_port,
             "management.server.address": "127.0.0.1",
@@ -276,51 +280,21 @@ class Application:
             "spring.profiles.active": "test",
             "spring.datasource.url": f"jdbc:mysql://127.0.0.1:{services.mysql_port}/voucherx",
             "spring.datasource.username": "voucherx",
-            "spring.datasource.hikari.maximum-pool-size": 12 if shared else 8,
-            "spring.datasource.hikari.pool-name": "voucherx-ordinary",
-            "spring.datasource.hikari.connection-timeout": 1000,
-            "spring.flyway.connect-retries": 2,
-            "voucherx.claim.lock-wait-seconds": 2,
-            "mybatis-plus.configuration.default-statement-timeout": 4,
-            "voucherx.database.ordinary.connect-timeout-millis": 4000,
-            "voucherx.database.ordinary.socket-timeout-millis": 4000,
-            "voucherx.redemption.database.maximum-pool-size": 4,
-            "voucherx.redemption.database.shared": shared,
             "voucherx.claim.redis.uri": f"redis://127.0.0.1:{services.redis_port}",
-            "voucherx.claim.redis.tokens-per-second": options.rate,
-            "voucherx.claim.redis.token-capacity": options.capacity,
-            "voucherx.claim.admission.adaptive": adaptive,
-            "voucherx.claim.admission.sample-delay": "250ms",
-            "voucherx.claim.admission.sample-validity": "2s",
-            "voucherx.claim.admission.protection-limit": 60,
-            "voucherx.claim.admission.warning-limit": 20,
-            "voucherx.claim.admission.resume-limit": 10,
-            "voucherx.claim.admission.minimum-rate": 1,
-            "voucherx.claim.admission.maximum-rate": max(60, options.rate),
-            "voucherx.claim.admission.resume-rate": min(12, options.rate),
-            "voucherx.claim.admission.increase-step": 5,
-            "voucherx.claim.delivery.consumer-concurrency": 4,
-            "voucherx.claim.delivery.connect-delay": "250ms",
-            "voucherx.claim.delivery.nameserver": f"127.0.0.1:{services.namesrv_port}" if deliver else "",
-            "voucherx.claim.delivery.topic": options.topic,
-            "voucherx.claim.delivery.consumer-group": options.consumer,
-            "voucherx.claim.delivery.scan-delay": "250ms",
-            "voucherx.claim.delivery.retry-interval": "1s",
-            "voucherx.claim.first-check-delay": "1s",
-            "voucherx.claim.entry-scan-delay": "300ms",
-            "voucherx.audit.enabled": auditing,
-            "voucherx.audit.scan-delay": "400ms",
-            "logging.level.com.voucherx.audit": "DEBUG",
-            "logging.level.com.voucherx.admission": "DEBUG",
-            "logging.level.com.voucherx.claim.DefaultClaimSubmissionService": "DEBUG",
-            "spring.output.ansi.enabled": "never",
+            DELIVERY + "nameserver": f"127.0.0.1:{services.namesrv_port}" if deliver else "",
+            DELIVERY + "topic": topic,
+            DELIVERY + "consumer-group": consumer,
         }
-        self.metadata = {"app": self.settings, "jvm": ["-Xms256m", "-Xmx512m", "-XX:ActiveProcessorCount=4"],
+        self.metadata = {**round_archive(trial), "app": self.settings,
+                         "jvm": ["-Xms256m", "-Xmx512m", "-XX:ActiveProcessorCount=4"],
                          "otel": {"agent": options.agent.name, "sampler": "always_on", "exporter": "logging"}
-                         if tracing else None}
+                         if trial.tracing else None}
         self.flags = list(self.metadata["jvm"])
-        self.environment = dict(os.environ)
-        if tracing:
+        ignored = ("SPRING_", "VOUCHERX_", "SERVER_", "MANAGEMENT_", "MYBATIS_PLUS_", "LOGGING_", "OTEL_")
+        self.environment = {key: value for key, value in os.environ.items()
+                            if not key.startswith(ignored)
+                            and key not in {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"}}
+        if trial.tracing:
             self.flags.append(f"-javaagent:{options.agent}")
             self.environment.update(OTEL_SERVICE_NAME="voucherx-spec06", OTEL_TRACES_EXPORTER="logging",
                                     OTEL_LOGS_EXPORTER="none", OTEL_METRICS_EXPORTER="none",
@@ -336,7 +310,8 @@ class Application:
     def __enter__(self):
         write_json(self.work / f"{self.log.stem}-config.json", self.metadata)
         with self.log.open("w") as log:
-            self.process = subprocess.Popen(["java", *self.flags, "-jar", str(self.options.jar)],
+            self.process = subprocess.Popen(["java", *self.flags, "-jar", str(self.options.jar),
+                                             "--spring.config.location=classpath:/"],
                                             stdout=log, stderr=subprocess.STDOUT, env=self.environment)
         try:
             def ready():
@@ -452,8 +427,10 @@ def seed_fixtures(db, app, rows, buckets, label):
     count = max(1, sum(row["kind"] == "claim" for row in rows) + sum(row["kind"] == "redeem" for row in rows))
     users = ", ".join(f"({user},'trial-user')" for user in range(1, count + 1))
     db.sql(f"INSERT INTO merchant(id,name) VALUES(1,'trial'); INSERT INTO `user`(id,nickname) VALUES {users};")
-    quantity = max(2 * count, buckets)
-    activities = [app.publish(f"grab-{index}-{label}", quantity, buckets) for index in (1, 2)]
+    fixtures = app.options.fixtures
+    quantity = fixtures["quantity_per_activity"] or max(2 * count, buckets)
+    activities = [app.publish(f"grab-{index}-{label}", quantity, buckets)
+                  for index in range(1, fixtures["activity_count"] + 1)]
     redeem_count = sum(row["kind"] == "redeem" for row in rows)
     if redeem_count:
         redemption = app.publish(f"redemption-{label}", redeem_count, 1)
@@ -546,8 +523,8 @@ def metric_snapshot(app):
     }
     counters["pools"] = {
         pool: {name: app.metric(f"hikaricp.connections.{name}", f"pool:{pool}")
-               for name in ("active", "pending", "acquire", "timeout")}
-        for pool in ("voucherx-ordinary", "voucherx-redemption")
+               for name in ("active", "pending", "acquire", "timeout", "max", "min", "idle")}
+        for pool in (app.settings["spring.datasource.hikari.pool-name"], "voucherx-redemption")
     }
     return counters
 
@@ -604,17 +581,22 @@ def verify_uncertain(app, replies):
     return checked
 
 
-def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
+def round_route(label):
+    suffix = label.replace("-", "_")
+    return f"VoucherX_S06_{suffix}", f"vx06_{suffix}"
+
+
+def run_round(db, trial):
+    label, args = trial.name, trial.options
     print(f"开始 {label}", flush=True)
     work = db.out / label
     work.mkdir()
-    args.topic = f"VoucherX_S06_{label.replace('-', '_')}"
-    args.consumer = f"vx06_{label.replace('-', '_')}"
-    db.initialize_broker(args.topic, args.consumer)
-    buckets = flags.pop("buckets", args.buckets)
-    template, duration = planned_rows(args, [1, 2], kind, buckets, suite)
+    db.initialize_broker(*round_route(label))
+    buckets = args.buckets
+    activity_ids = list(range(1, args.fixtures["activity_count"] + 1))
+    template, duration = planned_rows(args, activity_ids, trial.kind, buckets, trial.suite)
     claim_ids = sum(row["kind"] == "claim" for row in template)
-    with Application(db, work, args, claim_ids, "app", **flags) as app:
+    with Application(db, work, trial, claim_ids, "app") as app:
         db.reset_data()
         activities = seed_fixtures(db, app, template, buckets, label)
         for row in template:
@@ -628,10 +610,22 @@ def run_round(db, args, label, kind="mixed", suite="ordinary", **flags):
         write_json(work / "plan.json", {"at": plan_time, "seconds": duration, "rows": template,
                                        "token_ledger_before": token_state.stdout.splitlines()})
         before_metrics = metric_snapshot(app)
+        if args.mode == "capacity":
+            expected_consumers = str(args.effective_app[DELIVERY + "consumer-concurrency"])
+            def consumer_started():
+                return next((event for event in events(app.log) if event["event"] == "grant_consumer_started"
+                             and event.get("consumer_concurrency") == expected_consumers), None)
+
+            consumer = eventually(consumer_started, 20)
+            write_json(work / "observed-config.json", {
+                "grant_consumer": consumer,
+                "initial_token_rate": app.gauge("voucherx.admission.rate"),
+                "pools": before_metrics["pools"],
+            })
         mysql_before = db.database_counters()
         cpu_before = {"java": cpu_seconds(app.process.pid), "mysql": cpu_seconds(db.mysql_pid)}
         faults = []
-        during = None if suite != "admission" else lambda starting: stage_locks(db, activities, args.seconds,
+        during = None if trial.suite != "admission" else lambda starting: stage_locks(db, activities, args.seconds,
                                                                                  starting, faults)
         replies, samples, at_end = run_load(args, app, template, duration, during)
         mysql_after = db.database_counters()
@@ -788,23 +782,18 @@ def restart_mixed(db, args, app, originals, activity, rows, starting_at, deadlin
     }
 
 
-def restart_trial(db, args, tracing, mixed=False):
-    mode = "mixed" if mixed else ("on" if tracing else "off")
-    work = db.out / f"restart-{mode}"
+def restart_trial(db, trial):
+    args = trial.options
+    mixed = trial.name == "restart-mixed"
+    work = db.out / trial.name
     work.mkdir()
-    args.topic, args.consumer = f"VoucherX_S06_restart_{mode}", f"vx06_restart_{mode}"
-    db.initialize_broker(args.topic, args.consumer)
-    args = copy(args)
+    db.initialize_broker(*round_route(trial.name))
     amount = 12 if mixed else 4
-    if mixed:
-        args.seconds = 8
-        args.claim_rate = min(args.claim_rate, 24)
-        args.redemption_rate = min(args.redemption_rate, 12)
-    rows, _ = planned_rows(args, [1, 2], "mixed", 2, "ordinary") if mixed else ([], 0)
+    rows, _ = planned_rows(args, [1, 2], "mixed", args.buckets, "ordinary") if mixed else ([], 0)
     new_count = sum(row["kind"] == "claim" for row in rows)
-    with Application(db, work, args, amount + new_count, "before", deliver=False, tracing=tracing) as first:
+    with Application(db, work, trial, amount + new_count, "before", deliver=False) as first:
         db.reset_data()
-        activities = seed_fixtures(db, first, [{"kind": "claim"}] * amount + rows, 2, f"restart-{mode}")
+        activities = seed_fixtures(db, first, [{"kind": "claim"}] * amount + rows, args.buckets, trial.name)
         first.await_entry(activities)
         for row in rows:
             if row["kind"] == "claim":
@@ -831,7 +820,7 @@ def restart_trial(db, args, tracing, mixed=False):
             db.sql("UPDATE claim_request SET next_retry_at=UNIX_TIMESTAMP()+3600 WHERE status='PENDING'")
         if any(event["event"] == "claim_message_sent" for event in events(first.log)):
             raise RuntimeError("停机同步点已经发生首投")
-        if tracing:
+        if trial.tracing:
             time.sleep(0.4)
         first.stop(immediate=True)
     before = db.snapshot()
@@ -840,7 +829,7 @@ def restart_trial(db, args, tracing, mixed=False):
         raise RuntimeError("停机同步点没有固定预期的 PENDING 集合")
     reboot_at = datetime.now(timezone.utc)
     deadline = time.monotonic() + args.drain_timeout
-    with Application(db, work, args, amount + new_count, "after", tracing=tracing) as restarted:
+    with Application(db, work, trial, amount + new_count, "after") as restarted:
         stopped = threading.Event()
         if mixed:
             completed, polls, original_replies, new_replies, mixed_metrics = restart_mixed(
@@ -900,18 +889,18 @@ def restart_trial(db, args, tracing, mixed=False):
         write_json(work / "new-replies.json", new_replies)
         write_json(work / "original-replies.json", initial_replies + original_replies)
         write_json(work / "recovery.json", report)
-        print(f"restart-{mode}: 原批次终态 {len(valid)}/{len(originals)}", flush=True)
+        print(f"{trial.name}: 原批次终态 {len(valid)}/{len(originals)}", flush=True)
         return report
 
 
-def audit_trial(db, args):
-    work = db.out / "audit-differences"
+def audit_trial(db, trial):
+    work = db.out / trial.name
     work.mkdir()
-    args.topic, args.consumer = "VoucherX_S06_audit_diff", "vx06_audit_diff"
-    db.initialize_broker(args.topic, args.consumer)
-    with Application(db, work, args, 1, "app", auditing=True) as app:
+    route = round_route("audit_diff")
+    db.initialize_broker(*route)
+    with Application(db, work, trial, 1, "app", route=route) as app:
         db.reset_data()
-        stock_id, missing_id = seed_fixtures(db, app, [{"kind": "claim"}], 1, "audit-diff")
+        stock_id, missing_id = seed_fixtures(db, app, [{"kind": "claim"}], trial.options.buckets, "audit-diff")
         app.await_entry([stock_id, missing_id])
         eventually(lambda: {str(stock_id), str(missing_id)} <= {
             row.get("activity_id") for row in events(app.log) if row["event"] == "audit_complete"}, 8)
@@ -983,43 +972,21 @@ def paired_report(round_pairs, thresholds):
     return results
 
 
-def arguments():
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
+    parser.add_argument("--config", type=Path, help="TOML v1。spec06 沿用评测预设，capacity 从 JAR 业务默认起步")
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--jar", default=ROOT / "target/voucherx-0.1.0-SNAPSHOT.jar", type=Path)
+    parser.add_argument("--jar", type=Path)
     parser.add_argument("--agent", type=Path)
-    parser.add_argument("--suite", action="append",
-                        choices=("admission", "audit", "otel", "isolation", "buckets", "restart"),
-                        help="可多次指定；省略时运行可用的全部场景")
-    parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--seconds", type=int, default=3, help="每个阶段的持续秒数")
-    parser.add_argument("--claim-rate", type=int, default=24)
-    parser.add_argument("--burst-rate", type=int, default=75)
-    parser.add_argument("--redemption-rate", type=int, default=12)
-    parser.add_argument("--rate", type=int, default=30, help="Redis 初始速率")
-    parser.add_argument("--capacity", type=int, default=12)
-    parser.add_argument("--buckets", type=int, default=4)
-    parser.add_argument("--concurrency", type=int, default=64)
-    parser.add_argument("--seed", type=int, default=20261128)
-    parser.add_argument("--request-timeout", type=int, default=4)
-    parser.add_argument("--drain-timeout", type=int, default=20)
-    args = parser.parse_args()
-    if min(args.seconds, args.repeat, args.claim_rate, args.burst_rate, args.redemption_rate, args.rate,
-           args.capacity, args.buckets, args.concurrency, args.request_timeout, args.drain_timeout) <= 0:
-        parser.error("时间、速率、重复次数和并发参数必须为正")
-    if args.buckets > 256 or args.seconds * (args.claim_rate + args.burst_rate) * 2 > 1000:
-        parser.error("单机夹具最多 256 个桶和 1000 个新用户，请减少持续时间或速率")
-    args.out, args.jar = args.out.resolve(), args.jar.resolve()
-    args.agent = args.agent.resolve() if args.agent else None
-    if not args.jar.is_file() or (args.agent and not args.agent.is_file()):
-        parser.error("先构建应用并检查传入的 Agent 文件")
-    if not args.suite:
-        args.suite = ["admission", "audit", "isolation", "buckets", "restart"]
-        if args.agent:
-            args.suite.append("otel")
-    if "otel" in args.suite and not args.agent:
-        parser.error("运行 OTel 对照需要 --agent")
-    return args
+    parser.add_argument("--suite", action="append", choices=SUITES,
+                        help="spec06 可多次指定。省略时运行可用的全部场景")
+    for flag in ("repeat", "seconds", "claim-rate", "burst-rate", "redemption-rate", "rate", "capacity",
+                 "buckets", "concurrency", "seed", "request-timeout", "drain-timeout"):
+        parser.add_argument("--" + flag, type=int)
+    try:
+        return configure(vars(parser.parse_args(argv)), ROOT)
+    except (ValueError, OSError, BadZipFile, KeyError) as error:
+        parser.error(str(error))
 
 
 def summarize_pairs(pairs, thresholds):
@@ -1038,11 +1005,65 @@ def summarize_pairs(pairs, thresholds):
     return {"comparisons": comparison, "groups": summaries}
 
 
+def run_capacity(db, options):
+    rounds = [run_round(db, trial) for trial in options.rounds.values()]
+    result = {"mode": "capacity", "rounds": rounds, "baseline": [], "comparisons": {}, "thresholds": {}}
+    write_json(options.out / "summary.json", result)
+    if any(result["business_violations"] or result["shed"] or not result["drained"] for result in rounds):
+        raise RuntimeError("容量轮存在业务违规、漏发或未排清，详见逐轮证据")
+
+
+def run_spec06(db, options):
+    by_name = options.rounds
+    redeem = run_round(db, by_name["baseline-redemption"])
+    grant = run_round(db, by_name["baseline-grant"])
+    thresholds = {"defined_at": iso(), "redemption_success_min": 0.99,
+                  "redemption_p99_ms_max": max(50, 2 * (redeem["redemption_p99_ms"] or 0)),
+                  "grant_rate_min": min(grant["actual_grants_per_second"], by_name["baseline-grant"].options.claim_rate) * 0.7,
+                  "audit_grant_drop_pct_max": 10, "audit_redemption_p99_increase_pct_max": 25,
+                  "audit_detection_seconds_max": 3}
+    write_json(options.out / "thresholds.json", thresholds)
+    if any(row["business_violations"] or row["shed"] or not row["drained"] for row in (redeem, grant)):
+        raise RuntimeError("基线存在业务违规、漏发或未排清，请先核查基础回执与末态")
+    results = {}
+    pairs = {}
+    for name, trial in list(by_name.items())[2:]:
+        if name == "audit-differences":
+            audit_trial(db, trial)
+        elif name.startswith("restart-"):
+            results[name] = restart_trial(db, trial)
+        else:
+            results[name] = run_round(db, trial)
+            pairs = {key: [(results[left], results[right]) for left, right in names
+                           if left in results and right in results]
+                     for key, names in options.pairs.items()}
+            pairs = {key: rounds for key, rounds in pairs.items() if rounds}
+            write_json(options.out / "comparison.json", paired_report(pairs, thresholds))
+    if not pairs:
+        write_json(options.out / "comparison.json", {})
+    if "restart" in options.suite:
+        recoveries = [result for name, result in results.items() if name.startswith("restart-")]
+        mixed = results["restart-mixed"]
+        if (any(result["remaining"] or result["receipt_errors"] for result in recoveries)
+                or mixed["global_pending_recovered_s"] is None or not mixed["new_accepted_between_original_terminals"]
+                or not mixed["redemption_success"] or not mixed["redemption_calls_between_original_terminals"]):
+            raise RuntimeError("重启试验未观察到完整的原批终态与混合负载恢复证据")
+    write_json(options.out / "summary.json", {**summarize_pairs(pairs, thresholds),
+                                             "baseline": [redeem, grant], "thresholds": thresholds})
+
+
 def main():
     args = arguments()
     args.out.mkdir(parents=True, exist_ok=False)
+    first = next(iter(args.rounds.values())).options
     write_json(args.out / "environment.json", {
-        "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+        "arguments": {"out": str(args.out), "jar": str(args.jar), "agent": str(args.agent) if args.agent else None,
+                      "suite": args.suite, "repeat": args.repeat, "buckets": first.buckets,
+                      "rate": first.rate, "capacity": first.capacity,
+                      **{arg: getattr(first, arg) for arg in LOAD_CLI.values()}},
+        "mode": args.mode, "config": str(args.config) if args.config else None,
+        "config_sha256": args.config_sha256, "explicit_cli": args.cli,
+        "rounds": {name: round_archive(trial) for name, trial in args.rounds.items()},
         "commit": command("git", "rev-parse", "HEAD").stdout.strip(),
         "worktree_dirty": bool(command("git", "status", "--porcelain").stdout),
         "jar_sha256": hashlib.file_digest(args.jar.open("rb"), "sha256").hexdigest(),
@@ -1055,50 +1076,10 @@ def main():
         images = {name: db.docker("image", "inspect", "-f", "{{.Id}} {{json .RepoDigests}}", name).stdout.strip()
                   for name in (MYSQL, REDIS, MQ)}
         write_json(args.out / "images.json", images)
-        redeem = run_round(db, args, "baseline-redemption", kind="redeem")
-        grant = run_round(db, args, "baseline-grant", kind="claim")
-        thresholds = {"defined_at": iso(), "redemption_success_min": 0.99,
-                      "redemption_p99_ms_max": max(50, 2 * (redeem["redemption_p99_ms"] or 0)),
-                      "grant_rate_min": min(grant["actual_grants_per_second"], args.claim_rate) * 0.7,
-                      "audit_grant_drop_pct_max": 10, "audit_redemption_p99_increase_pct_max": 25,
-                      "audit_detection_seconds_max": 3}
-        write_json(args.out / "thresholds.json", thresholds)
-        if any(baseline["business_violations"] or baseline["shed"] or not baseline["drained"]
-               for baseline in (redeem, grant)):
-            raise RuntimeError("基线存在业务违规、漏发或未排清，请先核查基础回执与末态")
-        groups = {
-            "admission": (("fixed", {}), ("aimd", {"adaptive": True})),
-            "audit": (("off", {}), ("on", {"auditing": True})),
-            "otel": (("off", {}), ("on", {"tracing": True})),
-            "isolation": (("shared", {"shared": True}), ("dedicated", {})),
-            "buckets": (("one", {"buckets": 1}), ("multi", {"buckets": args.buckets})),
-        }
-        pairs = {}
-        for suite in args.suite:
-            if suite not in groups:
-                continue
-            pairs[suite] = []
-            for repeat in range(1, args.repeat + 1):
-                first, second = groups[suite] if repeat % 2 else tuple(reversed(groups[suite]))
-                measures = {}
-                for name, flags in (first, second):
-                    measures[name] = run_round(db, args, f"{suite}-{name}-{repeat}", suite=suite, **flags)
-                left, right = groups[suite]
-                pairs[suite].append((measures[left[0]], measures[right[0]]))
-                write_json(args.out / "comparison.json", paired_report(pairs, thresholds))
-        if "audit" in args.suite:
-            audit_trial(db, args)
-        if "restart" in args.suite:
-            recoveries = [restart_trial(db, args, tracing=False)]
-            if args.agent:
-                recoveries.append(restart_trial(db, args, tracing=True))
-            mixed = restart_trial(db, args, tracing=False, mixed=True)
-            if (any(result["remaining"] or result["receipt_errors"] for result in [*recoveries, mixed])
-                    or mixed["global_pending_recovered_s"] is None or not mixed["new_accepted_between_original_terminals"]
-                    or not mixed["redemption_success"] or not mixed["redemption_calls_between_original_terminals"]):
-                raise RuntimeError("重启试验未观察到完整的原批终态与混合负载恢复证据")
-        write_json(args.out / "summary.json", {**summarize_pairs(pairs, thresholds),
-                                                "baseline": [redeem, grant], "thresholds": thresholds})
+        if args.mode == "capacity":
+            run_capacity(db, args)
+        else:
+            run_spec06(db, args)
 
 
 if __name__ == "__main__":

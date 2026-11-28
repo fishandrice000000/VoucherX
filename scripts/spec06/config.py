@@ -1,0 +1,424 @@
+"""在创建评测资源前解析 TOML、CLI 和各场景的应用启动配置。"""
+
+from argparse import Namespace
+from dataclasses import dataclass
+import hashlib
+import math
+from pathlib import Path
+import re
+import tomllib
+from zipfile import ZipFile
+
+RATE = "voucherx.claim.redis.tokens-per-second"
+CAPACITY = "voucherx.claim.redis.token-capacity"
+ADMISSION = "voucherx.claim.admission."
+DELIVERY = "voucherx.claim.delivery."
+REDEMPTION = "voucherx.redemption.database."
+POOL = "spring.datasource.hikari."
+SHARED = REDEMPTION + "shared"
+ORDINARY_MAX = POOL + "maximum-pool-size"
+SUITES = ("admission", "audit", "isolation", "buckets", "restart", "otel")
+LOAD_DEFAULTS = {
+    "seconds": 3, "claim_rate": 24, "burst_rate": 75, "redemption_rate": 12,
+    "concurrency": 64, "seed": 20261128, "request_timeout_seconds": 4, "drain_timeout_seconds": 20,
+}
+LOAD_CLI = {key: key for key in LOAD_DEFAULTS}
+LOAD_CLI.update(request_timeout_seconds="request_timeout", drain_timeout_seconds="drain_timeout")
+FIXTURE_DEFAULTS = {"activity_count": 2, "buckets": 4, "quantity_per_activity": None, "max_users": 1000}
+SPEC_APP = {
+    ORDINARY_MAX: 8,
+    POOL + "connection-timeout": 1000,
+    "spring.flyway.connect-retries": 2,
+    "voucherx.claim.lock-wait-seconds": 2,
+    "mybatis-plus.configuration.default-statement-timeout": 4,
+    "voucherx.database.ordinary.connect-timeout-millis": 4000,
+    "voucherx.database.ordinary.socket-timeout-millis": 4000,
+    REDEMPTION + "maximum-pool-size": 4,
+    SHARED: False,
+    RATE: 30,
+    CAPACITY: 12,
+    ADMISSION + "adaptive": False,
+    ADMISSION + "sample-delay": "250ms",
+    ADMISSION + "sample-validity": "2s",
+    ADMISSION + "protection-limit": 60,
+    ADMISSION + "warning-limit": 20,
+    ADMISSION + "resume-limit": 10,
+    ADMISSION + "minimum-rate": 1,
+    ADMISSION + "increase-step": 5,
+    DELIVERY + "consumer-concurrency": 4,
+    DELIVERY + "connect-delay": "250ms",
+    DELIVERY + "scan-delay": "250ms",
+    DELIVERY + "retry-interval": "1s",
+    "voucherx.claim.first-check-delay": "1s",
+    "voucherx.claim.entry-scan-delay": "300ms",
+    "voucherx.audit.enabled": False,
+    "voucherx.audit.scan-delay": "400ms",
+    "logging.level.com.voucherx.audit": "DEBUG",
+    "logging.level.com.voucherx.admission": "DEBUG",
+}
+EVIDENCE_APP = {
+    POOL + "pool-name": "voucherx-ordinary",
+    "logging.level.com.voucherx.claim.DefaultClaimSubmissionService": "DEBUG",
+    "spring.output.ansi.enabled": "never",
+}
+MANAGED = {
+    "server.address", "server.port", "management.server.address", "management.server.port",
+    "management.endpoints.web.exposure.include", "spring.profiles.active",
+    "spring.datasource.url", "spring.datasource.username", "spring.datasource.password",
+    "voucherx.claim.redis.uri", DELIVERY + "nameserver", DELIVERY + "topic", DELIVERY + "consumer-group",
+    "voucherx.dev-auth.credentials", POOL + "connection-init-sql",
+}
+EXTRA_APP = {
+    ORDINARY_MAX: 10,
+    POOL + "minimum-idle": 0,
+    POOL + "pool-name": "voucherx-ordinary",
+    POOL + "idle-timeout": 600000,
+    POOL + "keepalive-time": 120000,
+    POOL + "max-lifetime": 1800000,
+    "spring.flyway.connect-retries": 0,
+    "spring.output.ansi.enabled": "never",
+    "logging.level.root": "INFO",
+    "logging.level.com.voucherx.audit": "INFO",
+    "logging.level.com.voucherx.admission": "INFO",
+    "logging.level.com.voucherx.claim.DefaultClaimSubmissionService": "INFO",
+    "server.tomcat.threads.max": 200,
+    "server.tomcat.threads.min-spare": 10,
+    "server.tomcat.threads.max-queue-capacity": 2147483647,
+    "server.tomcat.accept-count": 100,
+    "server.tomcat.max-connections": 8192,
+    "server.tomcat.max-keep-alive-requests": 100,
+    "server.tomcat.connection-timeout": "60s",
+    "server.tomcat.keep-alive-timeout": "60s",
+    "spring.threads.virtual.enabled": False,
+}
+FIXED_JAR_KEYS = {"mybatis-plus.type-handlers-package"}
+DURATION = re.compile(r"([0-9]+)(ns|us|ms|s|m|h|d)")
+DURATION_SCALE = {"ns": 1e-9, "us": 1e-6, "ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+ROUND_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
+LOG_LEVELS = {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL", "OFF"}
+
+
+@dataclass(frozen=True)
+class Round:
+    name: str
+    options: Namespace
+    kind: str = "mixed"
+    suite: str = "ordinary"
+    tracing: bool = False
+    shared: bool | None = None
+    adaptive: bool | None = None
+    auditing: bool | None = None
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def table(value, fields, source):
+    require(isinstance(value, dict), f"{source} 必须是 TOML 表")
+    unknown = value.keys() - fields
+    require(not unknown, f"{source} 含未知字段 {', '.join(sorted(unknown))}")
+    return value
+
+
+def parse_document(path):
+    if path is None:
+        return {}, None
+    raw = path.read_bytes()
+    doc = table(tomllib.loads(raw.decode()), {
+        "version", "mode", "load", "fixtures", "app", "spec06", "rounds",
+    }, str(path))
+    require(type(doc.get("version")) is int and doc["version"] == 1, "version 必须为整数 1")
+    require(doc.get("mode") in ("spec06", "capacity"), "mode 必须为 spec06 或 capacity")
+    return doc, hashlib.sha256(raw).hexdigest()
+
+
+def jar_properties(path):
+    with ZipFile(path) as jar:
+        properties = jar.read("BOOT-INF/classes/application.properties").decode()
+    return dict(line.split("=", 1) for raw in properties.splitlines()
+                if (line := raw.strip()) and not line.startswith("#"))
+
+
+def scalar_default(value):
+    if value in ("true", "false"):
+        return value == "true"
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    if re.fullmatch(r"-?\d+\.\d+", value):
+        return float(value)
+    return value
+
+
+def duration_seconds(value):
+    match = DURATION.fullmatch(value) if isinstance(value, str) else None
+    require(match is not None and len(match[1]) <= 12, "时长须带单位，如 250ms、2s 或 10m")
+    return int(match[1]) * DURATION_SCALE[match[2]]
+
+
+def app_values(value, defaults, source):
+    require(isinstance(value, dict), f"{source} 必须是 TOML 表，Spring 键名需要加引号")
+    for key, setting in value.items():
+        name = f'{source}."{key}"'
+        require(key not in MANAGED, f"{name} 由评测脚本管理")
+        require(key in defaults and key not in FIXED_JAR_KEYS, f"{name} 不是支持的应用参数")
+        default = defaults[key]
+        if type(default) is bool:
+            require(type(setting) is bool, f"{name} 必须为布尔值")
+        elif type(default) is int:
+            minimum = -1 if key.endswith(("initialization-fail-timeout", "max-keep-alive-requests")) else 1
+            if key.endswith(("minimum-idle", "idle-timeout", "keepalive-time", "max-lifetime",
+                             "connect-retries", "resume-limit")):
+                minimum = 0
+            ceiling = 2**63 - 1 if key.startswith(POOL) else 2**31 - 1
+            require(type(setting) is int and minimum <= setting <= ceiling, f"{name} 须为 {minimum} 至 {ceiling} 的整数")
+        elif type(default) is float:
+            require(type(setting) in (int, float) and 0 < setting < 1, f"{name} 须在 0 与 1 之间")
+        elif DURATION.fullmatch(default):
+            try:
+                seconds = duration_seconds(setting)
+                require(seconds > 0, "时长须大于零")
+            except ValueError as error:
+                raise ValueError(f"{name} {error}") from error
+        else:
+            require(isinstance(setting, str) and setting.strip(), f"{name} 必须为非空字符串")
+            if key.startswith("logging.level."):
+                require(setting.upper() in LOG_LEVELS, f"{name} 日志级别无效")
+            if key == "spring.output.ansi.enabled":
+                require(setting in ("detect", "always", "never"), f"{name} 须为 detect、always 或 never")
+    return dict(value)
+
+
+def unique_app(layer, data, defaults, source):
+    app = app_values(data.get("app", {}), defaults, source + ".app")
+    load = table(data.get("load", {}), set(LOAD_DEFAULTS) | {"kind", "rate", "capacity"}, source + ".load")
+    for alias, key in (("rate", RATE), ("capacity", CAPACITY)):
+        if alias in load:
+            value = app_values({key: load[alias]}, defaults, f"{source}.load.{alias}")[key]
+            require(key not in app or app[key] == value,
+                    f'{source}.load.{alias} 与 {source}.app."{key}" 冲突')
+            app[key] = value
+    layer.update(app)
+    return load
+
+
+def round_tables(doc):
+    values = doc.get("rounds", [])
+    require(isinstance(values, list), "rounds 须使用 [[rounds]]")
+    rounds = {}
+    for entry in values:
+        table(entry, {"name", "load", "fixtures", "app"}, "rounds")
+        name = entry.get("name")
+        require(isinstance(name, str) and ROUND_NAME.fullmatch(name), "轮名须为 1–48 个字母、数字、下划线或连字符")
+        collision = name.replace("-", "_").lower()
+        require(all(seen.replace("-", "_").lower() != collision for seen in rounds), f"重复轮名或 MQ 名称冲突 {name}")
+        require(name not in {"broker", "mysql", "redis", "images", "summary", "comparison", "environment",
+                             "thresholds", "plan"}, f"轮名 {name} 与归档保留名冲突")
+        rounds[name] = entry
+    return rounds
+
+
+def resolve_load(mode, layers, cli, kind, source):
+    load = dict(LOAD_DEFAULTS)
+    for entry in layers:
+        load.update({key: value for key, value in entry.items() if key in LOAD_DEFAULTS})
+        if "kind" in entry:
+            require(mode == "capacity", f"{source} 的 spec06 场景决定 load.kind")
+            kind = entry["kind"]
+    load.update({key: cli[arg] for key, arg in LOAD_CLI.items() if arg in cli})
+    for key, value in load.items():
+        if key in {"request_timeout_seconds", "drain_timeout_seconds"}:
+            require(type(value) in (int, float) and math.isfinite(value) and value > 0,
+                    f"{source}.load.{key} 须为正数，单位秒")
+        elif key == "seed":
+            require(type(value) is int, f"{source}.load.seed 须为整数")
+        else:
+            require(type(value) is int and value > 0, f"{source}.load.{key} 须为正整数")
+    require(kind in ("claim", "redeem", "mixed"), f"{source}.load.kind 须为 claim、redeem 或 mixed")
+    return load, kind
+
+
+def resolve_fixtures(mode, layers, cli, forced, source):
+    fixtures = dict(FIXTURE_DEFAULTS)
+    for entry in layers:
+        table(entry, set(FIXTURE_DEFAULTS), source + ".fixtures")
+        if mode == "spec06":
+            require(set(entry) <= {"buckets"}, f"{source} 的 spec06 保留原有夹具，仅开放 fixtures.buckets")
+        fixtures.update(entry)
+    if "buckets" in cli:
+        fixtures["buckets"] = cli["buckets"]
+    if forced is not None:
+        fixtures["buckets"] = forced
+    for key, value in fixtures.items():
+        if key == "quantity_per_activity" and value is None:
+            continue
+        require(type(value) is int and value > 0, f"{source}.fixtures.{key} 须为正整数")
+    require(fixtures["buckets"] <= 256, f"{source}.fixtures.buckets 不得超过 256")
+    qty = fixtures["quantity_per_activity"]
+    require(qty is None or fixtures["buckets"] <= qty <= 2**63 - 1,
+            f"{source}.fixtures.quantity_per_activity 须不小于桶数，且在 Java long 范围内")
+    return fixtures
+
+
+def validate_app(settings, source):
+    s = settings
+    def need(condition, explanation):
+        require(condition, f"{source}.app {explanation}")
+
+    for key in (POOL + "connection-timeout", POOL + "validation-timeout"):
+        need(s[key] >= 250, f"{key} 须至少为 250ms")
+    need(s.get(POOL + "minimum-idle", 0) <= s[ORDINARY_MAX], "普通池 minimum-idle 超过 maximum-pool-size")
+    need(duration_seconds(s[REDEMPTION + "connection-timeout"]) >= 0.25, "核销池 connection-timeout 须至少为 250ms")
+    need(s.get(REDEMPTION + "minimum-idle", 0) <= s[REDEMPTION + "maximum-pool-size"],
+         "核销池 minimum-idle 超过 maximum-pool-size")
+    for key in ("voucherx.claim.lock-wait-seconds", REDEMPTION + "lock-wait-seconds"):
+        need(s[key] <= 1073741824, f"{key} 超过 MySQL 行锁等待上限")
+    need(s[REDEMPTION + "database-timeout-seconds"] <= (2**31 - 1) // 1000, "核销数据库时限过大")
+    need(s[ADMISSION + "resume-limit"] < s[ADMISSION + "warning-limit"] < s[ADMISSION + "protection-limit"],
+         "须满足 resume-limit < warning-limit < protection-limit")
+    delay = duration_seconds(s[ADMISSION + "sample-delay"])
+    need(0.001 <= delay < duration_seconds(s[ADMISSION + "sample-validity"]), "采样间隔须至少 1ms 且小于样本有效期")
+    minimum, maximum = s[ADMISSION + "minimum-rate"], s[ADMISSION + "maximum-rate"]
+    need(minimum <= s[ADMISSION + "resume-rate"] <= maximum and s[ADMISSION + "increase-step"] <= maximum,
+         "AIMD 恢复速率须在上下限内，增加步长不得超过最大速率")
+    need(0.001 <= duration_seconds(s["voucherx.claim.redis.inspection-delay"]) <= 86400,
+         "Redis 预占巡检延迟须在 1ms 至 1 天之间")
+    for prefix in ("voucherx.claim.redis.", DELIVERY):
+        need(s[prefix + "breaker-failure-percent"] <= 100, f"{prefix}breaker-failure-percent 须在 1–100")
+    for key in ("voucherx.claim.redis.timeout", DELIVERY + "send-timeout"):
+        need(duration_seconds(s[key]) >= 0.001, f"{key} 须至少为 1ms")
+    need(duration_seconds(s["voucherx.claim.zero-quota-sustained"])
+         < duration_seconds(s["voucherx.claim.zero-quota-quiet-period"]), "零配额持续期须小于静默期")
+
+
+def specs(suites, repeat, agent):
+    rounds = [("baseline-redemption", {"kind": "redeem"}), ("baseline-grant", {"kind": "claim"})]
+    variants = {
+        "admission": (("fixed", {"adaptive": False}), ("aimd", {"adaptive": True})),
+        "audit": (("off", {"auditing": False}), ("on", {"auditing": True})),
+        "otel": (("off", {}), ("on", {"tracing": True})),
+        "isolation": (("shared", {"shared": True}), ("dedicated", {"shared": False})),
+        "buckets": (("one", {"forced_buckets": 1}), ("multi", {})),
+    }
+    pairs = {}
+    for suite in suites:
+        if suite not in variants:
+            continue
+        pairs[suite] = []
+        for index in range(1, repeat + 1):
+            group = [(f"{suite}-{role}-{index}", {"suite": suite, **flags}) for role, flags in variants[suite]]
+            pairs[suite].append(tuple(name for name, _ in group))
+            rounds.extend(group if index % 2 else reversed(group))
+    if "audit" in suites:
+        rounds.append(("audit-differences", {"auditing": True, "forced_buckets": 1}))
+    if "restart" in suites:
+        rounds.append(("restart-off", {"forced_buckets": 2}))
+        if agent:
+            rounds.append(("restart-on", {"tracing": True, "forced_buckets": 2}))
+        rounds.append(("restart-mixed", {"forced_buckets": 2}))
+    return rounds, pairs
+
+
+def configure(cli, root):
+    doc, digest = parse_document(cli.get("config"))
+    mode = doc.get("mode", "spec06")
+    jar = cli.get("jar", root / "target/voucherx-0.1.0-SNAPSHOT.jar").resolve()
+    agent = cli.get("agent")
+    agent = agent.resolve() if agent else None
+    require(jar.is_file() and (agent is None or agent.is_file()), "先构建应用并检查传入的 Agent 文件")
+    bundled = {key: scalar_default(value) for key, value in jar_properties(jar).items()}
+    defaults = {**EXTRA_APP, **bundled}
+    common_app = {}
+    common_load = unique_app(common_app, doc, defaults, "公共配置")
+    common_fixtures = doc.get("fixtures", {})
+    definitions = round_tables(doc)
+    special = table(doc.get("spec06", {}), {"suite", "repeat"}, "spec06")
+    repeat = cli.get("repeat", special.get("repeat", 3))
+    suites = cli.get("suite", special.get("suite", list(SUITES if agent else SUITES[:-1])))
+    if mode == "capacity":
+        require(not special and not ({"suite", "repeat"} & cli.keys()), "capacity 使用 rounds 声明实验轮次")
+        require(definitions, "capacity 至少需要一个 [[rounds]]")
+        schedule, pairs = [(name, {}) for name in definitions], {}
+        suites = []
+    else:
+        require(isinstance(suites, list) and suites and all(item in SUITES for item in suites)
+                and len(set(suites)) == len(suites), "spec06.suite 须为有效且不重复的场景数组")
+        require(type(repeat) is int and repeat > 0, "spec06.repeat 须为正整数")
+        require("otel" not in suites or agent, "运行 OTel 对照需要 --agent")
+        schedule, pairs = specs(suites, repeat, agent)
+        require(definitions.keys() <= {name for name, _ in schedule}, "rounds 包含本次未启用的 SPEC 06 轮次")
+    cli_app = app_values({key: cli[arg] for arg, key in (("rate", RATE), ("capacity", CAPACITY)) if arg in cli},
+                         defaults, "显式 CLI")
+
+    rounds = {}
+    for name, flags in schedule:
+        definition = definitions.get(name, {})
+        local_app = {}
+        local_load = unique_app(local_app, definition, defaults, name)
+        load, kind = resolve_load(mode, (common_load, local_load), cli, flags.get("kind", "mixed"), name)
+        fixtures = resolve_fixtures(mode, (common_fixtures, definition.get("fixtures", {})), cli,
+                                    flags.get("forced_buckets"), name)
+        app = dict(EVIDENCE_APP)
+        if mode == "spec06":
+            app.update(SPEC_APP)
+        if flags.get("shared"):
+            app[ORDINARY_MAX] = 12
+        app.update(common_app)
+        app.update(local_app)
+        app.update(cli_app)
+        for flag, key in (("shared", SHARED), ("adaptive", ADMISSION + "adaptive"), ("auditing", "voucherx.audit.enabled")):
+            if flag in flags:
+                for layer in (common_app, local_app):
+                    require(key not in layer or layer[key] == flags[flag], f'{name}.app."{key}" 与场景约束冲突')
+                app[key] = flags[flag]
+        if mode == "spec06":
+            app.setdefault(ADMISSION + "maximum-rate", max(60, app[RATE]))
+            app.setdefault(ADMISSION + "resume-rate", min(12, app[RATE]))
+        effective = {**defaults, **app}
+        if POOL + "minimum-idle" not in app and POOL + "minimum-idle" not in bundled:
+            effective[POOL + "minimum-idle"] = effective[ORDINARY_MAX]
+        validate_app(effective, name)
+        if mode == "spec06":
+            require(load["seconds"] * (load["claim_rate"] + load["burst_rate"]) * 2 <= 1000,
+                    f"{name} 的 SPEC 06 单机夹具最多 1000 个新用户")
+        else:
+            users = (load["seconds"] * load["claim_rate"] if kind != "redeem" else 0)
+            users += load["seconds"] * load["redemption_rate"] if kind != "claim" else 0
+            require(users <= fixtures["max_users"], f'{name} 需要 {users} 个账号，超过 fixtures.max_users')
+        if name == "restart-mixed":
+            load.update(seconds=8, claim_rate=min(load["claim_rate"], 24), redemption_rate=min(load["redemption_rate"], 12))
+        options = Namespace(**{arg: load[key] for key, arg in LOAD_CLI.items()},
+                            jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
+                            bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
+                            rate=effective[RATE], capacity=effective[CAPACITY])
+        rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
+                             flags.get("tracing", False) or (mode == "capacity" and agent is not None),
+                             flags.get("shared"), flags.get("adaptive"), flags.get("auditing"))
+
+    for left_name, right_name in pairs.get("isolation", []):
+        left, right = (rounds[name].options.effective_app for name in (left_name, right_name))
+        require(left[ORDINARY_MAX] == right[ORDINARY_MAX] + right[REDEMPTION + "maximum-pool-size"],
+                f"{left_name} / {right_name} 两组的数据库连接总预算须相等，检查 {ORDINARY_MAX}")
+    out = cli["out"].resolve()
+    require(not out.exists(), f"输出目录已经存在 {out}")
+    return Namespace(out=out, jar=jar, agent=agent, mode=mode, rounds=rounds, pairs=pairs,
+                     suite=suites, repeat=repeat, config=cli.get("config"), config_sha256=digest,
+                     cli={key: str(value) if isinstance(value, Path) else value for key, value in cli.items()})
+
+
+def round_archive(trial):
+    options = trial.options
+    effective = {}
+    for key, value in options.effective_app.items():
+        if key in MANAGED:
+            continue
+        if key in options.app:
+            source = "process_override"
+        elif key in options.bundled:
+            source = "jar"
+        else:
+            source = "dependency_default"
+        effective[key] = {"value": value, "source": source}
+    return {"mode": options.mode, "kind": trial.kind, "suite": trial.suite, "load": options.load,
+            "fixtures": options.fixtures, "app_overrides": options.app, "effective_app": effective}

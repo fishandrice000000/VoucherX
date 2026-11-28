@@ -63,7 +63,7 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
         this.slots = new Semaphore(properties.consumerConcurrency());
     }
 
-    /** 独立启动消费客户端，启动异常后由后续轮次重试。 */
+    /** 独立启动消费客户端，记录已生效的消费线程数，启动异常后由后续轮次重试。 */
     @Scheduled(fixedDelayString = "${voucherx.claim.delivery.connect-delay}")
     synchronized void startSubscription() {
         if (!properties.enabled() || stopped || consumer != null) {
@@ -83,6 +83,10 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
                     (MessageListenerConcurrently) (messages, context) -> onDelivery(messages.getFirst()));
             candidate.start();
             consumer = candidate;
+            LOGGER.atInfo().addKeyValue("event", "grant_consumer_started")
+                    .addKeyValue("consumer_group", properties.consumerGroup())
+                    .addKeyValue("consumer_concurrency", candidate.getConsumeThreadMax())
+                    .log("发券消费订阅已启动");
         } catch (MQClientException | RuntimeException failure) {
             candidate.shutdown();
             LOGGER.atWarn().setCause(failure).log("发券消费订阅待重试");

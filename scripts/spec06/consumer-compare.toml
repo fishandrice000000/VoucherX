@@ -1,0 +1,34 @@
+version = 1
+mode = "capacity"
+
+[load]
+kind = "mixed"
+seconds = 5
+claim_rate = 20
+redemption_rate = 5
+concurrency = 32
+request_timeout_seconds = 4
+drain_timeout_seconds = 20
+seed = 20261128
+
+[fixtures]
+activity_count = 1
+buckets = 4
+quantity_per_activity = 300
+max_users = 500
+
+[app]
+"spring.datasource.hikari.maximum-pool-size" = 8
+"voucherx.redemption.database.maximum-pool-size" = 4
+
+[[rounds]]
+name = "consumer-4"
+
+[rounds.app]
+"voucherx.claim.delivery.consumer-concurrency" = 4
+
+[[rounds]]
+name = "consumer-8"
+
+[rounds.app]
+"voucherx.claim.delivery.consumer-concurrency" = 8

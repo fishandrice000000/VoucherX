@@ -23,6 +23,10 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.s
 
 [容量任务](run-capacity.sh)接收 WSL 上的 TOML 路径，保存输入文件，运行 Python 测试、打包并执行评测。TOML 中相对的 JAR 和 Agent 路径以原文件所在目录解析。[评测参数与 CPU 分组](../eval/README.md)
 
+容量任务在构建完成后临时停止 WSL 的 `systemd-timesyncd`，评测结束后恢复任务开始时的服务运行状态。评测仍以普通用户运行。任务日志记录暂停和恢复结果，无法暂停时任务退出。若校时服务原本已停，评测沿用该状态。[校时服务管理脚本](with-clock-sync-paused.sh)
+
+脚本经 `wsl.exe` 在当前发行版创建一个临时 systemd 服务，只负责校时的停止和恢复。临时服务跟随评测进程的寿命，评测失败或被强制终止时也会触发恢复。优先使用 `VOUCHERX_WSL_DISTRO` 或 `WSL_DISTRO_NAME` 指定发行版，SSH 会话缺少两项时使用 `Ubuntu-thinkpad-server-backup`。服务的开机启用设置沿用原值。
+
 [业务演练](run-business.sh)从调用者提供的独立 Compose 目录读取运行配置。先按根 README 启动该部署的中间件和发券主题，再传入目录、Compose 项目名和可用的回环应用端口。演练会在该隔离库写入演练账号及业务数据，生成本次临时令牌，运行根 README 的领券、发券与核销流程，留下独立主库核对。结束时关闭此次启动的 JVM。
 
 ```bash

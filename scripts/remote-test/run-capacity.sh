@@ -10,7 +10,8 @@ if [[ ${1:-} == --worker ]]; then
     cp -- "$config" "$out/input.toml"
     python3 -B -m unittest discover -s scripts/eval
     mvn -B -DskipTests clean package
-    exec python3 -B scripts/eval/run.py --config "$config" --out "$out/report"
+    exec "$(dirname -- "${BASH_SOURCE[0]}")/with-clock-sync-paused.sh" \
+        python3 -B scripts/eval/run.py --config "$config" --out "$out/report"
 fi
 
 if (( $# != 1 )); then

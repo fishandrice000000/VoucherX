@@ -4,6 +4,8 @@
 
 ## 运行
 
+在 VoucherX 的 WSL runner 上，从[远程容量任务入口](../remote-test/README.md)启动。该入口会在实际评测期间暂停 WSL 内的时间同步，结束后恢复服务。
+
 需要 Linux、Docker、Java 21、Python 3.11+ 和 Maven。评测在本机回环地址使用临时端口。Docker 需要能取得 `mysql:8.0`、`redis:7.4-alpine` 和 `apache/rocketmq:5.3.4`。应用与负载发生器共用本机资源，输出目录应为一个尚未存在的路径。
 
 ```bash

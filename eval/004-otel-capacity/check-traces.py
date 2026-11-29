@@ -12,6 +12,7 @@ from runpy import run_path
 otel = run_path(str(Path(__file__).resolve().parents[1] / "002-otel-impact/check-traces.py"))
 CLAIM_ROUTE, REDEEM_ROUTE = (otel[key] for key in ("CLAIM_ROUTE", "REDEEM_ROUTE"))
 contains_sql = otel["contains_sql"]
+AGENT_QUEUE_DROP = re.compile(r"BatchSpanProcessor dropped (\d+) span\(s\).*because the queue is full", re.I)
 COLLECTOR_CPU = re.compile(r"^otelcol_process_cpu_seconds_total(?:\{[^}]*\})? (\S+)", re.M)
 
 
@@ -60,18 +61,25 @@ def check_round(report, steady, warmup):
             if redemption_example is None:
                 redemption_example = {"request_no": key, **event, "spans": trace}
 
+    dropped = {}
+    with (work / "app.log").open() as log:
+        for line_number, line in enumerate(log, 1):
+            if match := AGENT_QUEUE_DROP.search(line):
+                dropped[line_number] = int(match[1])
+
     metrics = collector / "after.prom"
     collector_cpu = COLLECTOR_CPU.search(metrics.read_text())
     counts = otel["counters"](metrics)
     span_count = sum(kinds.values())
     exported = (counts["otelcol_receiver_accepted_spans"] == counts["otelcol_exporter_sent_spans"] == span_count
-                and not counts["otelcol_receiver_refused_spans"] and not counts["otelcol_exporter_send_failed_spans"]
-                and not errors)
+                and not counts["otelcol_receiver_refused_spans"] and not counts["otelcol_exporter_send_failed_spans"])
     return {
         "round": name, "otel": steady["otel"], "collector_counts": counts,
         "collector_cpu_seconds": float(collector_cpu[1]) if collector_cpu else None,
         "span_count": span_count, "span_kinds": kinds, "span_scopes": scopes, "steady_http_spans": http,
         "collector_counters_match_file": exported, "agent_export_error_log_lines": errors,
+        "agent_queue_drop_log_count": len(dropped), "agent_queue_dropped_spans_reported": sum(dropped.values()),
+        "agent_queue_first_drop_log_line": next(iter(dropped), None),
         "accepted_http_claims": len(claims), "claims_checked": len(sample),
         "checked_claims_with_http_span": sampled_claim, "checked_claims_with_full_trace": full_claim,
         "successful_http_redemptions": len(redemptions), "redemptions_with_http_span": sampled_redemption,

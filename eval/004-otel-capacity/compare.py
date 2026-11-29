@@ -16,9 +16,10 @@ otel = run_path(str(EXPERIMENTS / "002-otel-impact/compare.py"))
 WARMUP, STEADY, RAMP = 90, 180, 45
 
 
-def configuration(rate, accounts, sampling, repetitions, group):
+def configuration(rate, accounts, sampling, repetitions, group, concurrency):
     base = capacity.configuration([rate], WARMUP + STEADY, accounts, 64, 16, 32, 400, 1, False,
                                   ramp_seconds=RAMP).split("[[rounds]]", 1)[0]
+    base = base.replace("concurrency = 128", f"concurrency = {concurrency}")
     common = '''
 [environment.otel]
 enabled = false
@@ -102,6 +103,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--rate", type=int, default=240)
     parser.add_argument("--accounts", type=int, default=60_000)
+    parser.add_argument("--concurrency", type=int, default=128)
     parser.add_argument("--sampling", type=float, default=1)
     parser.add_argument("--group", choices=("paired", "off", "on"), default="paired")
     parser.add_argument("--repeat", type=int, default=3, choices=(1, 3))
@@ -112,7 +114,7 @@ def main():
     if args.stop_on_failure and args.group == "paired":
         parser.error("配对组须跑完，--stop-on-failure 仅用于单组探测")
     config = args.out.parent / "effective.toml"
-    document = configuration(args.rate, args.accounts, args.sampling, args.repeat, args.group)
+    document = configuration(args.rate, args.accounts, args.sampling, args.repeat, args.group, args.concurrency)
     with config.open("x") as stream:
         stream.write(document)
     write_json(args.out.parent / "measurement.json", {"warmup_seconds": WARMUP, "half_claim_rate_seconds": RAMP,

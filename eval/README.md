@@ -10,3 +10,5 @@
 | [004](004-otel-capacity/README.md) | 四个服务 vCPU 下的 OTel 容量对照 | [004-1](004-otel-capacity/004-1.md) 保留原始结果。[004-2](004-otel-capacity/004-2.md) 的 240+10 对照中，全采样少发 15.5%–16.1%，10% 少发 3.2%–3.7%。[004-3](004-otel-capacity/004-3.md) 的低采样档均未守住 240+10。[004-4](004-otel-capacity/004-4.md) 采用 003-2 的 260+10，5% 三轮均通过，2% 与 1% 各通过 1/3 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
+
+分析已回收的 trace 从 [OTel 归档分析](otel-analysis/README.md)开始。

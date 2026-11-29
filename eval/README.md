@@ -7,6 +7,6 @@
 | [001](001-capacity-baseline/README.md) | 单热门活动四桶容量摸底 | 纯抢券 100/s 三轮通过。叠加核销 10/s 时，抢券 75/s 三轮通过 |
 | [002](002-otel-impact/README.md) | OTel 开关及追踪链路 | 75 档关闭 3/3、全采样开启 2/3。抢券、发券和核销 trace 已核实 |
 | [003](003-hardware-baseline/README.md) | 四个服务 vCPU 的容量基线 | 240+10 业务 3/3，CPU 84.94%–86.53%。250+10 约 89% CPU，业务 1/3 |
-| [004](004-otel-capacity/README.md) | 四个服务 vCPU 下的 OTel 容量对照 | 200+10 全采样 3/3 业务通过。240+10 未达标，230+10 的 10% 采样也未达标 |
+| [004](004-otel-capacity/README.md) | 四个服务 vCPU 下的 OTel 容量对照 | [004-1](004-otel-capacity/004-1.md) 保留原始结果，[004-2](004-otel-capacity/004-2.md) 复测 Windows 空闲条件 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。

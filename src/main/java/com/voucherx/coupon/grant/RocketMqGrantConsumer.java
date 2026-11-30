@@ -2,6 +2,7 @@ package com.voucherx.coupon.grant;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 
@@ -38,6 +39,8 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
     private final ReservationSettlementService settlements;
     /** 消费重投、耗尽和恢复指标。 */
     private final ClaimPipelineMetrics metrics;
+    /** 评测显式启用时记录消费线程和发券许可的占用。 */
+    private final Optional<GrantConsumerDiagnostics> diagnostics;
     /** 进程内保留最近的重投耗尽原号，跨重启由业务日志关联。 */
     private final LinkedHashSet<UUID> exhausted = new LinkedHashSet<>();
     /** 进程内重投耗尽告警的原号保留上限。 */
@@ -53,13 +56,16 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
      * @param grants 主库发券服务
      * @param settlements 原预占结清服务
      * @param metrics 消费交付的计量入口
+     * @param diagnostics 评测诊断，常规部署为空
      */
     RocketMqGrantConsumer(GrantDeliveryProperties properties, CouponGrantService grants,
-            ReservationSettlementService settlements, ClaimPipelineMetrics metrics) {
+            ReservationSettlementService settlements, ClaimPipelineMetrics metrics,
+            Optional<GrantConsumerDiagnostics> diagnostics) {
         this.properties = properties;
         this.grants = grants;
         this.settlements = settlements;
         this.metrics = metrics;
+        this.diagnostics = diagnostics;
         this.slots = new Semaphore(properties.consumerConcurrency());
     }
 
@@ -79,10 +85,21 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
         candidate.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
         try {
             candidate.subscribe(properties.topic(), "*");
-            candidate.registerMessageListener(
-                    (MessageListenerConcurrently) (messages, context) -> onDelivery(messages.getFirst()));
+            candidate.registerMessageListener((MessageListenerConcurrently) (messages, context) -> {
+                if (diagnostics.isEmpty()) {
+                    return onDelivery(messages.getFirst());
+                }
+                var observation = diagnostics.get();
+                observation.callbackEntered(context.getMessageQueue());
+                try {
+                    return onDelivery(messages.getFirst());
+                } finally {
+                    observation.callbackExited(context.getMessageQueue());
+                }
+            });
             candidate.start();
             consumer = candidate;
+            diagnostics.ifPresent(observation -> observation.started(candidate));
             metrics.recordGrantConsumerConcurrency(candidate.getConsumeThreadMax());
             LOGGER.atInfo().addKeyValue("event", "grant_consumer_started")
                     .addKeyValue("consumer_group", properties.consumerGroup())
@@ -104,10 +121,12 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
         if (!slots.tryAcquire()) {
             return Acknowledgement.RETRY;
         }
+        diagnostics.ifPresent(GrantConsumerDiagnostics::permitAcquired);
         CouponGrantResult result;
         try {
             result = grants.grantCoupon(message.claimRequestId());
         } finally {
+            diagnostics.ifPresent(GrantConsumerDiagnostics::permitReleased);
             slots.release();
         }
         if (!(result instanceof CouponGrantResult.Terminal terminal)) {

@@ -8,6 +8,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+import duckdb
+
 
 HERE = Path(__file__).resolve().parent
 ROUTE = "POST /api/activities/{activityId}/claims"
@@ -107,6 +109,30 @@ class AnalysisTest(unittest.TestCase):
                 result = self.cli("prepare", report, "--db", self.db, "--run", config_name + "-measurement")
                 self.assertEqual({row["round"]: row["sample_rate"] for row in result["rounds"]},
                                  expected | {"inherit": 0.03})
+
+    def test_pending_growth_window_distinguishes_existing_and_new_rounds(self):
+        legacy = self.archive("legacy", [("one", False, None)])
+        original_schema = (HERE / "schema.sql").read_text().split("ALTER TABLE rounds", 1)[0]
+        with duckdb.connect(str(self.db)) as db:
+            db.execute(original_schema)
+            db.execute("""
+                INSERT INTO rounds (run_id, round, report, otel_enabled, steady_start_ns,
+                                    steady_end_ns, window_source, trace_status, pending_last_minus_first)
+                VALUES ('legacy', 'one', ?, false, ?, ?, 'steady-summary.json', 'disabled', 3.4)
+            """, [str(legacy.resolve()), START, START + 10**9])
+        previous = self.cli("prepare", legacy, "--db", self.db)
+        self.assertEqual(previous["reused"], ["one"])
+        self.assertEqual(previous["rounds"][0]["pending_growth_window_seconds"], 10)
+
+        current = self.archive("current", [("old", False, None), ("new", False, None)])
+        summary_path = current / "steady-summary.json"
+        summary = json.loads(summary_path.read_text())
+        summary["rounds"][0].update(pending_last_minus_first=3.4)
+        summary["rounds"][1].update(pending_last_minus_first=1.5, pending_growth_window_seconds=30)
+        summary_path.write_text(json.dumps(summary))
+        result = self.cli("prepare", current, "--db", self.db)
+        self.assertEqual({row["round"]: row["pending_growth_window_seconds"] for row in result["rounds"]},
+                         {"old": 10, "new": 30})
 
     def test_operation_latency_includes_mysql_driver_transactions(self):
         span = {"traceId": FIRST_TRACE, "spanId": FIRST_SPAN, "startTimeUnixNano": str(START),

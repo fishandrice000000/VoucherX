@@ -48,6 +48,15 @@ def verify(lease, report):
     }
 
 
+def score_probe(folder, report):
+    """将连接探针计量结果写入同一轮稳态回执。"""
+    try:
+        report["pool_lease_validation"] = verify(read(folder / "pool-leases.json"), report)
+    except (AssertionError, OSError, KeyError, TypeError, ValueError) as error:
+        report["invalid"] = sorted(set(report["invalid"]) | {"pool_leases"})
+        report["pool_lease_validation_error"] = str(error)
+
+
 def distribution(histogram, bins, quantile):
     if not sum(histogram):
         return None

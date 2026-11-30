@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""采集 005 发券消费时间线，并沿用历史的稳态判定。"""
+"""采集 005 发券消费时间线，执行稳态判定和分组汇总。"""
 
 import argparse
 import json
@@ -14,7 +14,6 @@ import time
 
 import mysql_commit
 
-
 EVAL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL / "003-hardware-baseline"))
 import capacity
@@ -23,6 +22,7 @@ from capacity import observe, run, write_json
 configuration_004 = run_path(str(EVAL / "004-otel-capacity/compare.py"))["configuration"]
 collector = run_path(str(EVAL / "002-otel-impact/compare.py"))["collector"]
 review_commits = run_path(str(Path(__file__).with_name("commit-review.py")))["read"]
+score_probe = run_path(str(EVAL / "005-grant-latency/pool-review.py"))["score_probe"]
 LOCK_QUERY = """
 SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status
 WHERE VARIABLE_NAME IN ('Innodb_row_lock_current_waits','Innodb_row_lock_waits','Innodb_row_lock_time')
@@ -212,8 +212,8 @@ def observed_load(options, app, rows, seconds, during=None):
             worker.join(5)
 
 
-def schedule(db, options, warmup):
-    whole, steady = [], []
+def schedule(db, options, warmup, phase):
+    whole, steady, pairs = [], [], []
     digest = None
     for trial in options.rounds.values():
         digest = digest or trial.options.workload.logical_sha256
@@ -238,21 +238,30 @@ def schedule(db, options, warmup):
                 }
             except (OSError, KeyError, ValueError, TypeError) as error:
                 result["commit_diagnostics"] = {"error": str(error)}
-        result.update(otel=True, logical_sha256=digest)
-        result["service_cpu_s_per_1000_grants"] = (
-            result["cpu"]["service"]["average_pct"] * .04 * result["duration"] * 1000 / result["confirmed_grants"]
-            if result["confirmed_grants"] else None
-        )
+        result.update(otel=True, logical_sha256=digest, pool_probe=DiagnosticApplication.pool_probe)
+        if result["pool_probe"]:
+            score_probe(db.out / trial.name, result)
         write_json(db.out / trial.name / "steady-summary.json", result)
         steady.append(result)
-        write_json(db.out / "steady-summary.json", {"rounds": steady})
+        write_json(db.out / "steady-summary.json", observe.steady_report(steady))
+        if phase == "compare" and len(steady) % 2 == 0:
+            reference, experiment = sorted(steady[-2:], key=lambda row: row["consumer"])
+            reference_valid, experiment_valid = not reference["invalid"], not experiment["invalid"]
+            reference_p99, experiment_p99 = (row["terminal_p99_ms"] for row in (reference, experiment))
+            pairs.append({
+                "reference": reference["round"], "experiment": experiment["round"],
+                "reference_valid": reference_valid, "experiment_valid": experiment_valid,
+                "terminal_p99_delta_ms": (experiment_p99 - reference_p99
+                                          if reference_valid and experiment_valid
+                                          and reference_p99 is not None and experiment_p99 is not None else None),
+            })
+            write_json(db.out / "pairs.json", pairs)
         print(f"{trial.name} 发券 {result['grant_tps']:.2f}/s，终态 P99 {result['terminal_p99_ms']} ms，"
-              f"判定 {result['invalid'] or result['failures'] or '通过'}", flush=True)
-        if set(result["invalid"]) & {"correctness", "stock_buckets", "wall_clock", "driver"}:
-            raise RuntimeError("正确性、时钟或发生器证据无效，终止后续轮次")
+              f"判定 {result['invalid'] + result['failures'] or '通过'}", flush=True)
+        if set(result["failures"]) & observe.CORRECTNESS_CHECKS or set(result["invalid"]) & {"wall_clock", "driver"}:
+            raise RuntimeError("正确性、时钟或发生器证据不满足要求，终止后续轮次")
     if any(row["invalid"] for row in steady):
         raise RuntimeError("有轮次计量无效，详见稳态报告")
-
     if DiagnosticApplication.commit_probe and any(
             row["commit_diagnostics"].get("error") or row["commit_diagnostics"].get("missing_write_stages")
             for row in steady):
@@ -284,6 +293,7 @@ def main():
     with config.open("x") as target:
         target.write(configuration(rate, threads, warmup, steady, ramp))
     write_json(args.out.parent / "measurement.json", {"warmup_seconds": warmup, "steady_seconds": steady,
+               "steady_policy_version": observe.STEADY_POLICY_VERSION,
                "half_claim_rate_seconds": ramp, "sample_rate": .05, "driver_cycle_gc_disabled": True,
                "phase": args.phase, "application_interval_ms": 250, "lock_and_broker_interval_ms": 1000})
     parse = run.arguments
@@ -307,7 +317,7 @@ def main():
     if args.phase.startswith("commit-"):
         run.Services = CommitServices
     run.Services.snapshot = observe.observed_snapshot
-    run.run_capacity = lambda db, options: schedule(db, options, warmup)
+    run.run_capacity = lambda db, options: schedule(db, options, warmup, args.phase)
     run.main()
 
 

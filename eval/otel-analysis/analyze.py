@@ -162,16 +162,18 @@ def import_round(db, report, row, run_id, rate):
     before, after, matches = collector_evidence(collector, count)
     app_log = report / round_name / "app.log"
     dropped, errors = import_events(db, app_log, run_id, round_name)
+    pending_window = row.get("pending_growth_window_seconds", 10 if "pending_last_minus_first" in row else None)
     db.execute(
         """INSERT INTO rounds VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )""",
         [run_id, round_name, str(report), enabled, rate if enabled else None, start, end, window_source,
          status, str(span_path) if count is not None else None, count,
          json.dumps(before) if before is not None else None,
          json.dumps(after) if after is not None else None, matches,
          str(app_log) if dropped is not None else None, dropped, errors,
-         *(row.get(key) for key in ("grant_tps", "terminal_p99_ms", "redemption_p99_ms", "pending_last_minus_first"))],
+         *(row.get(key) for key in ("grant_tps", "terminal_p99_ms", "redemption_p99_ms", "pending_last_minus_first")),
+         pending_window],
     )
 
 

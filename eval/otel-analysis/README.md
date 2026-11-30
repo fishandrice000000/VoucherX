@@ -44,6 +44,7 @@ jq '.rounds[] | {round, steady_http_spans}' "$otel_archives/$otel_5/trace-review
 | `trace_status` | `disabled` 表示关闭，`missing` 表示开启但缺文件，`empty` 表示开启且文件中没有 span，`present` 表示已导入 span。可读的归档中没有匹配的入口 span 时，样本数为 0。关闭或缺文件时为 `null` |
 | `sample_rate` | 取该轮的运行环境回执。缺少回执时，若 TOML 显式覆盖该轮的采样器或比例，按公共配置与轮次配置合并计算。其余轮次从批次测量参数或 TOML 公共配置读取 |
 | 发券终态 P99、核销 P99、积压和发券 TPS | 从 `steady-summary.json` 查看，导入时也保存在 `rounds`。容量判定采用这些全量业务统计及原实验核账结果 |
+| `pending_growth_window_seconds` | 单个首尾积压取样窗的秒数，与 `pending_last_minus_first` 一起查询。历史稳态报告有首尾差字段时按 10 秒导入。对已有数据库重新执行 `prepare` 可补充取样窗字段。 |
 
 先按批次和轮次对齐负载、窗口、采样配置，再比较样本数和时延。5% 档每轮核销入口只有约 100 条样本，少数尾部请求就会影响 P99。Collector 计数能复核到达 Collector 后的数据，Agent 丢弃看应用日志。显示零丢弃表示日志中没有识别到丢弃记录。
 

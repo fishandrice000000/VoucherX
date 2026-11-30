@@ -70,26 +70,25 @@ def schedule(db, options, stop_on_failure=False):
         result = capacity.measure(db.out / trial.name, trial, summary, WARMUP)
         result["otel"] = trial.tracing
         result["logical_sha256"] = digest
-        result["service_cpu_s_per_1000_grants"] = (
-            result["cpu"]["service"]["average_pct"] * 0.04 * STEADY * 1000 / result["confirmed_grants"]
-            if result["confirmed_grants"] else None
-        )
         write_json(db.out / trial.name / "steady-summary.json", result)
         steady.append(result)
         by_name[trial.name] = result
-        write_json(db.out / "steady-summary.json", {"rounds": steady})
+        write_json(db.out / "steady-summary.json", observe.steady_report(steady))
         name = trial.name.rsplit("-", 1)[0]
         off, on = (by_name.get(f"{name}-{mode}") for mode in ("off", "on"))
         if off and on:
-            pair = otel["pair_result"](off, on)
-            pair.update({f"{mode}_valid": not row["invalid"] for mode, row in (("off", off), ("on", on))})
+            off_valid, on_valid = not off["invalid"], not on["invalid"]
+            pair = otel["pair_result"](off, on) if off_valid and on_valid else {
+                "off": off["round"], "on": on["round"], "delta_on_minus_off": {}, "throughput_retained": None,
+            }
+            pair.update(off_valid=off_valid, on_valid=on_valid)
             pairs.append(pair)
             write_json(db.out / "pairs.json", pairs)
         print(f"稳态 {trial.name} 发券 {result['grant_tps']:.2f}/s 服务组 CPU "
               f"{result['cpu']['service']['average_pct']:.2f}% 终态 P99 {result['terminal_p99_ms']} ms "
-              f"判定 {result['invalid'] or result['failures'] or '通过'}", flush=True)
-        if set(result["invalid"]) & {"correctness", "stock_buckets", "wall_clock"}:
-            raise RuntimeError(f"{trial.name} 的正确性或墙钟证据无效")
+              f"判定 {result['invalid'] + result['failures'] or '通过'}", flush=True)
+        if set(result["failures"]) & observe.CORRECTNESS_CHECKS or "wall_clock" in result["invalid"]:
+            raise RuntimeError(f"{trial.name} 的业务正确性或墙钟证据不满足要求")
         if stop_on_failure and (result["invalid"] or result["failures"]):
             break
     if any(row["invalid"] for row in steady):
@@ -119,6 +118,7 @@ def main():
         stream.write(document)
     write_json(args.out.parent / "measurement.json", {"warmup_seconds": WARMUP, "half_claim_rate_seconds": RAMP,
                                                       "steady_seconds": STEADY, "driver_cycle_gc_disabled": True,
+                                                      "steady_policy_version": observe.STEADY_POLICY_VERSION,
                                                       "sample_rate": args.sampling})
     parse_arguments = run.arguments
 

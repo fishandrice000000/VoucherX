@@ -112,8 +112,8 @@ def cpu_segments(work, warmup, duration):
     return segments
 
 
-def measure(work, trial, summary, warmup):
-    result = observe.evaluate(work, trial, summary, warmup=warmup, save=False)
+def measure(work, trial, summary, warmup, *, explore_cpu_boundary=False, legacy=False):
+    result = observe.evaluate(work, trial, summary, warmup=warmup, save=False, legacy=legacy)
     meters = json.loads((work / "meters.json").read_text())
     before, after = ({row["statistic"]: row["value"] for row in meters[phase]["voucherx.auth.token.lookup"]}
                      for phase in ("before", "after"))
@@ -130,12 +130,13 @@ def measure(work, trial, summary, warmup):
         consumer=trial.options.effective_app["voucherx.claim.delivery.consumer-concurrency"],
         ordinary_pool=trial.options.effective_app["spring.datasource.hikari.maximum-pool-size"],
     )
-    result["cpu_target_passed"] = (
-        result["cpu"]["service"]["average_pct"] >= CPU_TARGET
-        and result["service_process_cpu_pct"] is not None
-        and result["service_process_cpu_pct"] >= CPU_TARGET
-        and all(value is not None for value in result["service_cpu_by_30s_pct"])
-    )
+    if explore_cpu_boundary:
+        result["cpu_target_passed"] = (
+            result["cpu"]["service"]["average_pct"] >= CPU_TARGET
+            and result["service_process_cpu_pct"] is not None
+            and result["service_process_cpu_pct"] >= CPU_TARGET
+            and all(value is not None for value in result["service_cpu_by_30s_pct"])
+        )
     return result
 
 
@@ -170,14 +171,14 @@ def schedule(db, options, warmup, stop_at_boundary):
         whole.append(summary)
         write_json(db.out / "summary.json", {"mode": "capacity", "rounds": whole, "baseline": [],
                                             "comparisons": {}, "thresholds": {}})
-        result = measure(db.out / trial.name, trial, summary, warmup)
+        result = measure(db.out / trial.name, trial, summary, warmup, explore_cpu_boundary=stop_at_boundary)
         write_json(db.out / trial.name / "steady-summary.json", result)
         completed.append(result)
-        write_json(db.out / "steady-summary.json", {"rounds": completed})
+        write_json(db.out / "steady-summary.json", observe.steady_report(completed))
         cpu = result["cpu"]["service"]["average_pct"]
         print(f"稳态 {trial.name} 发券 {result['grant_tps']:.2f}/s 服务组 CPU {cpu:.2f}% "
-              f"业务判定 {result['invalid'] or result['failures'] or '通过'}", flush=True)
-        if set(result["invalid"]) & {"correctness", "stock_buckets", "wall_clock", "driver"}:
+              f"业务判定 {result['invalid'] + result['failures'] or '通过'}", flush=True)
+        if set(result["failures"]) & observe.CORRECTNESS_CHECKS or set(result["invalid"]) & {"wall_clock", "driver"}:
             raise RuntimeError(f"{trial.name} 的正确性、时钟或发生器证据不满足要求")
         if (stop_at_boundary and trial.name != "fixture-001"
                 and (result["invalid"] or result["failures"] or result["cpu_target_passed"])):
@@ -217,9 +218,12 @@ def main():
     args = parser.parse_args()
     seconds = args.warmup + (args.steady or (60 if args.warmup == 30 else 180))
     ramp_seconds = args.warmup // 2 if args.ramp else 0
+    explore_cpu_boundary = args.stop_at_boundary or args.rate is None
     write_json(args.out.parent / "measurement.json", {"warmup_seconds": args.warmup,
                                                       "half_claim_rate_seconds": ramp_seconds,
                                                       "steady_seconds": seconds - args.warmup,
+                                                      "steady_policy_version": observe.STEADY_POLICY_VERSION,
+                                                      "explore_cpu_boundary": explore_cpu_boundary,
                                                       "driver_cycle_gc_disabled": args.driver_gc_off})
     config = args.out.parent / "effective.toml"
     with config.open("x") as stream:
@@ -231,7 +235,7 @@ def main():
     run.run_load = observe_without_driver_gc if args.driver_gc_off else observe.observe_load
     run.sample_admission = observe.observe
     run.Services.snapshot = observe.observed_snapshot
-    run.run_capacity = lambda db, options: schedule(db, options, args.warmup, args.stop_at_boundary or args.rate is None)
+    run.run_capacity = lambda db, options: schedule(db, options, args.warmup, explore_cpu_boundary)
     sys.argv = [sys.argv[0], "--config", str(config), "--jar", str(args.jar), "--out", str(args.out)]
     parse_arguments = run.arguments
 

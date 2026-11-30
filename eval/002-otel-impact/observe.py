@@ -1,9 +1,10 @@
-"""复用 001 的采样和稳态判定口径。"""
+"""采集容量压测指标，按稳态窗口判定并汇总。"""
 from collections import Counter
+from fractions import Fraction
 import json
 from pathlib import Path
 import subprocess
-from statistics import mean
+from statistics import mean, median
 import sys
 import time
 
@@ -12,6 +13,9 @@ import run
 from evidence import accepted_ids, activity_rejections, confirmation_pairs, epoch_seconds, events, grant_window, percentile, unresolved_claims, write_json
 
 WARMUP = 30
+STEADY_POLICY_VERSION = 2
+TERMINAL_P99_LIMIT_MS = 500
+CORRECTNESS_CHECKS = {"correctness", "stock_buckets"}
 sample_admission = run.sample_admission
 run_load = run.run_load
 
@@ -102,7 +106,60 @@ def cpu_summary(work, end, warmup=WARMUP):
     return report
 
 
-def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True):
+def pending_statistics(samples, start, end, *, legacy=False):
+    """计算积压首尾差，长窗同时保留六段均值。"""
+    long_window = end - start == 180 and not legacy
+    window = 30 if long_window else 10
+    points = [(s["at_s"], s["pending"]) for s in samples if s["pending"] is not None]
+
+    def values(left, right):
+        return [pending for at, pending in points if left <= at < right]
+
+    head, tail = values(start, start + window), values(end - window, end)
+    growth = None
+    if head and tail:
+        if long_window:
+            # 保留均值差的精确值，避免浮点舍入让恰好 +2 笔的长窗超标。
+            growth = mean(map(Fraction, tail)) - mean(map(Fraction, head))
+        else:
+            growth = mean(tail) - mean(head)
+    segments = []
+    if long_window:
+        for left in range(start, end, 30):
+            segment = values(left, left + 30)
+            segments.append(mean(segment) if segment else None)
+    return window, growth, segments
+
+
+def steady_report(rounds):
+    """按同负载和统计口径汇总稳态回执，保留各轮证据。"""
+    grouped = {}
+    keys = ("claim_rate", "duration", "steady_policy_version", "pending_growth_window_seconds") + tuple(
+        field for field in ("buckets", "consumer", "ordinary_pool", "otel", "pool_probe")
+        if any(field in row for row in rounds)
+    )
+    for row in rounds:
+        key = tuple(row.get(field) for field in keys)
+        grouped.setdefault(key, []).append(row)
+    groups = []
+    for key, members in grouped.items():
+        valid = [row for row in members if not row["invalid"]]
+        p99s = [row["terminal_p99_ms"] for row in valid if row["terminal_p99_ms"] is not None]
+        groups.append({
+            "group": dict(zip(keys, key)),
+            "attempts": len(members), "valid_rounds": len(valid),
+            "business_passed_rounds": sum(not row["failures"] for row in valid),
+            "terminal_p99_passed_rounds": sum(value <= TERMINAL_P99_LIMIT_MS for value in p99s),
+            "terminal_p99_median_ms": median(p99s) if p99s else None,
+            "terminal_p99_range_ms": [min(p99s), max(p99s)] if p99s else None,
+            "rounds": [{field: row.get(field) for field in (
+                "round", "terminal_p99_ms", "pending_at_steady_start", "invalid", "failures",
+            )} for row in members],
+        })
+    return {"rounds": rounds, "groups": groups}
+
+
+def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True, legacy=False):
     def read(name):
         return json.loads((work / name).read_text())
 
@@ -133,15 +190,14 @@ def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True):
                 and r["claim_request_id"] in accepted}
     drain = max(0., float(max(terminal.values()) - end)) if (
         terminal and accepted == terminal.keys() and summary["drained"] and not (unknown - accepted)) else None
-    accepted_in_window = sum(start <= epoch_seconds(r["confirmed_at"]) < end for r in records
-                             if r["event"] == "claim_acceptance_confirmed" and r.get("first_acceptance") == "true"
-                             and r["claim_request_id"] in accepted)
+    acceptances = [(r["claim_request_id"], epoch_seconds(r["confirmed_at"])) for r in records
+                   if r["event"] == "claim_acceptance_confirmed" and r.get("first_acceptance") == "true"
+                   and r["claim_request_id"] in accepted]
+    accepted_in_window = sum(start <= at < end for _, at in acceptances)
     samples = [s for s in read("admission.json") if warmup <= s["at_s"] <= s["observed_at_s"] < end_offset]
     pending = [s["pending"] for s in samples if s["pending"] is not None]
     oldest = [s["oldest_pending_seconds"] for s in samples if s["oldest_pending_seconds"] is not None]
-    head = [s["pending"] for s in samples if s["at_s"] < warmup + 10 and s["pending"] is not None]
-    tail = [s["pending"] for s in samples if s["at_s"] >= end_offset - 10 and s["pending"] is not None]
-    growth = mean(tail) - mean(head) if head and tail else None
+    window, growth, pending_segments = pending_statistics(samples, warmup, end_offset, legacy=legacy)
     active = {str(r["activity"]) for r in claims}
     before = read("buckets-before.json")
     after = db["stock_buckets"]
@@ -160,33 +216,30 @@ def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True):
     incomplete_samples = len(samples) < 55 or len(pending) != len(samples) or len(oldest) != len(samples) or any(
         s["paused"] is None or s["sample.age.seconds"] is None or s["sample.age.seconds"] > 5 for s in samples)
     cpu = cpu_summary(work, end_offset, warmup)
-    invalid = {}
-    failures = {}
-    for check, passed in {
+    correctness = {
         "correctness": not summary["business_violations"] and final_grants == len(accepted),
         "stock_buckets": valid_stock,
+    }
+    validity = {
         "driver": summary["shed"] == 0 and lag is not None and lag <= 20,
         "wall_clock": (cpu["wall_step_max_ms"] is not None and cpu["wall_step_max_ms"] <= 10
                        and "Clock moved backwards" not in (work / "app.log").read_text(errors="replace")),
-        "pending_samples": not incomplete_samples,
+        "pending_samples": not incomplete_samples and (window != 30 or growth is not None),
         "confirmation_pairs": len(pairs["paired_ms"]) == len(cohort),
         "drained_with_evidence": drain is not None,
-    }.items():
-        if not passed:
-            invalid[check] = True
-    for check, passed in {
+    }
+    business = {
         "throughput": tps >= (.95 * (ref if ref is not None else target)),
         "entry_p99": entry_p99 is not None and entry_p99 <= 150,
-        "terminal_p99": pairs["p99_ms"] is not None and pairs["p99_ms"] <= 500,
+        "terminal_p99": pairs["p99_ms"] is not None and pairs["p99_ms"] <= TERMINAL_P99_LIMIT_MS,
         "pending_growth": growth is not None and growth <= 2,
         "oldest_pending": bool(oldest) and max(oldest) <= 5,
         "drain_sla": drain is not None and drain <= 10,
         "hard_protection": not paused,
         "redemption": not planned["redeem"] or (redemption_success is not None
                                                and redemption_success >= .99 and redemption_p99 <= 150),
-    }.items():
-        if not passed:
-            failures[check] = True
+    }
+    (validity if legacy else business).update(correctness)
     report = {
         "round": trial.name, "kind": trial.kind, "claim_rate": target, "rate_limit": trial.options.rate,
         "duration": duration, "start_at_epoch": str(start), "end_at_epoch": str(end),
@@ -200,13 +253,26 @@ def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True):
         "entry_p99_ms": entry_p99, "terminal_p99_ms": pairs["p99_ms"],
         "redemption_period_requests": len(redeems), "redemption_success": redemption_success,
         "redemption_p99_ms": redemption_p99, "mixed_throughput_reference_tps": ref,
-        "pending_peak": max(pending, default=None), "pending_last_minus_first": growth,
+        "pending_peak": max(pending, default=None),
+        "pending_last_minus_first": float(growth) if isinstance(growth, Fraction) else growth,
         "oldest_pending_peak_s": max(oldest, default=None), "hard_gate_paused": paused,
         "drain_confirmed_upper_s": drain, "bucket_inventory": buckets,
         "database_work_entire_round": summary["database_work"],
         "application_violations": summary["business_violations"],
-        "cpu": cpu, "invalid": sorted(invalid), "failures": sorted(failures),
+        "cpu": cpu, "invalid": sorted(key for key, passed in validity.items() if not passed),
+        "failures": sorted(key for key, passed in business.items() if not passed),
     }
+    if not legacy:
+        service = cpu["service"]
+        service_cpu_seconds = service["average_pct"] / 100 * len(service["per_cpu_average_pct"]) * duration
+        confirmed = report["confirmed_grants"]
+        report.update(
+            steady_policy_version=STEADY_POLICY_VERSION,
+            pending_growth_window_seconds=window,
+            pending_mean_by_30s=pending_segments,
+            pending_at_steady_start=len({key for key, at in acceptances if at < start <= terminal.get(key, end)}),
+            service_cpu_s_per_1000_grants=1000 * service_cpu_seconds / confirmed if confirmed else None,
+        )
     if save:
         write_json(work / "steady-summary.json", report)
     return report

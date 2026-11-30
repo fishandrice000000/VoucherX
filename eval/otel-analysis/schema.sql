@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS rounds (
     PRIMARY KEY (run_id, round)
 );
 
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS pending_growth_window_seconds INTEGER;
+UPDATE rounds SET pending_growth_window_seconds = 10
+WHERE pending_growth_window_seconds IS NULL AND pending_last_minus_first IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS spans (
     run_id VARCHAR NOT NULL,
     round VARCHAR NOT NULL,

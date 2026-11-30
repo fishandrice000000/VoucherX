@@ -6,3 +6,5 @@
 | [003-2](003-2.md) | 当前环境复测，关闭 OTel | 260+10 短窗和长窗各 3/3 业务通过。长窗 CPU 83.50%–84.13%。270+10 长窗终态 P99 超标 |
 
 原始证据按批次归档至 `raw/003-1/` 和 `raw/003-2/`。两批共用[评测入口](run-wsl.sh)和[稳态复算](recount.py)。
+
+`recount.py <归档>/report --out <新文件>` 默认按归档口径复算。加 `--current-policy` 可按[容量压测指标手册](../metrics.md)另出一份结果。新轮次在摘要中记录 `pending_growth_window_seconds`，180 秒长窗另有 `pending_mean_by_30s`。`groups` 汇总同负载、同口径各组的稳态回执数量、有效轮、业务通过轮与终态 P99，逐轮结果仍在 `rounds`。

@@ -98,11 +98,11 @@ def schedule(db, options):
         by_name[name] = result
         write_json(db.out / "summary.json", {"mode": "capacity", "rounds": completed,
                                             "baseline": [], "comparisons": {}, "thresholds": {}})
-        write_json(db.out / "steady-summary.json", {"rounds": completed})
+        write_json(db.out / "steady-summary.json", observe.steady_report(completed))
         print(f"稳态 {name} 发券 {result['grant_tps']:.2f}/s 终态 P99 {result['terminal_p99_ms']} ms "
-              f"判定 {result['invalid'] or result['failures'] or '通过'}", flush=True)
-        if result["invalid"]:
-            raise RuntimeError(f"{name} 业务、发生器或证据无效")
+              f"判定 {result['invalid'] + result['failures'] or '通过'}", flush=True)
+        if result["invalid"] or set(result["failures"]) & observe.CORRECTNESS_CHECKS:
+            raise RuntimeError(f"{name} 业务正确性或计量证据不满足要求")
         pair = f"mix-{rate}-p{match[2]}"
         if pair + "-off" in by_name and pair + "-on" in by_name:
             pairs.append(pair_result(by_name[pair + "-off"], by_name[pair + "-on"]))

@@ -81,6 +81,15 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      */
     @Override
     public ClaimSubmissionResult submit(SubmitClaimCommand command) {
+        return com.voucherx.common.PoolLeaseProbe.withRequest(command.requestId(), () -> submitObserved(command));
+    }
+
+    /**
+     * 查回已有申请，或经 Redis 预占后登记新的受理事实。
+     * @param command 本次抢券请求及其已认证的归属
+     * @return 已知受理结果或下一次原号核实所需的状态
+     */
+    private ClaimSubmissionResult submitObserved(SubmitClaimCommand command) {
         try {
             Optional<ClaimDetails> existing = queries.findForSubmission(command.userId(), command.activityId(),
                     command.requestId());

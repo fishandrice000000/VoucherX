@@ -29,6 +29,21 @@ JOIN performance_schema.data_locks l ON l.ENGINE=w.ENGINE
   AND l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
 WHERE l.OBJECT_SCHEMA='voucherx' AND l.OBJECT_NAME='stock_bucket';
 """
+LEASE_DB_QUERY = """
+SELECT JSON_OBJECT('type','lock','waiting_session',wt.PROCESSLIST_ID,'blocking_session',bt.PROCESSLIST_ID,
+    'table',l.OBJECT_NAME,'index',l.INDEX_NAME,'waiting_key',l.LOCK_DATA,'blocking_key',b.LOCK_DATA)
+FROM performance_schema.data_lock_waits w
+JOIN performance_schema.data_locks l ON l.ENGINE=w.ENGINE AND l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+JOIN performance_schema.data_locks b ON b.ENGINE=w.ENGINE AND b.ENGINE_LOCK_ID=w.BLOCKING_ENGINE_LOCK_ID
+LEFT JOIN performance_schema.threads wt ON wt.THREAD_ID=w.REQUESTING_THREAD_ID
+LEFT JOIN performance_schema.threads bt ON bt.THREAD_ID=w.BLOCKING_THREAD_ID
+WHERE l.OBJECT_SCHEMA='voucherx'
+UNION ALL
+SELECT JSON_OBJECT('type','wait_counter','event',EVENT_NAME,'count',COUNT_STAR,'time_ps',SUM_TIMER_WAIT)
+FROM performance_schema.events_waits_summary_global_by_event_name
+WHERE COUNT_STAR > 0 AND (EVENT_NAME LIKE 'wait/io/file/innodb/%'
+    OR EVENT_NAME LIKE 'wait/io/file/sql/binlog%' OR EVENT_NAME LIKE '%commit%');
+"""
 
 
 def configuration(rate, concurrency, warmup, steady, ramp):
@@ -84,21 +99,45 @@ def collect_locks(app, stop):
                     row["error"] = result.returncode
             except subprocess.TimeoutExpired:
                 row["error"] = "timeout"
+            if app.lease_experiment:
+                try:
+                    detail = run.command(*args, env=environment, check=False, input=LEASE_DB_QUERY, timeout=2)
+                    if detail.returncode == 0:
+                        row["mysql_detail"] = [json.loads(line) for line in detail.stdout.splitlines()]
+                    else:
+                        row["detail_error"] = detail.returncode
+                except subprocess.TimeoutExpired:
+                    row["detail_error"] = "timeout"
             output.write(json.dumps({**row, "observed_ns": time.time_ns()}) + "\n")
             stop.wait(max(0, 1 - (time.monotonic() - started)))
 
 
 class DiagnosticApplication(run.Application):
+    lease_experiment = False
+    pool_probe = False
+    warmup = 90
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.settings.update({"management.endpoints.web.exposure.include": "health,metrics,grantdiagnostics",
                               "voucherx.observation.grant-diagnostics": True})
+        if self.lease_experiment:
+            self.flags.append(f"-Xlog:gc,safepoint:file={self.work / 'jvm-pauses.log'}:time,uptime,level,tags")
+            self.metadata["jvm"] = self.flags
+        if self.pool_probe:
+            self.settings["management.endpoints.web.exposure.include"] += ",poolleases"
+            self.settings["voucherx.observation.pool-leases"] = True
         self.environment["SPRING_APPLICATION_JSON"] = json.dumps(self.settings, separators=(",", ":"))
 
     def __exit__(self, *args):
         try:
             if args[0] is None:
                 write_json(self.work / "grant-diagnostics-after.json", sample_app(self, broker=True))
+                if self.pool_probe:
+                    status, report = self.request("/actuator/poolleases", management=True)
+                    if status != 200 or not isinstance(report, dict):
+                        raise RuntimeError(f"连接借还回执读取失败 HTTP {status}")
+                    write_json(self.work / "pool-leases.json", report)
         finally:
             super().__exit__(*args)
 
@@ -110,6 +149,19 @@ def observed_load(options, app, rows, seconds, during=None):
         return sample if sample["status"] == 200 and len(data.get("queues", ())) == 8 else None
 
     write_json(app.work / "grant-diagnostics-before.json", run.eventually(ready, 15))
+    original_during = during
+
+    def prepare_leases(starting):
+        steady_start = time.time_ns() + round((starting + app.warmup - time.monotonic()) * 1e9)
+        status, result = app.request("/actuator/poolleases", management=True, body={"steadyStartNs": steady_start})
+        if status not in (200, 204) or not isinstance(result, dict):
+            raise RuntimeError(f"连接探针对时失败 HTTP {status}")
+        write_json(app.work / "pool-lease-clock.json", result)
+        if original_during:
+            original_during(starting)
+
+    if app.pool_probe:
+        during = prepare_leases
     stop = threading.Event()
     collectors = [threading.Thread(target=collect, args=(app, stop), daemon=True)
                   for collect in (collect_app, collect_locks)]
@@ -157,13 +209,17 @@ def main():
     parser.add_argument("--jar", type=Path, required=True)
     parser.add_argument("--agent", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--phase", required=True, choices=("smoke", "diagnosis", "compare", "capacity"))
+    parser.add_argument("--phase", required=True, choices=("smoke", "diagnosis", "compare", "capacity",
+                                                          "lease-smoke", "lease-off", "lease-on"))
     args = parser.parse_args()
     rate, threads, warmup, steady, ramp = {
         "smoke": (100, [16], 15, 60, 0),
         "diagnosis": (260, [16], 90, 180, 45),
         "compare": (260, [16, 20, 20, 16, 16, 20], 90, 180, 45),
         "capacity": (270, [20, 20, 20], 90, 180, 45),
+        "lease-smoke": (100, [16], 15, 60, 0),
+        "lease-off": (260, [16], 90, 180, 45),
+        "lease-on": (260, [16], 90, 180, 45),
     }[args.phase]
     config = args.out.parent / "effective.toml"
     with config.open("x") as target:
@@ -182,6 +238,9 @@ def main():
     for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, run.interrupted)
     run.arguments = arguments
+    DiagnosticApplication.lease_experiment = args.phase.startswith("lease-")
+    DiagnosticApplication.pool_probe = args.phase in ("lease-smoke", "lease-on")
+    DiagnosticApplication.warmup = warmup
     run.Application = DiagnosticApplication
     run.run_load = observed_load
     run.sample_admission = observe.observe

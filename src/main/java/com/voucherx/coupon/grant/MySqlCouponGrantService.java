@@ -107,6 +107,15 @@ final class MySqlCouponGrantService implements CouponGrantService {
      */
     @Override
     public CouponGrantResult grantCoupon(UUID claimRequestId) {
+        return com.voucherx.common.PoolLeaseProbe.withRequest(claimRequestId, () -> grantObserved(claimRequestId));
+    }
+
+    /**
+     * 用普通池完成发券准备和写券，并记录最终业务结果。
+     * @param claimRequestId 当前消息的原申请号
+     * @return 已确认终态或后续重试原因
+     */
+    private CouponGrantResult grantObserved(UUID claimRequestId) {
         CouponGrantResult result;
         try {
             Preparation plan = reads.execute(status -> prepare(claimRequestId));

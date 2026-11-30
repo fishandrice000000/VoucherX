@@ -1,6 +1,7 @@
 package com.voucherx.common;
 
 import org.springframework.beans.factory.config.BeanPostProcessor;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -19,10 +20,11 @@ class OrdinaryDatabaseConfig {
      * 在数据源完成 Spring 属性绑定后设置其 MySQL 驱动超时。
      *
      * @param environment 普通池的建连和网络读写配置
+     * @param probes 评测显式启动时存在的连接借还探针
      * @return 仅调整默认 Hikari 数据源的后处理器
      */
     @Bean
-    static BeanPostProcessor ordinaryMySqlTimeouts(Environment environment) {
+    static BeanPostProcessor ordinaryMySqlTimeouts(Environment environment, ObjectProvider<PoolLeaseProbe> probes) {
         int connect = environment.getRequiredProperty("voucherx.database.ordinary.connect-timeout-millis",
                 Integer.class);
         int socket = environment.getRequiredProperty("voucherx.database.ordinary.socket-timeout-millis", Integer.class);
@@ -39,6 +41,24 @@ class OrdinaryDatabaseConfig {
             public Object postProcessBeforeInitialization(Object bean, String beanName) {
                 if ("dataSource".equals(beanName) && bean instanceof HikariDataSource pool) {
                     MySqlPoolTimeouts.apply(pool, connect, socket);
+                }
+                return bean;
+            }
+
+            /**
+             * 评测启用时为普通池和独立核销池安装借还计量。
+             * @param bean 已完成初始化的数据源
+             * @param beanName 数据源名称
+             * @return 保持池类型的代理或原数据源
+             */
+            @Override
+            public Object postProcessAfterInitialization(Object bean, String beanName) {
+                if (bean instanceof HikariDataSource pool
+                        && ("dataSource".equals(beanName) || "redemptionDataSource".equals(beanName))) {
+                    PoolLeaseProbe probe = probes.getIfAvailable();
+                    if (probe != null) {
+                        return probe.instrument(pool, "redemptionDataSource".equals(beanName));
+                    }
                 }
                 return bean;
             }

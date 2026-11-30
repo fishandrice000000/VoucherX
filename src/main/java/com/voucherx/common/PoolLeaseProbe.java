@@ -19,6 +19,7 @@ import java.util.function.Supplier;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
@@ -39,6 +40,10 @@ import jakarta.annotation.PreDestroy;
 public final class PoolLeaseProbe {
     /** 每秒区间的纳秒长度。 */
     private static final long SECOND = 1_000_000_000L;
+    /** 进入逐笔慢提交统计的 JDBC 调用下限。 */
+    private static final long SLOW_COMMIT_NS = 80_000_000L;
+    /** 每个完成秒保留的慢提交样本上限。 */
+    private static final int SLOW_COMMIT_LIMIT = 64;
     /** 持有分布的各桶上界，末尾另计溢出桶。 */
     private static final long[] HOLD_BUCKET_MS = { 1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 5_000 };
     /** 仅在评测进程中启用申请号透传。 */
@@ -60,6 +65,10 @@ public final class PoolLeaseProbe {
     private final Map<Long, Lease> active = new LinkedHashMap<>();
     /** 实验长样本按秒封顶，每秒保留回执中观察到的慢连接。 */
     private final Map<Long, List<Map<String, Object>>> tails = new TreeMap<>();
+    /** 是否记录独立的提交事件明细。 */
+    private final boolean commitDetails;
+    /** 按 JDBC 调用完成秒保存提交计数与限量样本。 */
+    private final Map<Long, CommitSecond> commitSeconds = new TreeMap<>();
     /** 与业务稳态时间线对齐的整秒起点，设定前归到开压前计数。 */
     private long anchor;
     /** 本进程成功借出后递增的序号。 */
@@ -71,8 +80,12 @@ public final class PoolLeaseProbe {
     /** 未成功借到连接的次数。 */
     private long borrowFailures;
 
-    /** 启用申请号关联，等评测端发送稳态时间原点。 */
-    PoolLeaseProbe() {
+    /**
+     * 启用申请号关联，等评测端发送稳态时间原点。
+     * @param commitDetails 是否在连接统计之外采集独立提交样本
+     */
+    PoolLeaseProbe(@Value("${voucherx.observation.pool-commit-details:false}") boolean commitDetails) {
+        this.commitDetails = commitDetails;
         enabled = true;
     }
 
@@ -202,10 +215,19 @@ public final class PoolLeaseProbe {
         }
         Map<Long, List<Map<String, Object>>> samples = new TreeMap<>();
         tails.forEach((second, rows) -> samples.put(second, List.copyOf(rows)));
-        return Map.of("steadyStartNs", anchor == 0 ? 0 : anchor + epochOffset, "readAtNs", now + epochOffset,
+        Map<String, Object> result = new LinkedHashMap<>(Map.of(
+                "steadyStartNs", anchor == 0 ? 0 : anchor + epochOffset, "readAtNs", now + epochOffset,
                 "borrowed", next, "returned", returned, "active", active.size(), "preAnchorReturns", beforeAnchor,
                 "borrowFailures", borrowFailures, "holdBucketsMs", HOLD_BUCKET_MS, "seconds", snapshot, "tails",
-                samples);
+                samples));
+        if (commitDetails) {
+            var commits = new TreeMap<Long, Map<String, Object>>();
+            commitSeconds.forEach((second, row) -> commits.put(second, Map.of(
+                    "total", row.total, "slow", row.slow, "errors", row.errors,
+                    "slowRetained", row.slowRetained, "samples", List.copyOf(row.samples))));
+            result.put("commitDetails", Map.of("slowThresholdNs", SLOW_COMMIT_NS, "seconds", commits));
+        }
+        return result;
     }
 
     /**
@@ -271,10 +293,17 @@ public final class PoolLeaseProbe {
         }
         if (name.equals("commit")) {
             long start = System.nanoTime();
+            boolean succeeded = false;
             try {
-                return invoke(connection, method, args);
+                Object result = invoke(connection, method, args);
+                succeeded = true;
+                return result;
             } finally {
-                lease.commits.add(new Interval(start, System.nanoTime()));
+                Interval commit = new Interval(start, System.nanoTime());
+                lease.commits.add(commit);
+                if (commitDetails) {
+                    recordCommit(lease, commit, succeeded);
+                }
             }
         }
         Object result = invoke(connection, method, args);
@@ -423,6 +452,57 @@ public final class PoolLeaseProbe {
      */
     private List<List<Long>> utc(List<Interval> intervals) {
         return intervals.stream().map(i -> List.of(i.start + epochOffset, i.end + epochOffset)).toList();
+    }
+
+    /**
+     * 统计每次 JDBC 提交，分开保留慢提交及每阶段每秒首笔普通提交。
+     * @param lease 发生提交的借用记录
+     * @param commit JDBC 调用在 JVM 单调时钟上的区间
+     * @param succeeded JDBC 调用是否正常返回
+     */
+    private synchronized void recordCommit(Lease lease, Interval commit, boolean succeeded) {
+        if (anchor == 0) {
+            return;
+        }
+        CommitSecond row = commitSeconds.computeIfAbsent(second(commit.end), ignored -> new CommitSecond());
+        row.total++;
+        if (!succeeded) {
+            row.errors++;
+        }
+        boolean slow = commit.end - commit.start >= SLOW_COMMIT_NS;
+        if (slow) {
+            row.slow++;
+            if (row.slowRetained >= SLOW_COMMIT_LIMIT) {
+                return;
+            }
+            row.slowRetained++;
+        } else if (row.normal.putIfAbsent(lease.stage, Boolean.TRUE) != null) {
+            return;
+        }
+        row.samples.add(Map.of("lease", lease.id, "ordinal", lease.commits.size(), "stage", lease.stage,
+                "session", lease.session, "requestId", lease.request == null ? "" : lease.request.toString(),
+                "startNs", commit.start + epochOffset, "endNs", commit.end + epochOffset,
+                "succeeded", succeeded, "slow", slow, "thread", Thread.currentThread().getName()));
+    }
+
+    /** 单秒内的提交总数与限量样本。 */
+    private static final class CommitSecond {
+        /** JDBC 提交调用次数。 */
+        private long total;
+        /** 达到慢阈值的提交数。 */
+        private long slow;
+        /** JDBC 抛出异常的提交数。 */
+        private long errors;
+        /** 已保存明细的慢提交数。 */
+        private int slowRetained;
+        /** 已留普通样本的业务阶段。 */
+        private final EnumMap<Stage, Boolean> normal = new EnumMap<>(Stage.class);
+        /** 保留的普通与慢提交明细。 */
+        private final List<Map<String, Object>> samples = new ArrayList<>();
+
+        /** 初始化本秒的计数与样本。 */
+        private CommitSecond() {
+        }
     }
 
     /** 统计使用的固定业务阶段。 */

@@ -1,0 +1,181 @@
+"""采集隔离评测库的提交事件、时间校准和历史表覆盖范围。"""
+
+import json
+import os
+import selectors
+import subprocess
+import time
+
+
+INTERVAL_S = 1
+QUERY_TIMEOUT_S = 4
+WAIT_DETAIL_MIN_PS = 1_000_000_000
+HISTORY = {
+    "statements": "events_statements_history_long",
+    "stages": "events_stages_history_long",
+    "waits": "events_waits_history_long",
+}
+INSTRUMENTS = """
+NAME = 'statement/sql/commit'
+OR (NAME LIKE 'stage/sql/%' AND (LOWER(NAME) LIKE '%commit%' OR LOWER(NAME) LIKE '%sync%'))
+OR NAME LIKE 'wait/io/file/sql/binlog%'
+OR NAME = 'wait/io/file/innodb/innodb_log_file'
+OR (NAME LIKE 'wait/synch/%' AND (LOWER(NAME) LIKE '%commit%' OR LOWER(NAME) LIKE '%binlog%'))
+"""
+SETUP = f"""
+UPDATE performance_schema.setup_instruments SET ENABLED='YES', TIMED='YES'
+WHERE {INSTRUMENTS} OR NAME = 'statement/sql/select';
+UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME IN
+    ('events_statements_current','events_statements_history_long',
+     'events_stages_current','events_stages_history_long','events_waits_current','events_waits_history_long');
+"""
+METADATA = f"""
+SELECT JSON_OBJECT('type','metadata','instance',@@server_uuid,'version',@@version,
+  'session',CONNECTION_ID(),'thread',PS_CURRENT_THREAD_ID(),'performance_schema',@@performance_schema,
+  'statements',@@performance_schema_events_statements_history_long_size,
+  'stages',@@performance_schema_events_stages_history_long_size,
+  'waits',@@performance_schema_events_waits_history_long_size,
+  'log_bin',@@log_bin,'sync_binlog',@@sync_binlog,'flush_log_at_commit',@@innodb_flush_log_at_trx_commit);
+SELECT JSON_OBJECT('type','instrument','name',NAME,'enabled',ENABLED,'timed',TIMED)
+FROM performance_schema.setup_instruments WHERE {INSTRUMENTS};
+SELECT JSON_OBJECT('type','consumer','name',NAME,'enabled',ENABLED)
+FROM performance_schema.setup_consumers
+WHERE NAME IN ('global_instrumentation','thread_instrumentation')
+   OR NAME REGEXP '^events_(statements|stages|waits)_(current|history_long)$';
+"""
+
+
+class MysqlClient:
+    """复用评测库客户端，用边界行识别每次查询结果。"""
+
+    def __init__(self, services, errors):
+        args, environment = services.mysql_command()
+        self.process = subprocess.Popen(args, env=environment, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=errors)
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.process.stdout, selectors.EVENT_READ)
+        self.buffer = bytearray()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.selector.close()
+        try:
+            self.process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate()
+
+    def query(self, sql):
+        marker = b"vx0053-query-end"
+        self.process.stdin.write((sql + "\nSELECT 'vx0053-query-end';\n").encode())
+        self.process.stdin.flush()
+        deadline = time.monotonic() + QUERY_TIMEOUT_S
+        rows = []
+        while time.monotonic() < deadline:
+            index = self.buffer.find(b"\n")
+            if index >= 0:
+                line = bytes(self.buffer[:index])
+                del self.buffer[:index + 1]
+                if line == marker:
+                    return rows
+                rows.append(line)
+                continue
+            if self.selector.select(max(0, deadline - time.monotonic())):
+                chunk = os.read(self.process.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError("MySQL 采集客户端提前退出，请检查 mysql-commit-client.log")
+                self.buffer.extend(chunk)
+        raise TimeoutError("读取 MySQL 提交事件超时")
+
+
+def calibrate(client, index):
+    """用可识别的语句事件约束 P_S 计时器到墙钟的偏移。"""
+    token = f"vx0053-clock-{index}"
+    start = time.time_ns()
+    reply = client.query(f"SELECT '{token}';")
+    end = time.time_ns()
+    if reply != [token.encode()]:
+        raise RuntimeError("MySQL 时钟标记回执不匹配")
+    matches = client.query(f"""
+SELECT JSON_OBJECT('thread',THREAD_ID,'event',EVENT_ID,'start_ps',TIMER_START,'end_ps',TIMER_END)
+FROM performance_schema.events_statements_history_long
+WHERE THREAD_ID=PS_CURRENT_THREAD_ID() AND SQL_TEXT=CONCAT('SELECT ',QUOTE('{token}'));
+""")
+    if len(matches) != 1:
+        raise RuntimeError("MySQL 时钟标记缺失或不唯一")
+    event = json.loads(matches[0])
+    return {**event, "sent_ns": start, "received_ns": end}
+
+
+def event_query(previous, current):
+    """在相邻时间标记间读取事件，保留历史表起点以识别覆盖。"""
+    selections = []
+    for kind, table in HISTORY.items():
+        filters = {
+            "statements": "e.EVENT_NAME='statement/sql/commit'",
+            "stages": "LOWER(e.EVENT_NAME) REGEXP 'commit|sync'",
+            "waits": f"""e.TIMER_WAIT >= {WAIT_DETAIL_MIN_PS} AND (e.EVENT_NAME LIKE 'wait/io/file/sql/binlog%'
+                OR e.EVENT_NAME='wait/io/file/innodb/innodb_log_file'
+                OR (e.EVENT_NAME LIKE 'wait/synch/%' AND LOWER(e.EVENT_NAME) REGEXP 'commit|binlog'))""",
+        }
+        # 有历史但连接已关闭时仍保留线程号，由已归档映射补齐会话。
+        operation = "e.OPERATION" if kind == "waits" else "NULL"
+        selections.append(f"""
+SELECT JSON_OBJECT('type','event','kind','{kind}','thread',e.THREAD_ID,'event',e.EVENT_ID,
+  'name',e.EVENT_NAME,'session',t.PROCESSLIST_ID,'thread_name',t.NAME,'parent_type',e.NESTING_EVENT_TYPE,
+  'parent_event',e.NESTING_EVENT_ID,'start_ps',e.TIMER_START,'end_ps',e.TIMER_END,'operation',{operation})
+FROM performance_schema.{table} e LEFT JOIN performance_schema.threads t USING (THREAD_ID)
+WHERE e.TIMER_END > {previous} AND e.TIMER_END <= {current} AND ({filters[kind]})
+  AND (t.PROCESSLIST_USER='voucherx' OR t.PROCESSLIST_USER IS NULL);
+SELECT JSON_OBJECT('type','coverage','kind','{kind}','oldest_ps',MIN(TIMER_END),'rows',COUNT(*))
+FROM performance_schema.{table};
+""")
+    return "\n".join(selections)
+
+
+def collect(app, stop, ready):
+    """在真实负载开始前就绪，在停止后再取一次最终读数。"""
+    try:
+        with (app.work / "mysql-commit-client.log").open("wb") as errors, \
+                (app.work / "mysql-commits.jsonl").open("w", buffering=1) as output, \
+                MysqlClient(app.services, errors) as client:
+            def write(row):
+                output.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+            if client.query(SETUP):
+                raise RuntimeError("MySQL 提交采集初始化返回了意外数据")
+            rows = [json.loads(line) for line in client.query(METADATA)]
+            metadata = rows[0]
+            consumers = [row for row in rows if row["type"] == "consumer"]
+            if (not metadata["performance_schema"] or any(metadata[key] <= 0 for key in HISTORY)
+                    or len(consumers) != 8 or any(row["enabled"] != "YES" for row in consumers)
+                    or not any(row.get("name") == "statement/sql/commit" and row["timed"] == "YES"
+                               and row["enabled"] == "YES" for row in rows)):
+                raise RuntimeError("MySQL 提交事件历史或计时未启用")
+            write({"type": "setup", "rows": rows, "interval_s": INTERVAL_S,
+                   "wait_detail_min_ps": WAIT_DETAIL_MIN_PS})
+            previous = calibrate(client, 0)
+            write({"type": "calibration", **previous})
+            ready.set()
+            index = 0
+            done = False
+            while not done:
+                done = stop.wait(INTERVAL_S)
+                index += 1
+                started = time.time_ns()
+                current = calibrate(client, index)
+                if current["end_ps"] <= previous["end_ps"]:
+                    raise RuntimeError("MySQL 事件计时未向前推进")
+                write({"type": "calibration", **current})
+                batch = [json.loads(line) for line in client.query(event_query(previous["end_ps"], current["end_ps"]))]
+                write({"type": "batch", "from_ps": previous["end_ps"], "to_ps": current["end_ps"],
+                       "started_ns": started, "finished_ns": time.time_ns(), "rows": batch})
+                previous = current
+            write({"type": "complete"})
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        with (app.work / "mysql-commits.jsonl").open("a") as output:
+            output.write(json.dumps({"type": "error", "message": str(error)}) + "\n")
+    finally:
+        ready.set()

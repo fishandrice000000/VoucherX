@@ -22,7 +22,7 @@ def json_lines(path):
     return [json.loads(line) for line in path.read_bytes().splitlines()]
 
 
-def window(diagnostic, t0, duration):
+def window(diagnostic, t0, duration, first=0):
     complete = []
     for row in diagnostic:
         data = row["data"] or {}
@@ -33,14 +33,14 @@ def window(diagnostic, t0, duration):
         if elapsed <= 0:
             continue
         second = int((right["localAtMs"] - t0) // 1000)
-        if 0 <= second < duration:
+        if first <= second < duration:
             full_ms = (right["activity"]["fullNanos"] - left["activity"]["fullNanos"]) / 1_000_000
             yield second, left, right, elapsed, full_ms
 
 
-def join_resource_samples(folder, seconds, start_ms):
+def join_resource_samples(folder, seconds, start_ms, first=0):
     def point(at_ms):
-        index = (at_ms - start_ms) // 1000
+        index = (at_ms - start_ms) // 1000 - first
         return seconds[index] if 0 <= index < len(seconds) else None
 
     cpu = json_lines(folder / "cpu.jsonl")
@@ -80,7 +80,7 @@ def trace_stats(rows):
     }
 
 
-def analyze(report, row, warmup, all_traces):
+def analyze(report, row, warmup, all_traces, include_warmup=False):
     folder = report / row["round"]
     start = Decimal(row["start_at_epoch"])
     duration = row["duration"]
@@ -106,20 +106,21 @@ def analyze(report, row, warmup, all_traces):
     tail_count = (len(cohort) + 99) // 100
     tail = set(sorted(pairs["paired_ms"], key=lambda key: (-pairs["paired_ms"][key], key))[:tail_count])
     starts, ends = sorted(accepted.values()), sorted(terminal.values())
+    first = -warmup if include_warmup else 0
     seconds = [{"second": i, "accepted": bisect_left(starts, start + i + 1) - bisect_left(starts, start + i),
                 "terminal": bisect_left(ends, start + i + 1) - bisect_left(ends, start + i),
                 "pending_at_start": bisect_left(starts, start + i) - bisect_left(ends, start + i),
                 "slow": 0, "interval_ms": 0, "full_ms": 0, "observed": 0, "local_cache_peak": 0,
                 "active_peak": 0, "permits_peak": 0}
-               for i in range(duration)]
+               for i in range(first, duration)]
     seconds_by_id = {key: int((accepted[key] - start) // 1) for key in pairs["paired_ms"]}
     for key in tail:
         index = seconds_by_id[key]
         if 0 <= index < duration:
-            seconds[index]["slow"] += 1
+            seconds[index - first]["slow"] += 1
     diagnostics = json_lines(folder / "grant-diagnostics.jsonl")
-    for index, previous, data, elapsed, full_ms in window(diagnostics, start_ms, duration):
-        point = seconds[index]
+    for index, previous, data, elapsed, full_ms in window(diagnostics, start_ms, duration, first):
+        point = seconds[index - first]
         point["interval_ms"] += elapsed
         point["full_ms"] += full_ms
         point["observed"] += 1
@@ -138,7 +139,7 @@ def analyze(report, row, warmup, all_traces):
             for key in ("acquireCount", "acquireNanos", "timeouts"):
                 if key in pool and key in previous["pools"][name]:
                     fields[key] += pool[key] - previous["pools"][name][key]
-    join_resource_samples(folder, seconds, start_ms)
+    join_resource_samples(folder, seconds, start_ms, first)
     traces = [r for r in all_traces if r["run_id"] == report.parent.name and
               r["round"] == row["round"] and r["request_id"] in cohort]
     slow = [r for r in traces if r["request_id"] in tail]
@@ -148,11 +149,12 @@ def analyze(report, row, warmup, all_traces):
                  if ack[key] >= terminal[key]]
     return {
         "round": row["round"], "terminal_p99_ms": pairs["p99_ms"], "pairs": len(pairs["paired_ms"]),
-        "tail_count": len(tail), "pending_at_steady_start": seconds[0]["pending_at_start"],
+        "tail_count": len(tail), "pending_at_steady_start": seconds[-first]["pending_at_start"],
         "tail_terminal_to_ack_p99_ms": percentile(ack_delay),
         "all_traces": trace_stats(traces), "slow_traces": trace_stats(slow), "same_second_traces": trace_stats(ordinary),
         "slow_samples": sorted(slow, key=lambda r: r["terminal_ms"], reverse=True)[:5],
-        "seconds": seconds,
+        "seconds": seconds[-first:],
+        **({"warmup_seconds": seconds[:-first] if first < 0 else []} if include_warmup else {}),
     }
 
 
@@ -160,12 +162,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--trace-pairs", type=Path)
+    parser.add_argument("--include-warmup", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    warmup = read(args.report.parent / "measurement.json")["warmup_seconds"]
+    measurement = read(args.report.parent / "measurement.json")
+    warmup = measurement["warmup_seconds"]
     traces = read(args.trace_pairs) if args.trace_pairs else []
     report = read(args.report / "steady-summary.json")
-    write_json(args.out, {"rounds": [analyze(args.report, row, warmup, traces) for row in report["rounds"]]})
+    rows = [analyze(args.report, row, warmup, traces, args.include_warmup) for row in report["rounds"]]
+    output = {"rounds": rows}
+    if args.include_warmup:
+        ramp = measurement.get("half_claim_rate_seconds", 0)
+        output["full_rate_start_second"] = ramp - warmup
+    write_json(args.out, output)
 
 
 if __name__ == "__main__":

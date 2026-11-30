@@ -1,0 +1,74 @@
+"""覆盖 JDBC 与 MySQL 提交配对的计时边界和证据缺失。"""
+
+from pathlib import Path
+from runpy import run_path
+import unittest
+
+
+review = run_path(str(Path(__file__).resolve().parents[2] / "eval/005-grant-latency/commit-review.py"))["review"]
+OFFSET = 1_800_000_000_000_000_000
+MS = 1_000_000
+
+
+def clock(ms):
+    return {"type": "calibration", "start_ps": ms * MS * 1000, "end_ps": ms * MS * 1000,
+            "sent_ns": OFFSET + ms * MS - 200_000, "received_ns": OFFSET + ms * MS + 200_000}
+
+
+def event(event_id, session, start_ms, end_ms, *, kind="statements", parent=None, operation=None):
+    return {"type": "event", "kind": kind, "thread": session + 100, "event": event_id,
+            "session": session, "thread_name": "thread/sql/one_connection", "name": kind,
+            "start_ps": start_ms * MS * 1000, "end_ps": end_ms * MS * 1000,
+            "parent_type": "STATEMENT", "parent_event": parent, "operation": operation}
+
+
+def records(*events, overwritten=False):
+    coverage = [{"type": "coverage", "kind": kind, "rows": 100 if overwritten else 5,
+                 "oldest_ps": 5 * MS * 1000} for kind in ("statements", "stages", "waits")]
+    return [{"type": "setup", "rows": [dict(statements=100, stages=100, waits=100)]}, clock(0), clock(500),
+            {"type": "batch", "from_ps": 0, "to_ps": 500 * MS * 1000, "rows": [*events, *coverage]},
+            {"type": "complete"}]
+
+
+def lease(*samples):
+    rows = [{"ordinal": 1, "lease": number, "session": session, "startNs": OFFSET + start * MS,
+             "endNs": OFFSET + end * MS, "slow": True, "succeeded": True, "stage": "GRANT_WRITE"}
+            for number, (session, start, end) in enumerate(samples, 1)]
+    return {"steadyStartNs": OFFSET, "commitDetails": {"slowThresholdNs": 80 * MS, "seconds": {
+        "0": {"slow": len(rows) + 1, "slowRetained": len(rows), "total": len(rows) + 1, "errors": 0,
+              "samples": rows}}}}
+
+
+class CommitReviewTest(unittest.TestCase):
+    def test_separate_sessions_concurrent_and_sequential(self):
+        output = review(lease((8, 20, 150), (9, 21, 151), (8, 160, 260)),
+                        records(event(1, 8, 22, 148), event(1, 9, 23, 149), event(3, 8, 162, 178),
+                                event(2, 8, 25, 146, kind="stages", parent=1)))
+        self.assertEqual(output["pair_counts"]["slow"], {"paired": 3})
+        self.assertEqual(output["jdbc_counts"]["slow_truncated"], 1)
+        self.assertEqual([row["server_ns"] for row in output["samples"]], [126 * MS, 126 * MS, 16 * MS])
+        self.assertEqual(output["samples"][0]["nested"][0]["event"], 2)
+        self.assertEqual(output["samples"][2]["outside_statement_ns"], 84 * MS)
+
+    def test_ambiguous_candidate_and_record_reuse(self):
+        output = review(lease((8, 20, 150), (9, 20, 150), (9, 20, 151)),
+                        records(event(1, 8, 22, 50), event(2, 8, 51, 120), event(1, 9, 21, 149)))
+        self.assertEqual(output["pair_counts"]["slow"], {"ambiguous": 3})
+
+    def test_history_overwrite_and_clock_gap(self):
+        sample = lease((8, 20, 150))
+        event_rows = records(event(1, 8, 22, 148), overwritten=True)
+        self.assertEqual(review(sample, event_rows)["samples"][0]["status"], "history_gap")
+        event_rows = records(event(1, 8, 22, 148))
+        event_rows[2]["sent_ns"] += 10 * MS
+        event_rows[2]["received_ns"] += 10 * MS
+        self.assertEqual(review(sample, event_rows)["samples"][0]["status"], "clock_gap")
+        event_rows = records(event(1, 8, 22, 148))
+        for marker in event_rows[1:3]:
+            marker["sent_ns"] -= 4 * MS
+            marker["received_ns"] += 4 * MS
+        self.assertEqual(review(sample, event_rows)["samples"][0]["status"], "clock_gap")
+
+    def test_incomplete_capture_rejected(self):
+        with self.assertRaisesRegex(ValueError, "未完成"):
+            review(lease((8, 20, 150)), records(event(1, 8, 22, 148))[:-1])

@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 
+import mysql_commit
+
 
 EVAL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(EVAL / "003-hardware-baseline"))
@@ -20,6 +22,7 @@ from capacity import observe, run, write_json
 
 configuration_004 = run_path(str(EVAL / "004-otel-capacity/compare.py"))["configuration"]
 collector = run_path(str(EVAL / "002-otel-impact/compare.py"))["collector"]
+review_commits = run_path(str(Path(__file__).with_name("commit-review.py")))["read"]
 LOCK_QUERY = """
 SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status
 WHERE VARIABLE_NAME IN ('Innodb_row_lock_current_waits','Innodb_row_lock_waits','Innodb_row_lock_time')
@@ -112,13 +115,25 @@ def collect_locks(app, stop):
             stop.wait(max(0, 1 - (time.monotonic() - started)))
 
 
+class CommitServices(run.Services):
+    """为 005-3 两组预分配相同的 MySQL 历史表容量。"""
+
+    def container(self, role, *args, environment=None):
+        if role == "mysql":
+            args += ("--performance-schema-events-statements-history-long-size=30000",
+                     "--performance-schema-events-waits-history-long-size=50000")
+        return super().container(role, *args, environment=environment)
+
+
 class DiagnosticApplication(run.Application):
     lease_experiment = False
     pool_probe = False
+    commit_probe = False
     warmup = 90
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.commit_collector = None
         self.settings.update({"management.endpoints.web.exposure.include": "health,metrics,grantdiagnostics",
                               "voucherx.observation.grant-diagnostics": True})
         if self.lease_experiment:
@@ -127,10 +142,30 @@ class DiagnosticApplication(run.Application):
         if self.pool_probe:
             self.settings["management.endpoints.web.exposure.include"] += ",poolleases"
             self.settings["voucherx.observation.pool-leases"] = True
+        if self.commit_probe:
+            self.settings["voucherx.observation.pool-commit-details"] = True
         self.environment["SPRING_APPLICATION_JSON"] = json.dumps(self.settings, separators=(",", ":"))
+
+    def start_commit_collection(self):
+        """在预热前启动采集，结束时由应用上下文在排空后停止。"""
+        ready = threading.Event()
+        self.commit_stop = threading.Event()
+        self.commit_collector = threading.Thread(target=mysql_commit.collect,
+                                                  args=(self, self.commit_stop, ready), daemon=True)
+        self.commit_collector.start()
+        if not ready.wait(15) or not (self.work / "mysql-commits.jsonl").exists():
+            raise RuntimeError("MySQL 提交采集未就绪")
+        with (self.work / "mysql-commits.jsonl").open() as stream:
+            if any(json.loads(line)["type"] == "error" for line in stream):
+                raise RuntimeError("MySQL 提交采集初始化失败，请检查轮次原始回执")
 
     def __exit__(self, *args):
         try:
+            if self.commit_collector is not None:
+                self.commit_stop.set()
+                self.commit_collector.join(17)
+                if self.commit_collector.is_alive() and args[0] is None:
+                    raise RuntimeError("MySQL 提交采集未退出")
             if args[0] is None:
                 write_json(self.work / "grant-diagnostics-after.json", sample_app(self, broker=True))
                 if self.pool_probe:
@@ -149,6 +184,8 @@ def observed_load(options, app, rows, seconds, during=None):
         return sample if sample["status"] == 200 and len(data.get("queues", ())) == 8 else None
 
     write_json(app.work / "grant-diagnostics-before.json", run.eventually(ready, 15))
+    if app.commit_probe:
+        app.start_commit_collection()
     original_during = during
 
     def prepare_leases(starting):
@@ -188,6 +225,19 @@ def schedule(db, options, warmup):
         write_json(db.out / "summary.json", {"mode": "capacity", "rounds": whole, "baseline": [],
                                             "comparisons": {}, "thresholds": {}})
         result = capacity.measure(db.out / trial.name, trial, summary, warmup)
+        if DiagnosticApplication.commit_probe:
+            folder = db.out / trial.name
+            try:
+                commits = review_commits(folder)
+                write_json(folder / "commit-review.json", commits)
+                coverage = commits["paired_by_stage"]
+                missing = sorted({"CLAIM_WRITE", "GRANT_WRITE", "REDEMPTION"} - coverage.keys())
+                result["commit_diagnostics"] = {
+                    "paired_by_stage": coverage, "pair_counts": commits["pair_counts"],
+                    "coverage_gaps": len(commits["coverage_gaps"]), "missing_write_stages": missing,
+                }
+            except (OSError, KeyError, ValueError, TypeError) as error:
+                result["commit_diagnostics"] = {"error": str(error)}
         result.update(otel=True, logical_sha256=digest)
         result["service_cpu_s_per_1000_grants"] = (
             result["cpu"]["service"]["average_pct"] * .04 * result["duration"] * 1000 / result["confirmed_grants"]
@@ -203,6 +253,11 @@ def schedule(db, options, warmup):
     if any(row["invalid"] for row in steady):
         raise RuntimeError("有轮次计量无效，详见稳态报告")
 
+    if DiagnosticApplication.commit_probe and any(
+            row["commit_diagnostics"].get("error") or row["commit_diagnostics"].get("missing_write_stages")
+            for row in steady):
+        raise RuntimeError("提交诊断未覆盖受理、发券及核销三类写事务，详见稳态报告")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -210,7 +265,8 @@ def main():
     parser.add_argument("--agent", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--phase", required=True, choices=("smoke", "diagnosis", "compare", "capacity",
-                                                          "lease-smoke", "lease-off", "lease-on"))
+                                                          "lease-smoke", "lease-off", "lease-on",
+                                                          "commit-smoke", "commit-reference", "commit-diagnosis"))
     args = parser.parse_args()
     rate, threads, warmup, steady, ramp = {
         "smoke": (100, [16], 15, 60, 0),
@@ -220,6 +276,9 @@ def main():
         "lease-smoke": (100, [16], 15, 60, 0),
         "lease-off": (260, [16], 90, 180, 45),
         "lease-on": (260, [16], 90, 180, 45),
+        "commit-smoke": (100, [16], 15, 60, 0),
+        "commit-reference": (260, [16], 90, 180, 45),
+        "commit-diagnosis": (260, [16], 90, 180, 45),
     }[args.phase]
     config = args.out.parent / "effective.toml"
     with config.open("x") as target:
@@ -238,12 +297,15 @@ def main():
     for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, run.interrupted)
     run.arguments = arguments
-    DiagnosticApplication.lease_experiment = args.phase.startswith("lease-")
-    DiagnosticApplication.pool_probe = args.phase in ("lease-smoke", "lease-on")
+    DiagnosticApplication.lease_experiment = args.phase.startswith(("lease-", "commit-"))
+    DiagnosticApplication.pool_probe = DiagnosticApplication.lease_experiment and args.phase != "lease-off"
+    DiagnosticApplication.commit_probe = args.phase in ("commit-smoke", "commit-diagnosis")
     DiagnosticApplication.warmup = warmup
     run.Application = DiagnosticApplication
     run.run_load = observed_load
     run.sample_admission = observe.observe
+    if args.phase.startswith("commit-"):
+        run.Services = CommitServices
     run.Services.snapshot = observe.observed_snapshot
     run.run_capacity = lambda db, options: schedule(db, options, warmup)
     run.main()

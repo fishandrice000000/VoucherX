@@ -4,12 +4,21 @@
 import argparse
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from decimal import Decimal
 import json
 from pathlib import Path
 
 
 CLIENT_CLOCK_MARGIN_NS = 2_000_000
 MAX_OFFSET_WIDTH_NS = 5_000_000
+
+
+def fits(client, server, offsets, margin_ns=0):
+    """检查是否存在一个偏移量，使服务端区间落在 JDBC 区间内。"""
+    lower, upper = (offset * 1000 for offset in offsets)
+    earliest = (client["startNs"] - margin_ns) * 1000 - server["start_ps"]
+    latest = (client["endNs"] + margin_ns) * 1000 - server["end_ps"]
+    return max(lower, earliest) <= min(upper, latest)
 
 
 def align(previous, current):
@@ -71,18 +80,14 @@ def evidence(statements, events):
 
 
 def match(client, candidates, clocks, bounds, gaps):
-    """仅接受同会话、事件区间相容且唯一的服务端提交。"""
+    """用边界余量识别同会话的唯一候选，耗时拆分另查计时约束。"""
     if client["session"] < 0:
         return "missing_session", None
     if not client["succeeded"]:
         return "jdbc_error", None
     possible = []
     for row, offsets in candidates:
-        lower, upper = offsets
-        # 同一个同步 JDBC 调用应包住对应的 MySQL 语句执行区间。
-        earliest_offset = client["startNs"] - CLIENT_CLOCK_MARGIN_NS - row["start_ps"] // 1000
-        latest_offset = client["endNs"] + CLIENT_CLOCK_MARGIN_NS - row["end_ps"] // 1000
-        if max(lower, earliest_offset) <= min(upper, latest_offset):
+        if fits(client, row, offsets, CLIENT_CLOCK_MARGIN_NS):
             possible.append((row, offsets))
     if len(possible) > 1:
         return "ambiguous", None
@@ -96,7 +101,7 @@ def match(client, candidates, clocks, bounds, gaps):
         return "outside_capture", None
     if not possible:
         return "server_event_missing", None
-    return "paired", possible[0]
+    return "unique", possible[0]
 
 
 def review(lease, records):
@@ -122,7 +127,7 @@ def review(lease, records):
         counts.update({key: data[key] for key in ("total", "slow", "slowRetained", "errors")})
         for client in sorted(data["samples"], key=lambda row: row["startNs"]):
             status, candidate = match(client, by_session[client["session"]], clocks, bounds, gaps)
-            result = {"client": client, "status": status,
+            result = {"client": client, "status": status, "candidate_status": status,
                       "steady_start_offset_ns": client["startNs"] - lease["steadyStartNs"],
                       "jdbc_ns": client["endNs"] - client["startNs"]}
             if candidate:
@@ -130,22 +135,29 @@ def review(lease, records):
                 stages = children[(statement["thread"], "STATEMENT", statement["event"])]
                 nested = stages + [event for stage in stages if stage["kind"] == "stages"
                                    for event in children[(stage["thread"], "STAGE", stage["event"])]]
-                server_ns = (statement["end_ps"] - statement["start_ps"]) / 1000
+                server_ps = statement["end_ps"] - statement["start_ps"]
+                server_ns = server_ps / 1000
                 # 后台同步仅是时间重叠，不能按语句的子事件解释。
                 limit = bisect_left(background_starts, statement["end_ps"])
                 result.update(server=statement, server_ns=server_ns,
-                              outside_statement_ns=result["jdbc_ns"] - server_ns,
                               clock_offset_bounds_ns=[lower, upper], nested=nested,
                               overlapping_background_sync=[event for event in background[:limit]
                                                            if event["end_ps"] > statement["start_ps"]])
+                if fits(client, statement, (lower, upper)):
+                    result.update(status="paired", outside_statement_ns=result["jdbc_ns"] - server_ns)
+                else:
+                    result.update(status="timing_insufficient", timing_reason=(
+                        "server_longer_than_jdbc" if server_ps > result["jdbc_ns"] * 1000
+                        else "server_interval_outside_jdbc"))
             results.append(result)
     uses = Counter((row["server"]["thread"], row["server"]["event"]) for row in results if "server" in row)
     for row in results:
         if "server" in row and uses[(row["server"]["thread"], row["server"]["event"])] > 1:
             row["status"] = "ambiguous"
-            for key in ("server", "server_ns", "outside_statement_ns", "clock_offset_bounds_ns", "nested",
+            row["candidate_status"] = "ambiguous"
+            for key in ("server", "server_ns", "outside_statement_ns", "timing_reason", "clock_offset_bounds_ns", "nested",
                         "overlapping_background_sync"):
-                del row[key]
+                row.pop(key, None)
     counts["slow_truncated"] = counts["slow"] - counts["slowRetained"]
     counts["normal_retained"] = len(results) - counts["slowRetained"]
     by_status = {group: dict(Counter(row["status"] for row in results if row["client"]["slow"] == slow))
@@ -156,21 +168,39 @@ def review(lease, records):
             "slow_threshold_ns": source["slowThresholdNs"], "samples": results}
 
 
+def select_timeline(folder, timeline):
+    """用归档运行标识和稳态报告的精确起点确认业务时间线来源。"""
+    selected = [row for row in timeline["rounds"] if row["round"] == folder.name]
+    if len(selected) != 1:
+        raise ValueError(f"业务时间线未唯一指向轮次 {folder.name}")
+    business = selected[0]
+    report = json.loads((folder / "steady-summary.json").read_bytes())
+    run_id = folder.parent.parent.name
+    start_ns = int(Decimal(report["start_at_epoch"]) * 1_000_000_000)
+    if "run_id" not in business or "steady_start_ns" not in business:
+        raise ValueError("业务时间线缺少运行标识或稳态起始时间，请从本轮归档重新生成")
+    if business["run_id"] != run_id:
+        raise ValueError(f"业务时间线运行标识不一致，期望 {run_id}，实际 {business['run_id']}")
+    if business["steady_start_ns"] != start_ns:
+        raise ValueError(f"业务时间线稳态起始时间不一致，期望 {start_ns} ns，实际 {business['steady_start_ns']} ns")
+    return business
+
+
 def read(folder, timeline=None):
-    """从单轮目录加载原始客户端与服务端回执。"""
+    """从单轮目录加载原始提交回执，并按稳态报告的起点关联业务秒。"""
+    folder = folder.resolve()
+    business = select_timeline(folder, timeline) if timeline is not None else None
     lease = json.loads((folder / "pool-leases.json").read_bytes())
     with (folder / "mysql-commits.jsonl").open() as stream:
         result = review(lease, [json.loads(line) for line in stream])
-    if timeline is not None:
-        selected = [row for row in timeline["rounds"] if row["round"] == folder.name]
-        if len(selected) != 1:
-            raise ValueError("业务时间线未唯一指向本轮")
-        business = selected[0]
+    if business is not None:
+        start_ns = business["steady_start_ns"]
         seconds = {row["second"]: row for row in business.get("warmup_seconds", []) + business["seconds"]}
         for row in result["samples"]:
-            second = row["steady_start_offset_ns"] // 1_000_000_000
+            second = (row["client"]["startNs"] - start_ns) // 1_000_000_000
             row["business_second"] = seconds.get(second)
-        result["timeline"] = {"round": folder.name, "full_rate_start_second": timeline.get("full_rate_start_second")}
+        result["timeline"] = {"run_id": business["run_id"], "round": folder.name, "steady_start_ns": start_ns,
+                              "full_rate_start_second": timeline.get("full_rate_start_second")}
     return result
 
 
@@ -181,7 +211,11 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     timeline = json.loads(args.timeline.read_bytes()) if args.timeline else None
-    args.out.write_text(json.dumps(read(args.round, timeline), ensure_ascii=False, indent=2) + "\n")
+    try:
+        result = read(args.round, timeline)
+    except ValueError as error:
+        parser.error(str(error))
+    args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
 
 
 if __name__ == "__main__":

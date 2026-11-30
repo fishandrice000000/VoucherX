@@ -148,6 +148,7 @@ def analyze(report, row, warmup, all_traces, include_warmup=False):
     ack_delay = [float((ack[key] - terminal[key]) * 1000) for key in tail & ack.keys() & terminal.keys()
                  if ack[key] >= terminal[key]]
     return {
+        "run_id": report.parent.name, "steady_start_ns": int(start * 1_000_000_000),
         "round": row["round"], "terminal_p99_ms": pairs["p99_ms"], "pairs": len(pairs["paired_ms"]),
         "tail_count": len(tail), "pending_at_steady_start": seconds[-first]["pending_at_start"],
         "tail_terminal_to_ack_p99_ms": percentile(ack_delay),
@@ -165,11 +166,12 @@ def main():
     parser.add_argument("--include-warmup", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    measurement = read(args.report.parent / "measurement.json")
+    folder = args.report.resolve()
+    measurement = read(folder.parent / "measurement.json")
     warmup = measurement["warmup_seconds"]
     traces = read(args.trace_pairs) if args.trace_pairs else []
-    report = read(args.report / "steady-summary.json")
-    rows = [analyze(args.report, row, warmup, traces, args.include_warmup) for row in report["rounds"]]
+    report = read(folder / "steady-summary.json")
+    rows = [analyze(folder, row, warmup, traces, args.include_warmup) for row in report["rounds"]]
     output = {"rounds": rows}
     if args.include_warmup:
         ramp = measurement.get("half_claim_rate_seconds", 0)

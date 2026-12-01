@@ -109,9 +109,31 @@ WHERE THREAD_ID=PS_CURRENT_THREAD_ID() AND SQL_TEXT=CONCAT('SELECT ',QUOTE('{tok
     return {**event, "sent_ns": start, "received_ns": end}
 
 
-def event_query(previous, current):
+def grant_statements(previous, current):
+    """只导出目标语句的类别与计时，原始 SQL 和绑定值留在临时库。"""
+    return f"""
+SELECT JSON_OBJECT('type','event','kind','grant_sql','thread',e.THREAD_ID,'event',e.EVENT_ID,
+  'session',t.PROCESSLIST_ID,'os_tid',t.THREAD_OS_ID,'start_ps',e.TIMER_START,'end_ps',e.TIMER_END,'op',
+  CASE
+    WHEN e.EVENT_NAME='statement/sql/insert' AND e.SQL_TEXT LIKE '%INTO user_coupon%' THEN 'insert_coupon'
+    WHEN e.EVENT_NAME='statement/sql/update' AND e.SQL_TEXT LIKE '%UPDATE claim_request%'
+      AND e.SQL_TEXT LIKE '%SUCCEEDED%' THEN 'complete_claim'
+    WHEN e.EVENT_NAME='statement/sql/select' AND e.SQL_TEXT LIKE '%@@%transaction_read_only%' THEN 'read_only'
+    WHEN e.EVENT_NAME='statement/sql/select' AND e.SQL_TEXT LIKE '%FROM claim_request%'
+      AND e.SQL_TEXT NOT LIKE '%FOR UPDATE%' THEN 'read_claim'
+    WHEN e.EVENT_NAME='statement/sql/select' AND e.SQL_TEXT LIKE '%FROM coupon_activity%' THEN 'read_activity'
+  END) AS payload
+FROM performance_schema.events_statements_history_long e
+JOIN performance_schema.threads t ON t.THREAD_ID=e.THREAD_ID
+WHERE t.PROCESSLIST_USER='voucherx' AND e.TIMER_END > {previous} AND e.TIMER_END <= {current}
+  AND e.EVENT_NAME IN ('statement/sql/select','statement/sql/insert','statement/sql/update')
+HAVING JSON_TYPE(JSON_EXTRACT(payload,'$.op'))='STRING';
+"""
+
+
+def event_query(previous, current, grant_sql=False):
     """在相邻时间标记间读取事件，保留历史表起点以识别覆盖。"""
-    selections = []
+    selections = [grant_statements(previous, current)] if grant_sql else []
     for kind, table in HISTORY.items():
         filters = {
             "statements": "e.EVENT_NAME='statement/sql/commit'",
@@ -144,9 +166,22 @@ def collect(app, stop, ready):
             def write(row):
                 output.write(json.dumps(row, separators=(",", ":")) + "\n")
 
-            if client.query(SETUP):
+            setup = SETUP
+            if app.sql_probe:
+                setup += """UPDATE performance_schema.setup_instruments SET ENABLED='YES', TIMED='YES'
+                            WHERE NAME IN ('statement/sql/select','statement/sql/insert','statement/sql/update');"""
+            if client.query(setup):
                 raise RuntimeError("MySQL 提交采集初始化返回了意外数据")
-            rows = [json.loads(line) for line in client.query(METADATA)]
+            metadata_sql = METADATA
+            if app.sql_probe:
+                metadata_sql += """SELECT JSON_OBJECT('type','target_instrument','name',NAME,
+                    'enabled',ENABLED,'timed',TIMED) FROM performance_schema.setup_instruments
+                    WHERE NAME IN ('statement/sql/select','statement/sql/insert','statement/sql/update');"""
+            rows = [json.loads(line) for line in client.query(metadata_sql)]
+            if app.sql_probe and {r["name"] for r in rows if r["type"] == "target_instrument"
+                                  and r["enabled"] == r["timed"] == "YES"} != {
+                                      "statement/sql/select", "statement/sql/insert", "statement/sql/update"}:
+                raise RuntimeError("发券语句未启用服务端计时")
             metadata = rows[0]
             consumers = [row for row in rows if row["type"] == "consumer"]
             if (not metadata["performance_schema"] or any(metadata[key] <= 0 for key in HISTORY)
@@ -154,7 +189,8 @@ def collect(app, stop, ready):
                     or not any(row.get("name") == "statement/sql/commit" and row["timed"] == "YES"
                                and row["enabled"] == "YES" for row in rows)):
                 raise RuntimeError("MySQL 提交事件历史或计时未启用")
-            write({"type": "setup", "rows": rows, "interval_s": INTERVAL_S,
+            write({"type": "setup", "grant_sql": app.sql_probe, "run": app.work.parent.parent.name,
+                   "round": app.work.name, "rows": rows, "interval_s": INTERVAL_S,
                    "wait_detail_min_ps": WAIT_DETAIL_MIN_PS})
             previous = calibrate(client, 0)
             write({"type": "calibration", **previous})
@@ -169,7 +205,7 @@ def collect(app, stop, ready):
                 if current["end_ps"] <= previous["end_ps"]:
                     raise RuntimeError("MySQL 事件计时未向前推进")
                 write({"type": "calibration", **current})
-                batch = [json.loads(line) for line in client.query(event_query(previous["end_ps"], current["end_ps"]))]
+                batch = [json.loads(line) for line in client.query(event_query(previous["end_ps"], current["end_ps"], app.sql_probe))]
                 write({"type": "batch", "from_ps": previous["end_ps"], "to_ps": current["end_ps"],
                        "started_ns": started, "finished_ns": time.time_ns(), "rows": batch})
                 previous = current

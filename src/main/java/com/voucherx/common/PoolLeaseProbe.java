@@ -67,6 +67,8 @@ public final class PoolLeaseProbe {
     private final Map<Long, List<Map<String, Object>>> tails = new TreeMap<>();
     /** 是否记录独立的提交事件明细。 */
     private final boolean commitDetails;
+    /** 是否为采样发券操作关联服务端语句。 */
+    private final boolean grantSqlDetails;
     /** 按 JDBC 调用完成秒保存提交计数与限量样本。 */
     private final Map<Long, CommitSecond> commitSeconds = new TreeMap<>();
     /** 与业务稳态时间线对齐的整秒起点，设定前归到开压前计数。 */
@@ -83,8 +85,11 @@ public final class PoolLeaseProbe {
     /**
      * 启用申请号关联，等评测端发送稳态时间原点。
      * @param commitDetails 是否在连接统计之外采集独立提交样本
+     * @param grantSqlDetails 是否记录发券查询和写入的物理会话
      */
-    PoolLeaseProbe(@Value("${voucherx.observation.pool-commit-details:false}") boolean commitDetails) {
+    PoolLeaseProbe(@Value("${voucherx.observation.pool-commit-details:false}") boolean commitDetails,
+            @Value("${voucherx.observation.grant-sql-details:false}") boolean grantSqlDetails) {
+        this.grantSqlDetails = grantSqlDetails;
         this.commitDetails = commitDetails;
         enabled = true;
     }
@@ -274,7 +279,7 @@ public final class PoolLeaseProbe {
     }
 
     /**
-     * 保留连接正常委托，仅对归还、提交和库存语句计时。
+     * 记录归还、提交和库存更新，开启专项诊断时为采样发券语句关联物理会话。
      * @param connection Hikari 返回的逻辑连接
      * @param lease 本次借用记录
      * @param method 调用的连接方法
@@ -322,6 +327,11 @@ public final class PoolLeaseProbe {
                             lease.stock.add(new Interval(start, System.nanoTime()));
                         }
                     });
+        }
+        if (grantSqlDetails && name.equals("prepareStatement") && result instanceof PreparedStatement statement
+                && lease.request != null && (lease.stage == Stage.GRANT_PREPARE || lease.stage == Stage.GRANT_WRITE)) {
+            return GrantSqlProbe.wrap(statement, (String) args[0], lease.stage == Stage.GRANT_PREPARE,
+                    lease.session, lease.request, lease.id);
         }
         return result;
     }

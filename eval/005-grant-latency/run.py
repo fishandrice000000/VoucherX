@@ -129,6 +129,7 @@ class DiagnosticApplication(run.Application):
     lease_experiment = False
     pool_probe = False
     commit_probe = False
+    sql_probe = False
     warmup = 90
 
     def __init__(self, *args, **kwargs):
@@ -144,6 +145,8 @@ class DiagnosticApplication(run.Application):
             self.settings["voucherx.observation.pool-leases"] = True
         if self.commit_probe:
             self.settings["voucherx.observation.pool-commit-details"] = True
+        if self.sql_probe:
+            self.settings["voucherx.observation.grant-sql-details"] = True
         self.environment["SPRING_APPLICATION_JSON"] = json.dumps(self.settings, separators=(",", ":"))
 
     def start_commit_collection(self):
@@ -275,7 +278,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--phase", required=True, choices=("smoke", "diagnosis", "compare", "capacity",
                                                           "lease-smoke", "lease-off", "lease-on",
-                                                          "commit-smoke", "commit-reference", "commit-diagnosis"))
+                                                          "commit-smoke", "commit-reference", "commit-diagnosis",
+                                                          "sql-smoke", "sql-diagnosis"))
     args = parser.parse_args()
     rate, threads, warmup, steady, ramp = {
         "smoke": (100, [16], 15, 60, 0),
@@ -285,6 +289,8 @@ def main():
         "lease-smoke": (100, [16], 15, 60, 0),
         "lease-off": (260, [16], 90, 180, 45),
         "lease-on": (260, [16], 90, 180, 45),
+        "sql-smoke": (100, [16], 15, 60, 0),
+        "sql-diagnosis": (260, [16], 90, 180, 45),
         "commit-smoke": (100, [16], 15, 60, 0),
         "commit-reference": (260, [16], 90, 180, 45),
         "commit-diagnosis": (260, [16], 90, 180, 45),
@@ -307,14 +313,15 @@ def main():
     for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, run.interrupted)
     run.arguments = arguments
-    DiagnosticApplication.lease_experiment = args.phase.startswith(("lease-", "commit-"))
+    DiagnosticApplication.sql_probe = args.phase.startswith("sql-")
+    DiagnosticApplication.lease_experiment = args.phase.startswith(("lease-", "commit-", "sql-"))
     DiagnosticApplication.pool_probe = DiagnosticApplication.lease_experiment and args.phase != "lease-off"
-    DiagnosticApplication.commit_probe = args.phase in ("commit-smoke", "commit-diagnosis")
+    DiagnosticApplication.commit_probe = DiagnosticApplication.sql_probe or args.phase in ("commit-smoke", "commit-diagnosis")
     DiagnosticApplication.warmup = warmup
     run.Application = DiagnosticApplication
     run.run_load = observed_load
     run.sample_admission = observe.observe
-    if args.phase.startswith("commit-"):
+    if args.phase.startswith(("commit-", "sql-")):
         run.Services = CommitServices
     run.Services.snapshot = observe.observed_snapshot
     run.run_capacity = lambda db, options: schedule(db, options, warmup, args.phase)

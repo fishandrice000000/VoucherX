@@ -10,3 +10,5 @@
 | [grant-delivery.sql](grant-delivery.sql) | 整轮已发券原号的首次受理和终态确认，以及时间顺序明确且唯一对应的 MQ 发布、处理 span | 按原号列出各段耗时和确认日志行号，可与全量慢请求名单连接 |
 
 自写查询可使用 `rounds`、`spans`、`steady_spans`、`voucherx_http` 和 `business_events`。跨表关联时同时使用 `run_id` 和 `round`。如果一条请求有多个 trace，用业务号找确认事件，再沿各事件的 trace 和 span ID 查链路。
+
+[005-5 发券 SQL 样本](grant-sql.sql) 返回采中调用、对应 JDBC 与驱动只读检查，以及有消费 span 的成功终态业务号，用于核对覆盖分母。

@@ -190,6 +190,14 @@ class ExecutionTest(unittest.TestCase):
             self.assertEqual(parsed["batch"]["retry_invalid_per_round"], 0)
             self.assertEqual(selected["scenario"]["recovery_pending_max"], 7)
 
+    def test_approved_pending_count_applies_only_to_repeated_burst_with_reference_seven(self):
+        template = tomllib.loads(TEMPLATE.read_text())
+        for scene, reference, expected in (("007-3", 7, 8), ("007-3", 6, None), ("007-4", 7, None)):
+            doc = MODULE["make_document"](template, scene, 100, 245, reference, frozen=True)
+            scenario = doc["rounds"][0]["scenario"]
+            self.assertEqual(reference, scenario["recovery_pending_max"])
+            self.assertEqual(expected, scenario.get("recovery_pending_limit"))
+
     def test_calibration_is_three_repetitions_of_only_the_low_steady_stage(self):
         original = tomllib.loads(TEMPLATE.read_text())
         document = MODULE["make_document"](original, "007-4", 75, calibration=True, repeat=3)

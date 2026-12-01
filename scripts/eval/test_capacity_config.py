@@ -76,6 +76,10 @@ class CapacityConfigurationTest(unittest.TestCase):
         self.assertEqual((149.625, 11, 30), (stages[0]["grant_rate_min"], stages[1]["recovery_start_seconds"],
                                             stages[1]["recovery_stable_seconds"]))
         self.assertEqual({"overload_cpu_pct": 76.5, "recovery_pending_max": 7.7}, scenario)
+        for ratio in (0, .10):
+            explicit = {"overload_cpu_pct": 85, "recovery_pending_max": 7, "recovery_pending_limit": 8}
+            effective_performance_limits({"relative_tolerance": ratio}, [], explicit, {})
+            self.assertEqual(8, explicit["recovery_pending_max"])
         self.assertEqual({"cpu": {"min_pct": 45, "max_pct": 77}}, target)
         self.document["thresholds"] = gates
         self.document["rounds"][1]["thresholds"] = {"relative_tolerance": 0}

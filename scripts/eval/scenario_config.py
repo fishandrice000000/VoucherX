@@ -19,7 +19,7 @@ STAGE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
 
 def scenario_settings(value, stages, source):
     """只解释显式元数据；未冻结或未定恢复阈值不会被补成已验收。"""
-    result = {**SCENARIO, **fields(value, SCENARIO, source + ".scenario")}
+    result = {**SCENARIO, **fields(value, set(SCENARIO) | {"recovery_pending_limit"}, source + ".scenario")}
     if not isinstance(result["description"], str):
         raise ValueError(f"{source}.scenario.description 须为字符串")
     for key in ("frozen", "require_overload"):
@@ -28,6 +28,10 @@ def scenario_settings(value, stages, source):
     pending = result["recovery_pending_max"]
     if pending is not None and not finite_number(pending, inclusive=True):
         raise ValueError(f"{source}.scenario.recovery_pending_max 须为非负有限数")
+    if "recovery_pending_limit" in result:
+        limit = result["recovery_pending_limit"]
+        if pending is None or type(limit) is not int or limit < 0:
+            raise ValueError(f"{source}.scenario.recovery_pending_limit 需要恢复参考和非负整数上限")
     if not finite_number(result["overload_cpu_pct"]) or result["overload_cpu_pct"] > 100:
         raise ValueError(f"{source}.scenario.overload_cpu_pct 须在 (0, 100] 内")
     if not positive_integer(result["minimum_valid_trials"]):

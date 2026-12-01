@@ -41,6 +41,22 @@ class ScenarioConfigurationTest(unittest.TestCase):
         return configure({"out": self.folder / "out", "jar": self.jar, **cli}, self.root,
                          self.document if document is None else document)
 
+    def test_integer_pending_override_requires_reference_and_is_applied_once(self):
+        doc = deepcopy(self.document)
+        doc["thresholds"] = {"relative_tolerance": .10}
+        scenario = doc["rounds"][0]["scenario"]
+        scenario["recovery_pending_limit"] = 8
+        with self.assertRaisesRegex(ValueError, "recovery_pending_limit"):
+            self.parse(doc)
+        scenario["recovery_pending_max"] = 7
+        trial = self.parse(doc).rounds["pulse"]
+        self.assertEqual(8, round_archive(trial)["scenario"]["recovery_pending_max"])
+        self.assertEqual(7, scenario["recovery_pending_max"])
+        for invalid in (-1, 7.7, True):
+            scenario["recovery_pending_limit"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "recovery_pending_limit"):
+                self.parse(doc)
+
     def test_total_duration_boundaries_and_actual_request_budget(self):
         result = self.parse()
         options = result.rounds["pulse"].options

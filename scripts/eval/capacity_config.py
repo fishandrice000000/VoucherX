@@ -146,6 +146,8 @@ def effective_performance_limits(gates, stages, scenario, targets):
     limits = steady_threshold_settings(gates)
     tolerance = Decimal(str(gates.get("relative_tolerance", 0)))
     if not tolerance:
+        if scenario and "recovery_pending_limit" in scenario:
+            scenario["recovery_pending_max"] = scenario["recovery_pending_limit"]
         return limits
 
     def boundary(value, *, lower):
@@ -162,7 +164,8 @@ def effective_performance_limits(gates, stages, scenario, targets):
     if scenario:
         scenario["overload_cpu_pct"] = boundary(scenario["overload_cpu_pct"], lower=True)
         if scenario.get("recovery_pending_max") is not None:
-            scenario["recovery_pending_max"] = boundary(scenario["recovery_pending_max"], lower=False)
+            scenario["recovery_pending_max"] = scenario.get(
+                "recovery_pending_limit", boundary(scenario["recovery_pending_max"], lower=False))
     if "cpu" in targets:
         cpu = targets["cpu"]
         cpu["min_pct"] = boundary(cpu["min_pct"], lower=True)

@@ -12,7 +12,7 @@
 | [004](004-otel-capacity/README.md) | 四个服务 vCPU 下的 OTel 容量对照 | [004-1](004-otel-capacity/004-1.md) 保留原始结果。[004-2](004-otel-capacity/004-2.md) 的 240+10 对照中，全采样少发 15.5%–16.1%，10% 少发 3.2%–3.7%。[004-3](004-otel-capacity/004-3.md) 的低采样档均未守住 240+10。[004-4](004-otel-capacity/004-4.md) 采用 003-2 的 260+10，5% 三轮均通过，2% 与 1% 各通过 1/3 |
 | [005](005-grant-latency/README.md) | 260+10 的发券消费等待、提交延时与轮间静置 | [005-1](005-grant-latency/005-1.md) 定位客户端积压和普通池等待。[005-2](005-grant-latency/005-2.md) 测量连接持有时间。[005-3](005-grant-latency/005-3.md) 配对 JDBC 与 MySQL 提交。[005-4](005-grant-latency/005-4.md) 完成 24 次轮间静置对照，积压改善尚未稳定复现 |
 | [006](006-cpu-operating-range/README.md) | 当前配置下的 CPU 50%–70% 运行区间 | [006-1](006-cpu-operating-range/006-1.md) 已收工，采用 175+10 基线；共 12 轮整窗通过，175 档六个长窗 CPU 均值 65.47%–66.10%，偶发短时波动经用户接受并保留记录 |
-| [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md) |
+| [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

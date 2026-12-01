@@ -1367,14 +1367,165 @@
     {
       "id": "hotspot-background",
       "description": "热点活动叠加背景流量",
-      "status": "candidate",
-      "frozen": false,
+      "status": "baseline",
+      "frozen": true,
       "minimum_valid_trials": 5,
-      "valid_trials": 0,
-      "passed_trials": 0,
+      "valid_trials": 5,
+      "passed_trials": 5,
       "candidate_config": "candidates.toml",
       "round_name": "hotspot-background",
-      "evidence": []
+      "evidence": [
+        {
+          "reference": 1,
+          "round_json_pointer": "/rounds/0",
+          "steady_summary": "raw/pending8-ab-review/h255/confirmation/round-1.json",
+          "steady_summary_sha256": "d9e769385127df509ea720230b8192451dd18d5cdb83e0761d453e7da5261242",
+          "measurement_summary": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/001-fixed-hotspot-background-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "891f38222697ce5dab6019a0c5efbb101cddfab9b1e92d544b962ceb34dc161a",
+          "environment": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/001-fixed-hotspot-background-configured/report/environment.json",
+          "source_config": "raw/pending8-ab-review/h255/confirmation/input.toml",
+          "source_config_sha256": "597cbf2bd77b2450824ff877afc21588b34de3f3d5ea539a00bb7b319cb69bf2",
+          "measurement_config": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "3990c595c7989e3b9ae65c00f733f03281ef653632d1db5401dce418252f3f06",
+          "commit": "4e1341df787550652099a07acc772671d14be0c5",
+          "scoring_commit": "a4a5092ea5b7025e321023e8feb273e9cb539f93",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "082f7cd24c5b87b423c5750ac3fa67477b389632b8d0ac228c963468dcd6fce3",
+          "configuration_sha256": "2fad48554cb1903a731ff88098091175d406521964132a15d5a7226f691dc551"
+        },
+        {
+          "reference": 2,
+          "round_json_pointer": "/rounds/0",
+          "steady_summary": "raw/pending8-ab-review/h255/confirmation/round-2.json",
+          "steady_summary_sha256": "362f8b45abaaab38d14826f4a21c6760fa96a8b59574957d5c916f96710c3e4d",
+          "measurement_summary": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/002-fixed-hotspot-background-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "fd38639fcd4cc419cd49368005365678848dcb81a5a0490b1149b4623d2a4acb",
+          "environment": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/002-fixed-hotspot-background-configured/report/environment.json",
+          "source_config": "raw/pending8-ab-review/h255/confirmation/input.toml",
+          "source_config_sha256": "597cbf2bd77b2450824ff877afc21588b34de3f3d5ea539a00bb7b319cb69bf2",
+          "measurement_config": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "3990c595c7989e3b9ae65c00f733f03281ef653632d1db5401dce418252f3f06",
+          "commit": "4e1341df787550652099a07acc772671d14be0c5",
+          "scoring_commit": "a4a5092ea5b7025e321023e8feb273e9cb539f93",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "082f7cd24c5b87b423c5750ac3fa67477b389632b8d0ac228c963468dcd6fce3",
+          "configuration_sha256": "2fad48554cb1903a731ff88098091175d406521964132a15d5a7226f691dc551"
+        },
+        {
+          "reference": 3,
+          "round_json_pointer": "/rounds/0",
+          "steady_summary": "raw/pending8-ab-review/h255/confirmation/round-3.json",
+          "steady_summary_sha256": "83ecbbad2a5bd927a318cbebf4e7bb45b47a2f5c7b8f9442f58c81b8da528289",
+          "measurement_summary": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/003-fixed-hotspot-background-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "7aab8ba77578931acfd956b4e13315eba62d23a705f7372e92dee9d0d36132b2",
+          "environment": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/003-fixed-hotspot-background-configured/report/environment.json",
+          "source_config": "raw/pending8-ab-review/h255/confirmation/input.toml",
+          "source_config_sha256": "597cbf2bd77b2450824ff877afc21588b34de3f3d5ea539a00bb7b319cb69bf2",
+          "measurement_config": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "3990c595c7989e3b9ae65c00f733f03281ef653632d1db5401dce418252f3f06",
+          "commit": "4e1341df787550652099a07acc772671d14be0c5",
+          "scoring_commit": "a4a5092ea5b7025e321023e8feb273e9cb539f93",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "082f7cd24c5b87b423c5750ac3fa67477b389632b8d0ac228c963468dcd6fce3",
+          "configuration_sha256": "2fad48554cb1903a731ff88098091175d406521964132a15d5a7226f691dc551"
+        },
+        {
+          "reference": 4,
+          "round_json_pointer": "/rounds/0",
+          "steady_summary": "raw/pending8-ab-review/h255/confirmation/round-4.json",
+          "steady_summary_sha256": "842566e1c06e0b4815ae5efbf7d9b4be5d432ccf529922e8fc12212c476bb1d8",
+          "measurement_summary": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/004-fixed-hotspot-background-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "a28675291916b4061d5c3733cabb74862ce04bcef36225559202af5acf4f6d44",
+          "environment": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/004-fixed-hotspot-background-configured/report/environment.json",
+          "source_config": "raw/pending8-ab-review/h255/confirmation/input.toml",
+          "source_config_sha256": "597cbf2bd77b2450824ff877afc21588b34de3f3d5ea539a00bb7b319cb69bf2",
+          "measurement_config": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "3990c595c7989e3b9ae65c00f733f03281ef653632d1db5401dce418252f3f06",
+          "commit": "4e1341df787550652099a07acc772671d14be0c5",
+          "scoring_commit": "a4a5092ea5b7025e321023e8feb273e9cb539f93",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "082f7cd24c5b87b423c5750ac3fa67477b389632b8d0ac228c963468dcd6fce3",
+          "configuration_sha256": "2fad48554cb1903a731ff88098091175d406521964132a15d5a7226f691dc551"
+        },
+        {
+          "reference": 5,
+          "round_json_pointer": "/rounds/0",
+          "steady_summary": "raw/pending8-ab-review/h255/confirmation/round-5.json",
+          "steady_summary_sha256": "209543bc506c381d98d3ee1a72f8d1c2e3faead369f16c6e6e339fd5988f2978",
+          "measurement_summary": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/005-fixed-hotspot-background-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "e4aa137bb906c3aaeddd87415b10d415c319a0f5a736133be06c8d25ae0c2537",
+          "environment": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/report/scenarios/hotspot-background/attempts/005-fixed-hotspot-background-configured/report/environment.json",
+          "source_config": "raw/pending8-ab-review/h255/confirmation/input.toml",
+          "source_config_sha256": "597cbf2bd77b2450824ff877afc21588b34de3f3d5ea539a00bb7b319cb69bf2",
+          "measurement_config": "raw/tolerance-10-ab/007-4/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "3990c595c7989e3b9ae65c00f733f03281ef653632d1db5401dce418252f3f06",
+          "commit": "4e1341df787550652099a07acc772671d14be0c5",
+          "scoring_commit": "a4a5092ea5b7025e321023e8feb273e9cb539f93",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "082f7cd24c5b87b423c5750ac3fa67477b389632b8d0ac228c963468dcd6fce3",
+          "configuration_sha256": "2fad48554cb1903a731ff88098091175d406521964132a15d5a7226f691dc551"
+        }
+      ],
+      "report": "007-4.md",
+      "evaluated_status": "qualified",
+      "scene_matched_trials": 5,
+      "eligible_trials": 5,
+      "formal_groups": [
+        {
+          "group": "confirmation/frozen",
+          "rate": 255,
+          "expected_slots": 5,
+          "valid": 5,
+          "business": 4,
+          "matching": 5,
+          "eligible": 4,
+          "qualified": false,
+          "closed_early": null
+        }
+      ],
+      "selected_rate": 255,
+      "recovery_pending_limit": 8,
+      "relative_tolerance": 0.1,
+      "evidence_origin": "007-4 的五个 255+10 正式确认轮按上限 8 笔复算",
+      "pending_reference": {
+        "value": 7,
+        "source": "007-4/calibration/low-ab"
+      },
+      "configuration": {
+        "source_config": "raw/pending8-ab-review/h255/confirmation/input.toml",
+        "sha256": "597cbf2bd77b2450824ff877afc21588b34de3f3d5ea539a00bb7b319cb69bf2"
+      },
+      "summary": {
+        "峰段CPU均值": {
+          "min": 84.5051457676745,
+          "max": 86.04595620647748,
+          "mean": 85.53435085925308,
+          "median": 85.87494053444736
+        },
+        "峰段CPU采样峰值": {
+          "min": 89.64583333333333,
+          "max": 91.37248776424033,
+          "mean": 90.72255573955775,
+          "median": 90.75687568756875
+        },
+        "峰段入口P99毫秒": {
+          "min": 77.37625899608247,
+          "max": 125.54055100190453,
+          "mean": 91.67362259904621,
+          "median": 84.28453300439287
+        },
+        "峰段终态P99毫秒": {
+          "min": 94.285959,
+          "max": 152.441472,
+          "mean": 114.2575234,
+          "median": 106.183407
+        }
+      }
     }
   ]
 }

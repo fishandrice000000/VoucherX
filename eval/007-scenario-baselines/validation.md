@@ -68,6 +68,10 @@ WSL 的稳态入口测试 112 项、007 编排器测试 16 项全部通过。覆
 
 007-3 的最终整数上限为 8，另以同一套规则复算 245/s 和 250/s 的完整归档，逐轮核对原始 CPU、延迟、核销成功率、限流和实际负载。[统一评分回执](raw/pending8-review/summary.json)
 
-原门槛共复算 27 个完整试次、复核 15 份配置。试次清理至下一轮写入计划的最短间隔 60.193 秒。[逐轮核验](raw/validation/recount-checks.json)
+原门槛共复算 27 个完整试次和 128 个阶段 CPU 均值及峰值，核对 15 份配置。试次清理至下一轮写入计划的最短间隔 60.193 秒。上轮停发至下一轮起发为 142.00–299.30 秒，包含排空、清理、静置和部署。外层压测任务退出码为 143，离线校验退出码为 0。[逐轮核验](raw/validation/recount-checks.json) · [间隔回执](raw/validation/intervals.json) · [环境收尾](raw/validation/host-completion.json)
 
-245/s 新门槛共复算 6 个完整试次、复核 2 份配置。试次清理至下一轮写入计划的最短间隔 60.366 秒。[逐轮核验](raw/tolerance-10-245/validation/recount-checks.json)
+245/s 新门槛共复算 6 个完整试次和 48 个阶段 CPU 均值及峰值，核对 2 份配置。试次清理至下一轮写入计划的最短间隔 60.366 秒。上轮停发至下一轮起发为 171.79–180.13 秒，包含排空、清理、静置和部署。外层压测任务退出码为 0，离线校验退出码为 0。[逐轮核验](raw/tolerance-10-245/validation/recount-checks.json) · [间隔回执](raw/tolerance-10-245/validation/intervals.json) · [环境收尾](raw/tolerance-10-245/validation/host-completion.json)
+
+双活动新门槛共复算 9 个完整试次和 36 个阶段 CPU 均值及峰值，核对 4 份配置。试次清理至下一轮写入计划的最短间隔 60.191 秒。上轮停发至下一轮起发为 142.18–159.43 秒，包含排空、清理、静置和部署。外层压测任务退出码为 143，离线校验退出码为 0。[逐轮核验](raw/tolerance-10-ab/validation/recount-checks.json) · [间隔回执](raw/tolerance-10-ab/validation/intervals.json) · [环境收尾](raw/tolerance-10-ab/validation/host-completion.json)
+
+007-4 的正式五轮统一按恢复积压上限 8 笔复算。逐轮核对原始 CPU、延迟、核销成功率、限流和实际负载。[双活动复核回执](raw/pending8-ab-review/summary.json)

@@ -1,6 +1,6 @@
 # 007 实测配置
 
-实测文件逐字复制对应批次实际使用的 TOML。007-3 正式轮统一评分配置记录按最终通过线复核时使用的输入。核销固定 10/s。部署 JAR 与 Agent 的 SHA-256 见 [执行验证](../validation.md)。在 WSL 仓库根目录，可使用通用入口预览配置。
+实测文件逐字复制对应批次实际使用的 TOML。007-3 与 007-4 正式轮统一评分配置记录按最终通过线复核时使用的输入。核销固定 10/s。部署 JAR 与 Agent 的 SHA-256 见 [执行验证](../validation.md)。在 WSL 仓库根目录，可使用通用入口预览配置。
 
 ```bash
 scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/configs/007-2-exploration-h260.toml --dry-run
@@ -26,3 +26,8 @@ scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/configs/007-2-ex
 | 007-3 | 原门槛探索 | H255 | 1 | [007-3-exploration-h255.toml](007-3-exploration-h255.toml) | 62d6346745a5e7c6d7d74670207838e804d109b5816a65d324ff1594fa9ad38f |
 | 007-3 | 原门槛正式 | H250 | 5 | [007-3-confirmation-h250.toml](007-3-confirmation-h250.toml) | 12f9f5b289e3ca434e837fa0254b6772f0310b73e9ef6a0487b31225d3c3f100 |
 | 007-3 | 正式轮统一评分 | H245 | 5 | [007-3-confirmation-h245-pending8.toml](007-3-confirmation-h245-pending8.toml) | a5e0851692725e2c7e2405dd4cfecaf607ccfea5116642836052d7f26d887e4e |
+| 007-4 | 双活动校准 | L100 | 3 | [007-4-calibration-l100.toml](007-4-calibration-l100.toml) | 92a7e3bdccd02d17b77d4fb491b0d93b826cd68c12957eca36a6c73af57b359f |
+| 007-4 | 探索 | H250 | 1 | [007-4-exploration-h250.toml](007-4-exploration-h250.toml) | 7532768601175ab665bde6b8280259b68ebc29ff1d82b6e3ba210f657a523cd1 |
+| 007-4 | 探索 | H255 | 1 | [007-4-exploration-h255.toml](007-4-exploration-h255.toml) | 25faab3f736c0028ab969cfbf196d2d39b75d08fe3c13caac879388175e216c9 |
+| 007-4 | 正式轮统一评分 | H255 | 5 | [007-4-confirmation-h255-pending8.toml](007-4-confirmation-h255-pending8.toml) | 597cbf2bd77b2450824ff877afc21588b34de3f3d5ea539a00bb7b319cb69bf2 |
+| 007-4 | 确认 | H255 | 5 | [007-4-confirmation-h255.toml](007-4-confirmation-h255.toml) | 3990c595c7989e3b9ae65c00f733f03281ef653632d1db5401dce418252f3f06 |

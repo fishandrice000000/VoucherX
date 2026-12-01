@@ -44,15 +44,20 @@ def join_resource_samples(folder, seconds, start_ms, first=0):
         return seconds[index] if 0 <= index < len(seconds) else None
 
     cpu = json_lines(folder / "cpu.jsonl")
+    affinity = folder / "cpu-affinity.json"
+    service_cores = ["cpu4", "cpu5", "cpu6", "cpu7"]
+    if affinity.is_file():
+        from experiment import parse_cpu_list
+        service_cores = [f"cpu{index}" for index in sorted(parse_cpu_list(read(affinity)["service"], "service"))]
     for left, right in zip(cpu, cpu[1:]):
         if (row := point(right["wall_ns"] // 1_000_000)) is None:
             continue
         busy = []
-        for core in ("cpu4", "cpu5", "cpu6", "cpu7"):
+        for core in service_cores:
             total, idle, io, steal = (b - a for a, b in zip(left["cores"][core], right["cores"][core]))
             if total > 0:
                 busy.append((total - idle - io - steal) * 100 / total)
-        if len(busy) == 4:
+        if len(busy) == len(service_cores):
             row["service_cpu_pct"] = mean(busy)
     mysql = [r for r in json_lines(folder / "mysql-waits.jsonl") if "data" in r]
     for left, right in zip(mysql, mysql[1:]):
@@ -130,7 +135,7 @@ def analyze(report, row, warmup, all_traces, include_warmup=False):
         point["estimated_waiting_peak"] = max(point.get("estimated_waiting_peak", 0), estimated_waiting)
         point["active_peak"] = max(point["active_peak"], data["activity"]["callbacks"])
         point["permits_peak"] = max(point["permits_peak"], data["activity"]["permits"])
-        if len(broker := data.get("brokerQueues", [])) == 8:
+        if len(broker := data.get("brokerQueues", [])) == len(data["queues"]):
             point["broker_not_pulled"] = sum(max(0, q["maxOffset"] - q["brokerPullOffset"]) for q in broker)
         for name, pool in data["pools"].items():
             fields = point.setdefault("pools", {}).setdefault(name, defaultdict(int))

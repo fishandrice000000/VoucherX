@@ -36,7 +36,10 @@ def verify(lease, report):
             completed += row["completedHoldNs"]
     assert returned + lease["preAnchorReturns"] == lease["returned"], "逐秒归还数与整轮不同"
     assert held == completed if not lease["active"] else held >= completed, "分秒持有时长与归还合计不同"
-    assert max(ordinary) <= 32_000_000_000 and max(redemption) <= 4_000_000_000, "连接占用超过池上限"
+    ordinary_capacity = report.get("ordinary_pool", 32)
+    redemption_capacity = report.get("redemption_pool", 4)
+    assert max(ordinary) <= ordinary_capacity * 1_000_000_000, "普通池连接占用超过池上限"
+    assert max(redemption) <= redemption_capacity * 1_000_000_000, "核销池连接占用超过池上限"
     return {
         "clock_delta_ns": clock_delta,
         "ordinary_peak_connection_ms": max(ordinary) / 1e6,

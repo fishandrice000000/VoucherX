@@ -2,6 +2,7 @@
 from collections import Counter
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import subprocess
 from statistics import mean, median
@@ -32,6 +33,17 @@ def observe_load(options, app, rows, seconds, during=None):
     if state != "inactive":
         raise RuntimeError(f"压测前校时状态为 {state}")
     write_json(app.log.parent / "clock-sync.json", {"before_load": state})
+    if app.services.cpu:
+        cpu = app.services.cpu
+        groups = {"service": run.cpu_list(cpu.service), "driver": run.cpu_list(cpu.driver)}
+        if getattr(cpu, "collector", None):
+            groups["collector"] = run.cpu_list(cpu.collector)
+        write_json(app.log.parent / "cpu-affinity.json", groups)
+    elif getattr(options, "measurement", None):
+        write_json(app.log.parent / "cpu-affinity.json", {
+            "service": run.cpu_list(os.sched_getaffinity(app.process.pid)),
+            "driver": run.cpu_list(os.sched_getaffinity(0)),
+        })
     db = app.services
     write_json(app.log.parent / "buckets-before.json", bucket_snapshot(db))
     paths = {}
@@ -77,6 +89,25 @@ def observed_snapshot(db):
     return result
 
 
+def cpu_groups(work):
+    """读取该轮归档的 CPU 分组；早期缺少分组文件的归档沿用其历史分组。"""
+    path = work / "cpu-affinity.json"
+    if path.is_file():
+        groups = json.loads(path.read_text())
+    else:
+        environment = work.parent / "environment.json"
+        archived = json.loads(environment.read_text()).get("cpu", {}) if environment.is_file() else {}
+        requested = archived.get("requested", {})
+        groups = {key: requested[f"{key}_cpus"] for key in ("service", "driver", "collector")
+                  if requested.get(f"{key}_cpus")}
+        if not groups:
+            groups = {"service": "4-7", "driver": "8-9"}
+    if not groups.get("service") or not groups.get("driver"):
+        raise ValueError("CPU 归档缺少服务组或发生器分组")
+    return {key: [f"cpu{index}" for index in sorted(run.parse_cpu_list(value, key))]
+            for key, value in groups.items()}
+
+
 def cpu_summary(work, end, warmup=WARMUP):
     rows = [json.loads(line) for line in (work / "cpu.jsonl").read_text().splitlines()]
     clock_steps = [abs((b["wall_ns"] - a["wall_ns"]) - (b["monotonic_ns"] - a["monotonic_ns"])) / 1e6
@@ -92,8 +123,7 @@ def cpu_summary(work, end, warmup=WARMUP):
         return 100 * (total - idle - iowait - steal) / total if total else 0
 
     report = {"wall_step_max_ms": max(clock_steps, default=None)}
-    cores = {"service": [f"cpu{x}" for x in range(4, 8)],
-             "driver": [f"cpu{x}" for x in range(8, 10)], "wsl": ["cpu"]}
+    cores = {**cpu_groups(work), "wsl": ["cpu"]}
     for group, labels in cores.items():
         core_means = {label: busy(first, last, label) for label in labels}
         points = [mean(busy(a, b, label) for label in labels) for a, b in zip(rows, rows[1:])]
@@ -106,10 +136,11 @@ def cpu_summary(work, end, warmup=WARMUP):
     return report
 
 
-def pending_statistics(samples, start, end, *, legacy=False):
+def pending_statistics(samples, start, end, *, legacy=False, window=None, segment_seconds=None):
     """计算积压首尾差，长窗同时保留六段均值。"""
-    long_window = end - start == 180 and not legacy
-    window = 30 if long_window else 10
+    explicit = window is not None and not legacy
+    long_window = (end - start == 180 or explicit) and not legacy
+    window = window if explicit else (30 if long_window else 10)
     points = [(s["at_s"], s["pending"]) for s in samples if s["pending"] is not None]
 
     def values(left, right):
@@ -125,8 +156,8 @@ def pending_statistics(samples, start, end, *, legacy=False):
             growth = mean(tail) - mean(head)
     segments = []
     if long_window:
-        for left in range(start, end, 30):
-            segment = values(left, left + 30)
+        for left in range(start, end, segment_seconds or 30):
+            segment = values(left, min(end, left + (segment_seconds or 30)))
             segments.append(mean(segment) if segment else None)
     return window, growth, segments
 
@@ -197,14 +228,19 @@ def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True, legacy
     samples = [s for s in read("admission.json") if warmup <= s["at_s"] <= s["observed_at_s"] < end_offset]
     pending = [s["pending"] for s in samples if s["pending"] is not None]
     oldest = [s["oldest_pending_seconds"] for s in samples if s["oldest_pending_seconds"] is not None]
-    window, growth, pending_segments = pending_statistics(samples, warmup, end_offset, legacy=legacy)
+    measurement = (getattr(trial.options, "measurement", None) or {}) if not legacy else {}
+    thresholds = (getattr(trial.options, "steady_thresholds", None) or {}) if not legacy else {}
+    window, growth, pending_segments = pending_statistics(
+        samples, warmup, end_offset, legacy=legacy,
+        window=measurement.get("pending_window_seconds"), segment_seconds=measurement.get("segment_seconds"))
     active = {str(r["activity"]) for r in claims}
     before = read("buckets-before.json")
     after = db["stock_buckets"]
     buckets = {k: {"before": v, "after": after.get(k), "used": v - after[k] if k in after else None}
                for k, v in before.items() if k.split("/")[0] in active}
     final_grants = sum(db["claims"][key]["status"] == "SUCCEEDED" for key in accepted)
-    all_buckets = len(buckets) == trial.options.buckets and all(v["used"] is not None and v["used"] > 0 for v in buckets.values())
+    expected_buckets = trial.options.buckets * (len(active) if measurement else 1)
+    all_buckets = len(buckets) == expected_buckets and all(v["used"] is not None and v["used"] > 0 for v in buckets.values())
     valid_stock = all_buckets and sum(v["used"] for v in buckets.values()) == final_grants
     lag = percentile([(r["start_s"] - r["offset"]) * 1000 for r in sent])
     entry_p99 = percentile([(r["done_s"] - r["start_s"]) * 1000 for r in claims])
@@ -228,16 +264,24 @@ def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True, legacy
         "confirmation_pairs": len(pairs["paired_ms"]) == len(cohort),
         "drained_with_evidence": drain is not None,
     }
+    throughput_min = thresholds.get("grant_rate_min", thresholds.get("throughput_ratio_min", .95)
+                                    * (ref if ref is not None else target))
+    claims_applicable = not measurement or trial.kind != "redeem"
+    if not claims_applicable and not accepted and summary["drained"] and not unknown:
+        drain = 0.
+        validity["drained_with_evidence"] = True
+        correctness["stock_buckets"] = not summary["business_violations"]
     business = {
-        "throughput": tps >= (.95 * (ref if ref is not None else target)),
-        "entry_p99": entry_p99 is not None and entry_p99 <= 150,
-        "terminal_p99": pairs["p99_ms"] is not None and pairs["p99_ms"] <= TERMINAL_P99_LIMIT_MS,
-        "pending_growth": growth is not None and growth <= 2,
-        "oldest_pending": bool(oldest) and max(oldest) <= 5,
-        "drain_sla": drain is not None and drain <= 10,
+        "throughput": not claims_applicable or tps >= throughput_min,
+        "entry_p99": not claims_applicable or (entry_p99 is not None and entry_p99 <= thresholds.get("entry_p99_ms_max", 150)),
+        "terminal_p99": not claims_applicable or (pairs["p99_ms"] is not None and pairs["p99_ms"] <= thresholds.get("terminal_p99_ms_max", TERMINAL_P99_LIMIT_MS)),
+        "pending_growth": growth is not None and growth <= thresholds.get("pending_growth_max", 2),
+        "oldest_pending": bool(oldest) and max(oldest) <= thresholds.get("oldest_pending_seconds_max", 5),
+        "drain_sla": drain is not None and drain <= thresholds.get("drain_seconds_max", 10),
         "hard_protection": not paused,
         "redemption": not planned["redeem"] or (redemption_success is not None
-                                               and redemption_success >= .99 and redemption_p99 <= 150),
+                                               and redemption_success >= thresholds.get("redemption_success_min", .99)
+                                               and redemption_p99 <= thresholds.get("redemption_p99_ms_max", 150)),
     }
     (validity if legacy else business).update(correctness)
     report = {
@@ -273,6 +317,13 @@ def evaluate(work, trial, summary, ref=None, *, warmup=WARMUP, save=True, legacy
             pending_at_steady_start=len({key for key, at in acceptances if at < start <= terminal.get(key, end)}),
             service_cpu_s_per_1000_grants=1000 * service_cpu_seconds / confirmed if confirmed else None,
         )
+        if measurement:
+            report.update(measurement=measurement, steady_thresholds=thresholds,
+                          pending_segment_seconds=measurement["segment_seconds"],
+                          pending_mean_by_segment=pending_segments)
+            report["pending_mean_by_30s"] = pending_segments if measurement["segment_seconds"] == 30 else []
+            report["not_applicable"] = (["throughput", "entry_p99", "terminal_p99", "stock_buckets"]
+                                        if not claims_applicable else [])
     if save:
         write_json(work / "steady-summary.json", report)
     return report

@@ -20,8 +20,11 @@ OTEL = {
 THRESHOLDS = {
     "grant_rate_min", "redemption_success_min", "redemption_p99_ms_max",
     "audit_grant_drop_pct_max", "audit_redemption_p99_increase_pct_max", "audit_detection_seconds_max",
+    "throughput_ratio_min", "entry_p99_ms_max", "terminal_p99_ms_max", "pending_growth_max",
+    "oldest_pending_seconds_max", "drain_seconds_max",
 }
 OBSERVATION = {"sample_interval_ms": 250, "recovery_stable_seconds": 0.5, "recovery_timeout_seconds": None}
+MYSQL_HISTORY = {"events_statements_history_long_size": 30000, "events_waits_history_long_size": 50000}
 CPU_ITEM = re.compile(r"([0-9]+)(?:-([0-9]+))?")
 
 
@@ -32,6 +35,7 @@ class CpuAffinity:
     driver: frozenset[int]
     caller: frozenset[int]
     taskset: str
+    collector: frozenset[int] | None = None
 
 
 def parse_cpu_list(value, label, available=None):
@@ -65,7 +69,7 @@ def cpu_list(cpus):
 
 def configured_cpu(value):
     label = "environment.cpu"
-    settings = fields(value, {"service_cpus", "driver_cpus"}, label)
+    settings = fields(value, {"service_cpus", "driver_cpus", "collector_cpus"}, label)
     if not sys.platform.startswith("linux") or not all(
         hasattr(os, method) for method in ("sched_getaffinity", "sched_setaffinity")
     ):
@@ -75,10 +79,13 @@ def configured_cpu(value):
     driver = parse_cpu_list(settings.get("driver_cpus"), f"{label}.driver_cpus", caller)
     if overlap := service & driver:
         raise ValueError(f"{label} 的两组 CPU 须互斥，重叠掩码为 {cpu_list(overlap)}")
+    collector = parse_cpu_list(settings["collector_cpus"], f"{label}.collector_cpus", caller) if "collector_cpus" in settings else None
+    if collector is not None and (overlap := collector & (service | driver)):
+        raise ValueError(f"{label} 的 Collector CPU 须与服务及发生器互斥，重叠掩码为 {cpu_list(overlap)}")
     taskset = shutil.which("taskset")
     if taskset is None:
         raise ValueError(f"{label} 需要可执行的 taskset")
-    return CpuAffinity(dict(settings), service, driver, caller, taskset)
+    return CpuAffinity(dict(settings), service, driver, caller, taskset, collector)
 
 
 def require_cpu_mask(effective, expected, label):
@@ -106,7 +113,7 @@ def positive_integer(value, upper=2**31 - 1):
 
 def preflight_environment(document, cli, config):
     """解析只在实验级生效的路径、Redis 设置和 CPU 分组。"""
-    env = fields(document.get("environment", {}), {"jvm", "redis", "rocketmq", "otel", "cpu"}, "environment")
+    env = fields(document.get("environment", {}), {"jvm", "redis", "rocketmq", "otel", "cpu", "mysql"}, "environment")
     otel = fields(env.get("otel", {}), set(OTEL) | {"enabled", "agent"}, "environment.otel")
     directory = config.resolve().parent if config else Path.cwd()
 
@@ -131,6 +138,15 @@ def preflight_environment(document, cli, config):
         raise ValueError("environment.redis.rdb_save 须为 [[秒数, 写入次数], ...]，空数组关闭 RDB")
     cpu = configured_cpu(env["cpu"]) if "cpu" in env else None
     return env, redis, file("jar", document.get("jar")), file("agent", otel.get("agent")), cpu
+
+
+def mysql_settings(common, measured):
+    """MySQL 历史表容量按整个实验固定，旧实验未声明时保持原容器默认。"""
+    values = fields(common.get("mysql", {}), MYSQL_HISTORY, "environment.mysql")
+    result = {**(MYSQL_HISTORY if measured else {}), **values}
+    if any(not positive_integer(value) for value in result.values()):
+        raise ValueError("environment.mysql 的历史表容量须为正整数")
+    return result
 
 
 def round_environment(common, local, agent, mode, tracing, source):
@@ -200,8 +216,17 @@ def validate_otel(otel, source):
 
 def observe_settings(common, per_round, load, source):
     """保存记录采样和重启恢复的时间上限，单位与配置名一致。"""
-    result = {**OBSERVATION, **fields(common, OBSERVATION, "observation"),
-              **fields(per_round, OBSERVATION, source + ".observation")}
+    allowed = set(OBSERVATION) | {"probes", "driver_gc_disabled", "application_interval_ms",
+                                  "lock_interval_ms", "broker_interval_ms"}
+    common = fields(common, allowed, "observation")
+    per_round = fields(per_round, allowed, source + ".observation")
+    result = {**OBSERVATION, **{key: value for key, value in common.items() if key != "probes"},
+              **{key: value for key, value in per_round.items() if key != "probes"}}
+    if "driver_gc_disabled" in result and type(result["driver_gc_disabled"]) is not bool:
+        raise ValueError(f"{source}.observation.driver_gc_disabled 须为布尔值")
+    for key in ("application_interval_ms", "lock_interval_ms", "broker_interval_ms"):
+        if key in result and not positive_integer(result[key]):
+            raise ValueError(f"{source}.observation.{key} 须为正整数")
     if not positive_integer(result["sample_interval_ms"]):
         raise ValueError(f"{source}.observation.sample_interval_ms 须为正整数")
     if result["recovery_timeout_seconds"] is None:
@@ -219,7 +244,7 @@ def configured_thresholds(common, local, source):
     for key, value in result.items():
         if not finite_number(value, inclusive=True):
             raise ValueError(f"{source}.thresholds.{key} 须为非负数")
-        if key == "redemption_success_min" and value > 1:
+        if key in {"redemption_success_min", "throughput_ratio_min"} and value > 1:
             raise ValueError(f"{source}.thresholds.{key} 须在 [0, 1] 内")
     return result
 

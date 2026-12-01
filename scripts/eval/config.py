@@ -1,15 +1,19 @@
 """在创建评测资源前解析 TOML、CLI 和各场景的应用启动配置。"""
 
 from argparse import Namespace
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 from pathlib import Path
 import re
 import tomllib
 from zipfile import ZipFile
 
-from experiment import configured_thresholds, observe_settings, preflight_environment, round_environment
+from experiment import configured_thresholds, mysql_settings, observe_settings, preflight_environment, round_environment
+from capacity_config import (apply_cli, batch_settings, measurement_settings, probe_settings,
+                             steady_threshold_settings, target_settings)
 from workload import capacity_workload
 
 RATE = "voucherx.claim.redis.tokens-per-second"
@@ -131,7 +135,7 @@ def parse_document(path):
     raw = path.read_bytes()
     doc = table(tomllib.loads(raw.decode()), {
         "version", "mode", "jar", "load", "fixtures", "app", "spec06", "rounds",
-        "environment", "observation", "thresholds",
+        "environment", "observation", "thresholds", "measurement", "targets", "batch",
     }, str(path))
     require(type(doc.get("version")) is int and doc["version"] == 1, "version 必须为整数 1")
     require(doc.get("mode") in ("spec06", "capacity"), "mode 必须为 spec06 或 capacity")
@@ -218,7 +222,8 @@ def round_tables(doc):
     require(isinstance(values, list), "rounds 须使用 [[rounds]]")
     rounds = {}
     for entry in values:
-        table(entry, {"name", "load", "fixtures", "app", "environment", "observation", "thresholds"}, "rounds")
+        table(entry, {"name", "load", "fixtures", "app", "environment", "observation", "thresholds",
+                      "measurement", "targets"}, "rounds")
         name = entry.get("name")
         require(isinstance(name, str) and ROUND_NAME.fullmatch(name), "轮名须为 1–48 个字母、数字、下划线或连字符")
         collision = name.replace("-", "_").lower()
@@ -349,10 +354,23 @@ def specs(suites, repeat, agent):
     return rounds, pairs
 
 
-def configure(cli, root):
-    doc, digest = parse_document(cli.get("config"))
+def configure(cli, root, document_override=None):
+    if document_override is None:
+        doc, digest = parse_document(cli.get("config"))
+    else:
+        doc = deepcopy(document_override)
+        table(doc, {"version", "mode", "jar", "load", "fixtures", "app", "spec06", "rounds",
+                    "environment", "observation", "thresholds", "measurement", "targets", "batch"}, "派生实验")
+        require(type(doc.get("version")) is int and doc["version"] == 1, "version 必须为整数 1")
+        require(doc.get("mode") in ("spec06", "capacity"), "mode 必须为 spec06 或 capacity")
+        digest = hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    doc = apply_cli(doc, cli)
     mode = doc.get("mode", "spec06")
+    measured = "measurement" in doc
+    require(not measured or mode == "capacity", "measurement 仅适用于 capacity")
+    require(measured or not ({"targets", "batch"} & doc.keys()), "targets 和 batch 需要公共 measurement")
     raw_environment, redis, jar, agent, cpu = preflight_environment(doc, cli, cli.get("config"))
+    mysql = mysql_settings(raw_environment, measured)
     jar = jar or root / "target/voucherx-0.1.0-SNAPSHOT.jar"
     thresholds = configured_thresholds(doc.get("thresholds", {}), {}, "实验")
     require(jar.is_file() and (agent is None or agent.is_file()), "先构建应用并检查传入的 Agent 文件")
@@ -366,7 +384,8 @@ def configure(cli, root):
     repeat = cli.get("repeat", special.get("repeat", 3))
     suites = cli.get("suite", special.get("suite", list(SUITES if agent else SUITES[:-1])))
     if mode == "capacity":
-        require(not special and not ({"suite", "repeat"} & cli.keys()), "capacity 使用 rounds 声明实验轮次")
+        forbidden_cli = {"suite"} if measured else {"suite", "repeat"}
+        require(not special and not (forbidden_cli & cli.keys()), "capacity 使用 rounds 声明实验轮次")
         require(definitions, "capacity 至少需要一个 [[rounds]]")
         schedule, pairs = [(name, {}) for name in definitions], {}
         suites = []
@@ -386,6 +405,14 @@ def configure(cli, root):
         local_app = {}
         local_load = unique_app(local_app, definition, defaults, name)
         load, kind = resolve_load(mode, (common_load, local_load), cli, flags.get("kind", "mixed"), name)
+        require(measured or not ({"measurement", "targets"} & definition.keys()),
+                f"{name} 的稳态覆盖需要公共 measurement")
+        measurement = measurement_settings(doc["measurement"], definition.get("measurement", {}), name) if measured else None
+        if measured:
+            seconds = measurement["warmup_seconds"] + measurement["steady_seconds"]
+            if "seconds" in cli or "seconds" in common_load or "seconds" in local_load:
+                require(load["seconds"] == seconds, f"{name}.load.seconds 须等于预热与稳态总时长 {seconds}")
+            load["seconds"] = seconds
         fixtures = resolve_fixtures(mode, common_fixtures, definition.get("fixtures", {}), cli,
                                     flags.get("forced_buckets"), name)
         app = dict(EVIDENCE_APP)
@@ -418,14 +445,37 @@ def configure(cli, root):
             load.update(seconds=8, claim_rate=min(load["claim_rate"], 24), redemption_rate=min(load["redemption_rate"], 12))
         environment = round_environment(raw_environment, definition.get("environment", {}), agent, mode,
                                         flags.get("tracing", False), name)
+        if mysql:
+            environment["mysql"] = mysql
         observation = observe_settings(doc.get("observation", {}), definition.get("observation", {}), load, name)
         observation["admission_sample_validity_seconds"] = duration_seconds(effective[SAMPLE_VALIDITY])
         gates = configured_thresholds(thresholds, definition.get("thresholds", {}), name)
+        common_probes = doc.get("observation", {}).get("probes", {})
+        local_probes = definition.get("observation", {}).get("probes", {})
+        require(measured or not (common_probes or local_probes), f"{name} 的探针配置需要公共 measurement")
+        probes = probe_settings(common_probes, local_probes, environment, name) if measured else {}
+        targets = target_settings(doc.get("targets", {}), definition.get("targets", {}), cpu, name) if measured else {}
+        if measured:
+            require(measurement["steady_seconds"] * 1000 // observation["sample_interval_ms"] >= 55,
+                    f"{name} 的稳态窗口与 sample_interval_ms 无法提供至少 55 个 CPU/积压样本")
+            observation.setdefault("driver_gc_disabled", True)
+            for key, value in (("application_interval_ms", 250), ("lock_interval_ms", 1000), ("broker_interval_ms", 1000)):
+                observation.setdefault(key, value)
+            if environment["otel"]["enabled"] and environment["otel"]["traces_exporter"] == "otlp":
+                require(cpu is not None and cpu.collector is not None,
+                        f"{name} 的 OTLP 稳态测量需要显式 environment.cpu.collector_cpus")
+                require(environment["otel"]["protocol"] == "http/protobuf" and
+                        environment["otel"]["endpoint"] in ("http://127.0.0.1:14318", "http://localhost:14318"),
+                        f"{name} 的受控 Collector 使用 http/protobuf 与本机 14318 端口")
+            require(kind == "redeem" or load["claim_rate"] <= effective[RATE],
+                    f"{name} 的抢券速率超过入口令牌速率，请显式对齐限流配置")
         options = Namespace(**{arg: load[key] for key, arg in LOAD_CLI.items()},
                             jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
                             bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
-                            workload=capacity_workload(load, fixtures, kind, name) if mode == "capacity" else None,
+                            workload=capacity_workload(load, fixtures, kind, name, measurement) if mode == "capacity" else None,
                             environment={**environment, "redis": redis}, observation=observation, thresholds=gates,
+                            measurement=measurement, probes=probes, targets=targets,
+                            steady_thresholds=steady_threshold_settings(gates) if measured else {},
                             rate=effective[RATE], capacity=effective[CAPACITY])
         rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
                              environment["otel"]["enabled"])
@@ -434,11 +484,13 @@ def configure(cli, root):
         left, right = (rounds[name].options.effective_app for name in (left_name, right_name))
         require(left[ORDINARY_MAX] == right[ORDINARY_MAX] + right[REDEMPTION + "maximum-pool-size"],
                 f"{left_name} / {right_name} 两组的数据库连接总预算须相等，检查 {ORDINARY_MAX}")
+    batch = batch_settings(doc.get("batch", {}), rounds) if measured else None
     out = cli["out"].resolve()
     require(not out.exists(), f"输出目录已经存在 {out}")
     return Namespace(out=out, jar=jar, agent=agent, mode=mode, rounds=rounds, pairs=pairs,
                      suite=suites, repeat=repeat, config=cli.get("config"), config_sha256=digest,
-                     redis=redis, cpu=cpu, thresholds=thresholds,
+                     redis=redis, cpu=cpu, mysql=mysql, thresholds=thresholds,
+                     measurement_enabled=measured, batch=batch, document=deepcopy(doc),
                      cli={key: str(value) if isinstance(value, Path) else value for key, value in cli.items()})
 
 
@@ -459,6 +511,9 @@ def round_archive(trial):
               "fixtures": options.fixtures, "app_overrides": options.app, "effective_app": effective,
               "run_environment": options.environment, "observation": options.observation,
               "declared_thresholds": options.thresholds}
+    if getattr(options, "measurement", None) is not None:
+        result.update(measurement=options.measurement, probes=options.probes, targets=options.targets,
+                      steady_thresholds=options.steady_thresholds)
     if workload := options.workload:
         result["logical_sha256"] = workload.logical_sha256
         result["fixture_plan"] = {

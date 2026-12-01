@@ -21,7 +21,19 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacit
 ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.sh verify mvn -B clean verify'
 ```
 
-[容量任务](run-capacity.sh)接收 WSL 上的 TOML 路径，保存输入文件，运行 Python 测试、打包并执行评测。TOML 中相对的 JAR 和 Agent 路径以原文件所在目录解析。[评测参数与 CPU 分组](../eval/README.md)
+[容量任务](run-capacity.sh)接收 WSL 上的 TOML 路径及可选的后续 CLI 参数，保存输入文件，运行 Python 测试、打包并执行评测。TOML 中相对的 JAR 和 Agent 路径以原文件所在目录解析。[通用压测使用说明](../eval/usage.md)列出参数、批次顺序、静置和结果判读；[评测目录](../eval/README.md)保留旧场景说明。
+
+包含 `[measurement]` 的容量配置使用通用稳态路径。一个批次只启动一个 tmux 任务，整批测试、构建一次并冻结软件制品，全程持有源码锁。内部各试次使用独立子进程和环境，保留独立日志及实际退出码；试次退出并完成清理后，按 `batch.cooldown_seconds` 静置。006 探索配置使用 60 秒。
+
+```bash
+# 预览需要已有 JAR；不构建、不创建中间件、不发压。
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/006-cpu-operating-range/exploration.toml --dry-run'
+
+# 正式运行整批；--round smoke 可选择只执行冒烟模板。
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/006-cpu-operating-range/exploration.toml'
+```
+
+批次内部不再次调用 `start-job.sh` 或 `run-capacity.sh`，以免嵌套争抢源码锁或重新构建。CPU 目标未命中、业务门槛未通过及计量无效分别写入回执，任务退出码不能代替业务结论。时钟或发生器计量异常需要排查时，查看报告目录的 `attention.json` 和任务日志，再按使用说明处理。
 
 容量任务在构建完成后临时停止 WSL 的 `systemd-timesyncd`，评测结束后恢复任务开始时的服务运行状态。评测仍以普通用户运行。任务日志记录暂停和恢复结果，无法暂停时任务退出。若校时服务原本已停，评测沿用该状态。[校时服务管理脚本](with-clock-sync-paused.sh)
 

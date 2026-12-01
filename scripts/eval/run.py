@@ -20,6 +20,7 @@ import signal
 import socket
 import statistics
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -1158,13 +1159,51 @@ def arguments(argv=None):
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--jar", type=Path)
     parser.add_argument("--agent", type=Path)
+    parser.add_argument("--dry-run", action="store_true", help="只校验配置并打印展开后的请求计划，不创建服务")
+    parser.add_argument("--round", dest="selected_round", help="只执行指定的轮次模板")
+    parser.add_argument("--worker-round", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-rate", type=int, help=argparse.SUPPRESS)
+    for flag in ("warmup", "steady", "ramp-seconds", "consumer", "ordinary-pool", "redemption-pool"):
+        parser.add_argument("--" + flag, type=int)
+    for flag in ("warmup-ratio", "otel-sampling"):
+        parser.add_argument("--" + flag, type=float)
+    for flag in ("service-cpus", "driver-cpus", "collector-cpus"):
+        parser.add_argument("--" + flag)
     parser.add_argument("--suite", action="append", choices=SUITES,
                         help="spec06 可多次指定。省略时运行可用的全部场景")
     for flag in ("repeat", "seconds", "claim-rate", "burst-rate", "redemption-rate", "rate", "capacity",
                  "buckets", "concurrency", "seed", "request-timeout", "drain-timeout"):
         parser.add_argument("--" + flag, type=int)
     try:
-        return configure(vars(parser.parse_args(argv)), ROOT)
+        cli = vars(parser.parse_args(argv))
+        if "config" in cli:
+            cli["config"] = cli["config"].resolve()
+        dry_run = cli.pop("dry_run", False)
+        worker = cli.pop("worker_round", None)
+        selected = cli.pop("selected_round", None)
+        worker_rate = cli.pop("worker_rate", None)
+        if worker and selected:
+            raise ValueError("--round 与内部 worker 参数不能同时使用")
+        document = None
+        if selected or worker:
+            from copy import deepcopy
+            from config import parse_document
+            if "config" not in cli:
+                raise ValueError("选择轮次需要 --config")
+            document = deepcopy(parse_document(cli["config"])[0])
+            document["rounds"] = [row for row in document.get("rounds", []) if row["name"] == (worker or selected)]
+            if not document["rounds"]:
+                raise ValueError(f"找不到轮次模板 {worker or selected}")
+            document.pop("batch", None)
+        if worker_rate is not None:
+            if not worker:
+                raise ValueError("内部 worker 速率需要轮次模板")
+            cli["claim_rate"] = worker_rate
+        result = configure(cli, ROOT, document_override=document)
+        result.dry_run = dry_run
+        result.worker = bool(worker)
+        result.selected_round = selected
+        return result
     except (ValueError, OSError, BadZipFile, KeyError) as error:
         parser.error(str(error))
 
@@ -1237,6 +1276,24 @@ def run_spec06(db, options):
 
 def main():
     args = arguments()
+    if getattr(args, "measurement_enabled", False):
+        # 历史采集模块通过 import run 复用同一个运行器，避免脚本入口被加载两次。
+        sys.modules["run"] = sys.modules[__name__]
+        from batch import execute_batch, describe_plan, validate_batch_plan
+        if args.dry_run:
+            validate_batch_plan(args)
+            print(json.dumps(describe_plan(args), ensure_ascii=False, indent=2))
+            return
+        if not args.worker:
+            execute_batch(args)
+            return
+        from steady_runtime import configure_runtime
+        configure_runtime(args, sys.modules[__name__])
+    elif args.dry_run:
+        print(json.dumps({"mode": args.mode, "rounds": {
+            name: round_archive(trial) for name, trial in args.rounds.items()
+        }}, ensure_ascii=False, indent=2))
+        return
     cpu_report = {}
     if args.cpu:
         effective = bind_driver(args.cpu)
@@ -1246,7 +1303,8 @@ def main():
     first = next(iter(args.rounds.values())).options
     write_json(args.out / "environment.json", {
         "arguments": {"out": str(args.out), "jar": str(args.jar), "agent": str(args.agent) if args.agent else None,
-                      "suite": args.suite, "repeat": args.repeat, "buckets": first.buckets,
+                      "suite": args.suite, "repeat": args.batch["repeat"] if getattr(args, "measurement_enabled", False) else args.repeat,
+                      "buckets": first.buckets,
                       "rate": first.rate, "capacity": first.capacity,
                       **{arg: getattr(first, arg) for arg in LOAD_CLI.values()}},
         "mode": args.mode, "config": str(args.config) if args.config else None,

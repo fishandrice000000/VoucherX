@@ -81,9 +81,11 @@ def collect_app(app, stop):
         index = 0
         while not stop.is_set():
             started = time.monotonic()
-            output.write(json.dumps(sample_app(app, broker=index % 4 == 0)) + "\n")
+            broker_steps = max(1, round(getattr(app, "broker_interval_seconds", 1)
+                                       / getattr(app, "application_interval_seconds", .25)))
+            output.write(json.dumps(sample_app(app, broker=index % broker_steps == 0)) + "\n")
             index += 1
-            stop.wait(max(0, .25 - (time.monotonic() - started)))
+            stop.wait(max(0, getattr(app, "application_interval_seconds", .25) - (time.monotonic() - started)))
 
 
 def collect_locks(app, stop):
@@ -112,7 +114,7 @@ def collect_locks(app, stop):
                 except subprocess.TimeoutExpired:
                     row["detail_error"] = "timeout"
             output.write(json.dumps({**row, "observed_ns": time.time_ns()}) + "\n")
-            stop.wait(max(0, 1 - (time.monotonic() - started)))
+            stop.wait(max(0, getattr(app, "lock_interval_seconds", 1) - (time.monotonic() - started)))
 
 
 class CommitServices(run.Services):
@@ -126,18 +128,23 @@ class CommitServices(run.Services):
 
 
 class DiagnosticApplication(run.Application):
+    grant_probe = True
     lease_experiment = False
     pool_probe = False
     commit_probe = False
     sql_probe = False
     warmup = 90
+    jvm_pauses = None
+    driver_gc_disabled = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.commit_collector = None
-        self.settings.update({"management.endpoints.web.exposure.include": "health,metrics,grantdiagnostics",
-                              "voucherx.observation.grant-diagnostics": True})
-        if self.lease_experiment:
+        if self.grant_probe:
+            self.settings.update({"management.endpoints.web.exposure.include": "health,metrics,grantdiagnostics",
+                                  "voucherx.observation.grant-diagnostics": True})
+        pauses_enabled = self.lease_experiment if self.jvm_pauses is None else self.jvm_pauses
+        if pauses_enabled:
             self.flags.append(f"-Xlog:gc,safepoint:file={self.work / 'jvm-pauses.log'}:time,uptime,level,tags")
             self.metadata["jvm"] = self.flags
         if self.pool_probe:
@@ -170,7 +177,8 @@ class DiagnosticApplication(run.Application):
                 if self.commit_collector.is_alive() and args[0] is None:
                     raise RuntimeError("MySQL 提交采集未退出")
             if args[0] is None:
-                write_json(self.work / "grant-diagnostics-after.json", sample_app(self, broker=True))
+                if self.grant_probe:
+                    write_json(self.work / "grant-diagnostics-after.json", sample_app(self, broker=True))
                 if self.pool_probe:
                     status, report = self.request("/actuator/poolleases", management=True)
                     if status != 200 or not isinstance(report, dict):
@@ -184,9 +192,11 @@ def observed_load(options, app, rows, seconds, during=None):
     def ready():
         sample = sample_app(app, broker=False)
         data = sample["data"] or {}
-        return sample if sample["status"] == 200 and len(data.get("queues", ())) == 8 else None
+        expected = options.environment["rocketmq"]["read_queues"]
+        return sample if sample["status"] == 200 and len(data.get("queues", ())) == expected else None
 
-    write_json(app.work / "grant-diagnostics-before.json", run.eventually(ready, 15))
+    if app.grant_probe:
+        write_json(app.work / "grant-diagnostics-before.json", run.eventually(ready, 15))
     if app.commit_probe:
         app.start_commit_collection()
     original_during = during
@@ -203,12 +213,15 @@ def observed_load(options, app, rows, seconds, during=None):
     if app.pool_probe:
         during = prepare_leases
     stop = threading.Event()
-    collectors = [threading.Thread(target=collect, args=(app, stop), daemon=True)
-                  for collect in (collect_app, collect_locks)]
+    selected = ([collect_app] if app.grant_probe else [])
+    if app.grant_probe or app.lease_experiment:
+        selected.append(collect_locks)
+    collectors = [threading.Thread(target=collect, args=(app, stop), daemon=True) for collect in selected]
     try:
         for worker in collectors:
             worker.start()
-        return capacity.observe_without_driver_gc(options, app, rows, seconds, during)
+        load = capacity.observe_without_driver_gc if app.driver_gc_disabled else observe.observe_load
+        return load(options, app, rows, seconds, during)
     finally:
         stop.set()
         for worker in collectors:

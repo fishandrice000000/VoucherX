@@ -1,6 +1,7 @@
 """按最终负载和夹具配置生成可复用的容量轮次逻辑请求。"""
 
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
 import json
 import random
@@ -16,10 +17,18 @@ class Workload:
     logical_sha256: str
 
 
-def capacity_workload(load, fixtures, kind, name):
+def capacity_workload(load, fixtures, kind, name, measurement=None):
     """以本轮固定种子安排行为，并在生成请求前核对所需账号预算。"""
     seconds = load["seconds"]
-    claims = seconds * load["claim_rate"] if kind != "redeem" else 0
+    claim_slots = range(seconds * load["claim_rate"]) if kind != "redeem" else range(0)
+    if measurement is not None:
+        ratio = Fraction(str(measurement["warmup_claim_rate_ratio"]))
+        low_slots = measurement["warmup_low_rate_seconds"] * load["claim_rate"]
+        # 在全速时刻网格中均匀保留低速段请求；半速与历史保留奇数原序号一致。
+        claim_slots = tuple(index for index in claim_slots if index >= low_slots or
+                            index * ratio.numerator // ratio.denominator !=
+                            (index - 1) * ratio.numerator // ratio.denominator)
+    claims = len(claim_slots)
     redemptions = seconds * load["redemption_rate"] if kind != "claim" else 0
     replay_count = int(claims * load["replay_share"])
     fresh_count = claims - replay_count
@@ -38,10 +47,16 @@ def capacity_workload(load, fixtures, kind, name):
         raise ValueError(f"{name} 纯核销轮没有抢券请求可同号重放")
 
     rng = random.Random(load["seed"])
+    user_order = None
+    if measurement is not None and claim_users:
+        user_order = list(range(1, claim_users + 1))
+        random.Random(load["seed"]).shuffle(user_order)
     originals, rows = [], []
     hot_count = int(fresh_count * hot_share) if hot_share is not None else 0
     chosen_replays = 0
-    for index in range(claims):
+    used_accounts = set()
+    activity_claims = {}
+    for index, slot in enumerate(claim_slots):
         desired_replays = (index + 1) * replay_count // claims
         replay = desired_replays > chosen_replays
         if replay:
@@ -61,16 +76,28 @@ def capacity_workload(load, fixtures, kind, name):
                 user = order % claim_users + 1
             else:
                 user = rng.randint(1, claim_users)
+            if user_order is not None:
+                user = user_order[user - 1]
+                if (activity, user) in used_accounts:
+                    raise ValueError(f"{name} 的新申请在同一活动重复使用账号，稳态容量轮需要充足的不重复领券账号")
+                used_accounts.add((activity, user))
+                activity_claims[activity] = activity_claims.get(activity, 0) + 1
             identity = {"request_id": str(uuid.UUID(int=rng.getrandbits(128), version=4)), "user": user,
                         "activity": activity, "logical_request": order + 1}
             originals.append(identity)
-        rows.append({"kind": "claim", "phase": "steady", "offset": index / load["claim_rate"],
+        offset = slot / load["claim_rate"]
+        phase = "warmup" if measurement is not None and offset < measurement["warmup_seconds"] else "steady"
+        rows.append({"kind": "claim", "phase": phase, "offset": offset,
                      "seq": index + 1, "buckets": buckets, "planned_replay": replay, **identity})
 
     for index in range(redemptions):
         number = index + 1
-        rows.append({"kind": "redeem", "phase": "steady", "offset": index / load["redemption_rate"],
+        offset = index / load["redemption_rate"]
+        phase = "warmup" if measurement is not None and offset < measurement["warmup_seconds"] else "steady"
+        rows.append({"kind": "redeem", "phase": phase, "offset": offset,
                      "seq": number, "request_no": f"redeem-{number}", "coupon": number})
+    if measurement is not None and max([redemptions, *activity_claims.values()], default=0) > quantity:
+        raise ValueError(f"{name} 的实际请求计划超过单活动库存，稳态容量轮需要充足库存")
     rng.shuffle(rows)
     rows.sort(key=lambda row: row["offset"])
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

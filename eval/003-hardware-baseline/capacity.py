@@ -93,17 +93,20 @@ buckets = {variant}
     return head + "".join(rounds)
 
 
-def cpu_segments(work, warmup, duration):
+def cpu_segments(work, warmup, duration, segment_seconds=30, sample_interval_seconds=None):
     rows = [json.loads(line) for line in (work / "cpu.jsonl").read_text().splitlines()]
     segments = []
-    for start in range(warmup, duration, 30):
-        end = min(start + 30, duration)
+    for start in range(warmup, duration, segment_seconds):
+        end = min(start + segment_seconds, duration)
         points = [row for row in rows if start <= row["at_s"] < end]
-        if len(points) < (end - start) * .9:
+        spacing = sample_interval_seconds or 1
+        if (len(points) < max(2, (end - start) / spacing * .9)
+                or (sample_interval_seconds is not None and
+                    points[-1]["at_s"] - points[0]["at_s"] < max(0, end - start - spacing * 3))):
             segments.append(None)
             continue
         busy = []
-        for cpu in ("cpu4", "cpu5", "cpu6", "cpu7"):
+        for cpu in observe.cpu_groups(work)["service"]:
             total, idle, iowait, steal = [
                 y - x for x, y in zip(points[0]["cores"][cpu], points[-1]["cores"][cpu])
             ]
@@ -121,15 +124,23 @@ def measure(work, trial, summary, warmup, *, explore_cpu_boundary=False, legacy=
     lookups = after.get("COUNT", 0) - before.get("COUNT", 0)
     cpu = result["cpu"]["process_single_core_pct"]
     service_process = [cpu[role] for role in SERVICE_PROCESSES]
+    measurement = getattr(trial.options, "measurement", None) or {}
+    interval = getattr(trial.options, "observation", {}).get("sample_interval_ms", 1000) / 1000
+    segment_seconds = measurement.get("segment_seconds", 30)
+    segments = cpu_segments(work, warmup, trial.options.seconds, segment_seconds,
+                           interval if measurement else None)
+    cpu_count = len(result["cpu"]["service"]["per_cpu_average_pct"])
     result.update(
         auth_lookup_mean_ms=lookup_s * 1000 / lookups if lookups else None,
         auth_lookup_full_round_seconds=lookup_s,
-        service_process_cpu_pct=sum(service_process) / 4 if None not in service_process else None,
-        service_cpu_by_30s_pct=cpu_segments(work, warmup, trial.options.seconds),
+        service_process_cpu_pct=sum(service_process) / cpu_count if None not in service_process else None,
+        service_cpu_by_30s_pct=segments if segment_seconds == 30 else [],
         buckets=trial.options.buckets,
         consumer=trial.options.effective_app["voucherx.claim.delivery.consumer-concurrency"],
         ordinary_pool=trial.options.effective_app["spring.datasource.hikari.maximum-pool-size"],
     )
+    if measurement:
+        result.update(service_cpu_segments_pct=segments, cpu_segment_seconds=segment_seconds)
     if explore_cpu_boundary:
         result["cpu_target_passed"] = (
             result["cpu"]["service"]["average_pct"] >= CPU_TARGET

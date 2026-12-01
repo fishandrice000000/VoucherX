@@ -40,17 +40,19 @@ def collector(db, name):
     work.mkdir(parents=True)
     cfg = (Path(__file__).resolve().parent / "collector.yaml").resolve()
     container = db.name("collector")
+    selected = getattr(getattr(db, "cpu", None), "collector", None)
+    collector_cpus = run.cpu_list(selected) if selected else COLLECTOR_CPUS
     if collector_metrics():
         raise RuntimeError(f"Collector 的指标地址已被占用 {METRICS_URL}")
     db.docker("run", "-d", "--pull=never", "--name", container, "--network", "host",
-              "--cpuset-cpus", COLLECTOR_CPUS, "--user", f"{os.getuid()}:{os.getgid()}",
+              "--cpuset-cpus", collector_cpus, "--user", f"{os.getuid()}:{os.getgid()}",
               "-v", f"{cfg}:/etc/otelcol-contrib/config.yaml:ro", "-v", f"{work}:/data",
               COLLECTOR_IMAGE)
     try:
         (work / "before.prom").write_text(run.eventually(collector_metrics, 12))
         pid = int(db.docker("inspect", "-f", "{{.State.Pid}}", container).stdout)
         mask = run.cpu_list(os.sched_getaffinity(pid))
-        if mask != COLLECTOR_CPUS:
+        if mask != collector_cpus:
             raise RuntimeError(f"Collector 实际 CPU 掩码为 {mask}")
         write_json(work / "runtime.json", {"image": COLLECTOR_IMAGE, "effective_cpus": mask, "pid": pid})
         yield work

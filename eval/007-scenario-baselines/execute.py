@@ -120,8 +120,7 @@ def make_document(template, scene, low, high=None, pending=None, *, frozen=False
         metadata["require_overload"] = False
     if pending is not None:
         metadata["recovery_pending_max"] = pending
-        if scene == "007-3" and pending == 7:
-            metadata["recovery_pending_limit"] = 8
+        metadata["recovery_pending_limit"] = 8
     else:
         metadata.pop("recovery_pending_max", None)
     document["batch"] = {"strategy": "sequence", "sequence": [selected["name"]], "repeat": repeat,

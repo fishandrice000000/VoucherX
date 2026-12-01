@@ -11,12 +11,14 @@ from unittest.mock import Mock, patch
 
 
 MODULE = run_path(str(Path(__file__).with_name("execute.py")))
+POLICY = run_path(str(Path(__file__).with_name("peak_adjustment.py")))
 Controller, Attention = MODULE["Controller"], MODULE["Attention"]
 TEMPLATE = Path(__file__).with_name("candidates.toml")
 
 
-def observed(rate, business=True, overload=False, fit=False):
-    return {"rate": rate, "business_passed": business, "overload": overload, "fit": fit}
+def observation(rate, outcome, severity=0, formal=False):
+    return {"rate": rate, "outcome": outcome, "severity": severity, "formal": formal,
+            "details": [{"fraction": severity / 85}] if outcome == "under" else []}
 
 
 def receipt(*, valid=True, passed=True, eligible=True):
@@ -36,27 +38,83 @@ class ExecutionTest(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertFalse(allowed([{"invalid": ["driver", invalid]}]))
 
-    def test_peak_moves_only_inside_bounds_and_stops_after_fit(self):
-        select = MODULE["next_peak"]
-        self.assertEqual(select([]), 300)
-        self.assertEqual(select([observed(300, business=False)]), 250)
-        self.assertEqual(select([observed(300)]), 350)
-        self.assertIsNone(select([observed(300), observed(350), observed(400)]))
-        self.assertIsNone(select([observed(300, overload=True, fit=True)]))
-        self.assertIsNone(select([observed(200, business=False)]))
+    def test_small_local_entry_excess_uses_five_and_widespread_excess_uses_larger_step(self):
+        stage = {"name": "burst-1", "role": "burst", "claim_rate": 255, "failures": []}
+        bad = dict(stage, name="burst-3", failures=["entry_p99", "accepted_entry_p99"],
+                   entry_p99_ms=191.97, accepted_entry_p99_ms=191.97)
+        trial = {"stage_results": [stage, dict(stage, name="burst-2"), bad],
+                 "business_passed": False, "scenario_match": True, "failures": ["stage:burst-3:entry_p99"],
+                 "scenario_match_checks": {"cpu_target": True, "dispatch_matches_plan": True},
+                 "steady_thresholds": {"entry_p99_ms_max": 150}, "scenario": {}}
+        result = POLICY["assess_trial"](trial)
+        select = POLICY["next_action"]
+        high = dict(result, rate=255, formal=False)
+        low = observation(205, "under", 9.25)
+        self.assertAlmostEqual(high["severity"], (191.97 / 150 - 1) / 3)
+        self.assertEqual(high["details"][0]["affected_phases"], 1)
+        self.assertEqual(select({205: low, 255: high}, 255)["rate"], 250)
+        trial["stage_results"] = [dict(bad, name=f"burst-{i}") for i in range(1, 4)]
+        widespread = dict(POLICY["assess_trial"](trial), rate=255, formal=False)
+        self.assertEqual(select({255: widespread}, 255)["rate"], 245)
 
-    def test_one_bracket_refinement_and_four_candidate_limit(self):
-        select = MODULE["next_peak"]
-        history = [observed(300), observed(350, business=False)]
-        self.assertEqual(select(history), 325)
-        self.assertIsNone(select(history + [observed(325)]))
-        self.assertIsNone(select(history + [observed(325), observed(400)]))
+    def test_cpu_deficit_selects_step_and_explicit_overload_preserves_fit(self):
+        select = POLICY["next_action"]
+        for deficit, step in ((.19, 5), (4.1, 10), (9.25, 15), (17, 25)):
+            self.assertEqual(select({250: observation(250, "under", deficit)}, 250)["rate"], 250 + step)
+        trial = {"business_passed": True, "scenario_match": False,
+                 "scenario_match_checks": {"cpu_target": True, "dispatch_matches_plan": True},
+                 "scenario_witness": [{"stage": "opening", "observed": False, "cpu_average_pct": 84.81,
+                                       "cpu_threshold_pct": 85}]}
+        self.assertAlmostEqual(POLICY["assess_trial"](trial)["severity"], .19)
+        trial["scenario_match"] = True
+        self.assertEqual(POLICY["assess_trial"](trial)["outcome"], "fit")
 
-    def test_inherited_non_fifty_start_does_not_consume_refinement(self):
-        select = MODULE["next_peak"]
-        self.assertEqual(select([observed(275), observed(325, business=False)], 275), 300)
-        self.assertEqual(select([observed(325, business=False), observed(275)], 325), 300)
-        self.assertIsNone(select([observed(275), observed(325, business=False), observed(300)], 275))
+    def test_bracket_range_budget_and_frozen_group_are_independent(self):
+        select = POLICY["next_action"]
+        self.assertEqual(select({}, 255)["rate"], 255)
+        self.assertEqual(select({250: observation(250, "under", .2), 255: observation(255, "over", .09)}, 255)["rate"], 252)
+        self.assertEqual(select({254: observation(254, "under", .2), 255: observation(255, "over", .09)}, 255)["phase"], "stop")
+        self.assertEqual(select({400: observation(400, "under", 10)}, 400)["phase"], "stop")
+        self.assertEqual(select({200: observation(200, "over", 2)}, 200)["phase"], "stop")
+        four = {h: observation(h, "under", 1) for h in (220, 225, 230, 235)}
+        self.assertEqual(select(four, 220)["reason"], "candidate_budget")
+        four[235]["formal"] = True
+        self.assertEqual(select(four, 220)["rate"], 240)
+        self.assertEqual(select({250: observation(250, "fit")}, 255)["phase"], "confirmation")
+        self.assertEqual(select({250: observation(250, "fit", formal=True)}, 255)["phase"], "done")
+
+    def test_recovery_records_closest_complete_window_and_actual_limit(self):
+        stage = {"failures": ["recovery"], "grant_rate_min": 95, "recovery": {"candidates": [
+            {"invalid": [], "start_after_drop_seconds": off, "checks": {"pending_reference": False}, "pending_peak": peak}
+            for off, peak in ((0, 12), (1, 9))]}}
+        result, = POLICY["stage_gaps"](stage, {}, 7)
+        self.assertEqual((result["value"], result["limit"], result["recovery_start_seconds"]), (9, 7, 1))
+
+    def test_adaptive_entry_freezes_five_and_resumes_without_replaying_completed_trials(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {"groups": {}}
+            controller = SimpleNamespace(root=root, state={"scenes": {"007-3": state}},
+                                         template=tomllib.loads(TEMPLATE.read_text()), persist=Mock())
+            def group(case, phase, key, doc, expected, *, formal):
+                high = next(s["claim_rate"] for s in doc["rounds"][0]["stages"] if s["role"] == "burst")
+                self.assertEqual((expected, formal), (5, True) if phase == "confirmation" else (1, False))
+                attempts = []
+                for i in range(expected):
+                    name = f"{phase}-{i}.json"
+                    trial = {"stage_results": [{"role": "burst", "claim_rate": high}],
+                             "business_passed": True, "scenario_match": True,
+                             "scenario_match_checks": {"dispatch_matches_plan": True, "cpu_target": True}}
+                    MODULE["save"](root / name, {"rounds": [trial]})
+                    attempts.append({"result_file": name, "invalid": []})
+                state["groups"][f"{phase}/{key}"] = {"expected": expected, "attempts": attempts,
+                                                     "verdict": {"valid_count": expected, "qualified": True}}
+            controller.group = Mock(side_effect=group)
+            for _ in range(2):
+                POLICY["run_peak_trials"](controller, "007-3", 100, 7, 250, MODULE["make_document"])
+            self.assertEqual(controller.group.call_count, 2)
+            self.assertEqual((state["status"], state["selected_rate"], state["selected_confirmation_group"]),
+                             ("qualified", 250, "confirmation/frozen"))
 
     def test_formal_failure_cannot_be_replaced_with_a_sixth_pass(self):
         grade = MODULE["group_verdict"]

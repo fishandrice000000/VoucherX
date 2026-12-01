@@ -18,6 +18,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/eval"))
 from scenario_analysis import coverage
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from peak_adjustment import BUSINESS_STEPS, CANDIDATE_LIMIT, CPU_STEPS, RATE_RANGE, run_peak_trials
 
 NAMES = {"007-1": "light-medium", "007-2": "opening-burst",
          "007-3": "repeated-burst", "007-4": "hotspot-background"}
@@ -87,29 +89,6 @@ def toml_text(document):
     # 编排器不执行负载的预览同样验证自己输出的 TOML。
     tomllib.loads(text)
     return text
-
-
-def next_peak(history, initial=300):
-    """每个场景最多四个不同有效候选；唯一一次相邻 50 档之间的 25 档夹逼。"""
-    if not history:
-        return initial
-    tested = {item["rate"] for item in history}
-    if len(tested) >= 4 or any(item["fit"] for item in history):
-        return None
-    lows = [item["rate"] for item in history if item["business_passed"] and not item["overload"]]
-    highs = [item["rate"] for item in history if not item["business_passed"]]
-    brackets = [(low, high) for low in lows for high in highs if low < high]
-    if brackets:
-        low, high = min(brackets, key=lambda pair: pair[1] - pair[0])
-        if high - low != 50 or any((rate - initial) % 50 for rate in tested):
-            return None
-        candidate = low + 25
-    else:
-        last = history[-1]
-        if last["business_passed"] and last["overload"]:
-            return None  # 其它场景形状不符，不能通过调高负载掩盖。
-        candidate = last["rate"] + (50 if last["business_passed"] else -50)
-    return candidate if 200 <= candidate <= 400 and candidate not in tested else None
 
 
 def make_document(template, scene, low, high=None, pending=None, *, frozen=False, calibration=False, repeat=1):
@@ -420,29 +399,6 @@ class Controller:
         self.persist()
         return group
 
-    def explore(self, scene, low, reference, initial):
-        state = self.state["scenes"][scene]
-        while "selected_rate" not in state:
-            rate = next_peak(state["history"], initial)
-            if rate is None:
-                state["status"] = "no_matching_candidate"
-                self.persist()
-                return None
-            document = make_document(self.template, scene, low, rate, reference)
-            group = self.group(scene, "exploration", f"h{rate}", document, 1)
-            row = next(row for row in group["attempts"] if not row["invalid"])
-            checks = row.get("scenario_match_checks", {})
-            if checks.get("dispatch_matches_plan") is not True or checks.get("cpu_target") is not True:
-                self.attention(scene, "实际阶段形状或非过载场景条件不符，不能通过升降 H 掩盖")
-            observation = {"rate": rate, "business_passed": row.get("business_passed") is True,
-                           "overload": row.get("overload") is True,
-                           "fit": row.get("business_passed") is True and row.get("scenario_match") is True}
-            state["history"].append(observation)
-            if observation["fit"]:
-                state["selected_rate"] = rate
-            self.persist()
-        return state["selected_rate"]
-
     def confirm(self, scene, low, high, reference):
         document = make_document(self.template, scene, low, high, reference, frozen=True, repeat=5)
         group = self.group(scene, "confirmation", "frozen", document, 5, formal=True)
@@ -496,9 +452,7 @@ class Controller:
                     self.persist()
                 pending = state["pending_reference"]["value"]
             initial = self.state["scenes"]["007-2"].get("selected_rate", 300) if scene != "007-2" else 300
-            high = self.explore(scene, low, pending, initial)
-            if high is not None:
-                self.confirm(scene, low, high, pending)
+            run_peak_trials(self, scene, low, pending, initial, make_document)
         self.state.update(status="completed", all_baselines_qualified=all(
             value["status"] == "qualified" for value in self.state["scenes"].values()))
         self.persist()
@@ -529,8 +483,12 @@ def main(argv=None):
     if args.command == "plan":
         template = tomllib.loads(args.template.read_text())
         print(json.dumps({"scenes": NAMES, "light_candidates": [100, 75, 50], "high_initial": 300,
-                          "high_range": [200, 400], "high_step": 50, "maximum_peak_candidates": 4,
-                          "one_bracket_step": 25, "formal_valid_trials_per_scene": 5,
+                          "high_range": list(RATE_RANGE), "high_steps": [5, 10, 15, 25],
+                          "peak_selection": "按业务相对超限及失败阶段占比、CPU 与阈值的百分点差选择步长，已知边界内可缩小至整数档",
+                          "business_step_bands": [[bound if math.isfinite(bound) else None, step] for bound, step in BUSINESS_STEPS],
+                          "cpu_gap_step_bands": [[bound if math.isfinite(bound) else None, step] for bound, step in CPU_STEPS],
+                          "maximum_initial_peak_candidates": CANDIDATE_LIMIT, "additional_candidates_per_formal_underload": 1,
+                          "formal_valid_trials_per_scene": 5,
                           "hotspot_calibration_valid_trials": 3, "invalid_replacements_per_scene": 2,
                           "cooldown_seconds": 60, "template_sha256": digest(args.template),
                           "template_scenarios": [row["name"] for row in template["rounds"]]},

@@ -13,6 +13,7 @@
 | [005](005-grant-latency/README.md) | 260+10 的发券消费等待、提交延时与轮间静置 | [005-1](005-grant-latency/005-1.md) 定位客户端积压和普通池等待。[005-2](005-grant-latency/005-2.md) 测量连接持有时间。[005-3](005-grant-latency/005-3.md) 配对 JDBC 与 MySQL 提交。[005-4](005-grant-latency/005-4.md) 完成 24 次轮间静置对照，积压改善尚未稳定复现 |
 | [006](006-cpu-operating-range/README.md) | 当前配置下的 CPU 50%–70% 运行区间 | [006-1](006-cpu-operating-range/006-1.md) 已收工，采用 175+10 基线；共 12 轮整窗通过，175 档六个长窗 CPU 均值 65.47%–66.10%，偶发短时波动经用户接受并保留记录 |
 | [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
+| [008-1](008-consumer-concurrency/README.md) | 245+10 反复突发下的发券消费并发对照 | 并发 16 与 18，五对压测已归档 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

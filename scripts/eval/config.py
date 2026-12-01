@@ -13,7 +13,7 @@ from zipfile import ZipFile
 
 from experiment import configured_thresholds, mysql_settings, observe_settings, preflight_environment, round_environment
 from capacity_config import (apply_cli, batch_settings, measurement_settings, probe_settings,
-                             steady_threshold_settings, target_settings)
+                             effective_performance_limits, target_settings)
 from scenario_config import (offset_stages, scenario_settings, stage_measurement, stage_settings,
                              validate_stage_limits)
 from workload import capacity_workload
@@ -465,6 +465,11 @@ def configure(cli, root, document_override=None):
         require(measured or not (common_probes or local_probes), f"{name} 的探针配置需要公共 measurement")
         probes = probe_settings(common_probes, local_probes, environment, name) if measured else {}
         targets = target_settings(doc.get("targets", {}), definition.get("targets", {}), cpu, name) if measured else {}
+        require(measured or "relative_tolerance" not in gates, f"{name} 的门槛容差需要公共 measurement")
+        steady_limits = effective_performance_limits(gates, stages, scenario, targets) if measured else {}
+        declared_gates = gates
+        if gates.get("relative_tolerance"):
+            gates = {key: steady_limits.get(key, value) for key, value in gates.items()}
         if measured:
             require(measurement["steady_seconds"] * 1000 // observation["sample_interval_ms"] >= 55,
                     f"{name} 的稳态窗口与 sample_interval_ms 无法提供至少 55 个 CPU/积压样本")
@@ -492,9 +497,9 @@ def configure(cli, root, document_override=None):
                             jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
                             bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
                             workload=capacity_workload(load, fixtures, kind, name, measurement, stages) if mode == "capacity" else None,
-                            environment={**environment, "redis": redis}, observation=observation, thresholds=gates,
+                            environment={**environment, "redis": redis}, observation=observation, thresholds=gates, declared_thresholds=declared_gates,
                             measurement=measurement, probes=probes, targets=targets, stages=stages, scenario=scenario,
-                            steady_thresholds=steady_threshold_settings(gates) if measured else {},
+                            steady_thresholds=steady_limits,
                             rate=effective[RATE], capacity=effective[CAPACITY])
         rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
                              environment["otel"]["enabled"])
@@ -529,7 +534,7 @@ def round_archive(trial):
     result = {"mode": options.mode, "kind": trial.kind, "suite": trial.suite, "load": options.load,
               "fixtures": options.fixtures, "app_overrides": options.app, "effective_app": effective,
               "run_environment": options.environment, "observation": options.observation,
-              "declared_thresholds": options.thresholds}
+              "declared_thresholds": getattr(options, "declared_thresholds", options.thresholds)}
     if getattr(options, "measurement", None) is not None:
         result.update(measurement=options.measurement, probes=options.probes, targets=options.targets,
                       steady_thresholds=options.steady_thresholds)

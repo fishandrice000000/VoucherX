@@ -18,6 +18,7 @@ OTEL = {
     "bsp_schedule_delay_ms": 200, "endpoint": None, "protocol": "http/protobuf", "headers_env": None,
 }
 THRESHOLDS = {
+    "relative_tolerance",
     "grant_rate_min", "redemption_success_min", "redemption_p99_ms_max",
     "audit_grant_drop_pct_max", "audit_redemption_p99_increase_pct_max", "audit_detection_seconds_max",
     "throughput_ratio_min", "entry_p99_ms_max", "terminal_p99_ms_max", "pending_growth_max",
@@ -244,6 +245,8 @@ def configured_thresholds(common, local, source):
     for key, value in result.items():
         if not finite_number(value, inclusive=True):
             raise ValueError(f"{source}.thresholds.{key} 须为非负数")
+        if key == "relative_tolerance" and value >= 1:
+            raise ValueError(f"{source}.thresholds.relative_tolerance 须在 [0, 1) 内")
         if key in {"redemption_success_min", "throughput_ratio_min"} and value > 1:
             raise ValueError(f"{source}.thresholds.{key} 须在 [0, 1] 内")
     return result

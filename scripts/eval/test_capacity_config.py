@@ -63,6 +63,30 @@ class CapacityConfigurationTest(unittest.TestCase):
         derived = self.parse(options.document)
         self.assertEqual(options.rounds["b"].options.workload, derived.rounds["b"].options.workload)
 
+    def test_relative_tolerance_expands_only_performance_boundaries(self):
+        from capacity_config import effective_performance_limits
+        gates = {"relative_tolerance": .10}
+        stages = [{"role": "burst", "grant_rate_min": 166.25},
+                  {"role": "recovery", "recovery_start_seconds": 10, "recovery_stable_seconds": 30}]
+        scenario = {"overload_cpu_pct": 85, "recovery_pending_max": 7}
+        target = {"cpu": {"min_pct": 50, "max_pct": 70}}
+        limits = effective_performance_limits(gates, stages, scenario, target)
+        self.assertEqual((165, 550, .891, .855), tuple(limits[k] for k in
+                         ("entry_p99_ms_max", "terminal_p99_ms_max", "redemption_success_min", "throughput_ratio_min")))
+        self.assertEqual((149.625, 11, 30), (stages[0]["grant_rate_min"], stages[1]["recovery_start_seconds"],
+                                            stages[1]["recovery_stable_seconds"]))
+        self.assertEqual({"overload_cpu_pct": 76.5, "recovery_pending_max": 7.7}, scenario)
+        self.assertEqual({"cpu": {"min_pct": 45, "max_pct": 77}}, target)
+        self.document["thresholds"] = gates
+        self.document["rounds"][1]["thresholds"] = {"relative_tolerance": 0}
+        config = self.parse()
+        self.assertEqual(165, config.rounds["a"].options.steady_thresholds["entry_p99_ms_max"])
+        self.assertEqual(150, config.rounds["b"].options.steady_thresholds["entry_p99_ms_max"])
+        self.assertEqual(165, self.parse(config.document).rounds["a"].options.steady_thresholds["entry_p99_ms_max"])
+        self.document["thresholds"]["relative_tolerance"] = 1
+        with self.assertRaisesRegex(ValueError, "relative_tolerance"):
+            self.parse()
+
     def test_budget_and_window_conflicts_are_rejected_before_output(self):
         changes = (
             ("load", "seconds", 5), ("fixtures", "max_users", 12),

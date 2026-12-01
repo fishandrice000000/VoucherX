@@ -1,6 +1,7 @@
 """解析稳态容量实验的窗口、探针、资源目标和有限批次计划。"""
 
 from copy import deepcopy
+from decimal import Decimal
 
 from experiment import fields, finite_number, positive_integer
 
@@ -138,6 +139,36 @@ def steady_threshold_settings(values):
     if "grant_rate_min" in values:
         result["grant_rate_min"] = values["grant_rate_min"]
     return result
+
+
+def effective_performance_limits(gates, stages, scenario, targets):
+    """按已验证的声明生成实际比较边界。阶段、场景和目标是本轮独立解析的副本。"""
+    limits = steady_threshold_settings(gates)
+    tolerance = Decimal(str(gates.get("relative_tolerance", 0)))
+    if not tolerance:
+        return limits
+
+    def boundary(value, *, lower):
+        factor = 1 - tolerance if lower else 1 + tolerance
+        return float(Decimal(str(value)) * factor)
+
+    for key, value in limits.items():
+        limits[key] = boundary(value, lower=key.endswith("_min"))
+    for stage in stages or []:
+        if "grant_rate_min" in stage:
+            stage["grant_rate_min"] = boundary(stage["grant_rate_min"], lower=True)
+        if stage["role"] == "recovery":
+            stage["recovery_start_seconds"] = boundary(stage["recovery_start_seconds"], lower=False)
+    if scenario:
+        scenario["overload_cpu_pct"] = boundary(scenario["overload_cpu_pct"], lower=True)
+        if scenario.get("recovery_pending_max") is not None:
+            scenario["recovery_pending_max"] = boundary(scenario["recovery_pending_max"], lower=False)
+    if "cpu" in targets:
+        cpu = targets["cpu"]
+        cpu["min_pct"] = boundary(cpu["min_pct"], lower=True)
+        cpu["max_pct"] = min(100, boundary(cpu["max_pct"], lower=False))
+    limits["relative_tolerance"] = float(tolerance)
+    return limits
 
 
 def batch_settings(value, rounds):

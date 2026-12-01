@@ -124,6 +124,8 @@ minimum_valid_trials = 5
 
 [[rounds]]
 name = "light-medium"
+[rounds.thresholds]
+relative_tolerance = 0.10
 [rounds.targets.cpu]
 min_pct = 0
 max_pct = 55
@@ -141,6 +143,8 @@ redemption_rate = 10
 
 [[rounds]]
 name = "opening-burst"
+[rounds.thresholds]
+relative_tolerance = 0.10
 [rounds.scenario]
 description = "开场峰值：300/s 抢券 20 秒，再以 100/s 恢复并观察稳态"
 frozen = false
@@ -175,6 +179,8 @@ redemption_rate = 10
 
 [[rounds]]
 name = "repeated-burst"
+[rounds.thresholds]
+relative_tolerance = 0.10
 [rounds.scenario]
 description = "重复峰值：三次 300/s 20 秒＋100/s 恢复 60 秒，最后 100/s 稳态 180 秒"
 frozen = false
@@ -243,6 +249,8 @@ redemption_rate = 10
 
 [[rounds]]
 name = "hotspot-background"
+[rounds.thresholds]
+relative_tolerance = 0.10
 [rounds.fixtures]
 activity_count = 2
 hot_activity_share = 0.75

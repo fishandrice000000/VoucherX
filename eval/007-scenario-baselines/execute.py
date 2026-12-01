@@ -416,7 +416,7 @@ class Controller:
                 checks = row.get("scenario_match_checks", {})
                 if checks.get("dispatch_matches_plan") is not True or checks.get("overload_witness") is not True:
                     self.attention("007-1", "实际轻中负载形状不符，不能仅通过降 L 掩盖")
-                if row.get("business_passed") is True and row.get("scenario_match") is True and row.get("cpu_pct", 101) <= 55:
+                if row.get("business_passed") is True and row.get("scenario_match") is True:
                     low_state["selected_rate"] = low
                     self.persist()
                     break

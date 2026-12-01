@@ -3,6 +3,7 @@
 import argparse
 from contextlib import nullcontext
 import gzip
+import hashlib
 import importlib
 import json
 import math
@@ -10,8 +11,11 @@ import os
 from pathlib import Path
 import re
 from runpy import run_path
+from statistics import median
 import sys
 from types import SimpleNamespace
+
+from scenario_analysis import evaluate_scenario, finalize_qualification
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -79,6 +83,41 @@ def cpu_target(result, target):
     return target.get("min_pct", 0) <= value <= target.get("max_pct", 100)
 
 
+def report_results(rounds, observe):
+    """旧轮次沿用历史汇总；场景按实际计划分组，以明确业务资格计算通过数。"""
+    if not any("stage_results" in row for row in rounds):
+        return observe.steady_report(rounds)
+    legacy = [row for row in rounds if "stage_results" not in row]
+    groups = observe.steady_report(legacy)["groups"] if legacy else []
+    scenarios = {}
+    for row in rounds:
+        if "stage_results" not in row:
+            continue
+        configuration = {key: row.get(key) for key in (
+            "round", "logical_sha256", "stages", "scenario", "measurement", "steady_thresholds",
+            "buckets", "consumer", "ordinary_pool", "redemption_pool", "otel", "probes", "cpu_target")}
+        digest = hashlib.sha256(json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        scenarios.setdefault(digest, []).append(row)
+    for digest, members in scenarios.items():
+        valid = [row for row in members if not row["invalid"]]
+        p99s = [row["terminal_p99_ms"] for row in valid if row.get("terminal_p99_ms") is not None]
+        groups.append({
+            "group": {"scenario": members[0]["round"], "configuration_sha256": digest,
+                      "logical_sha256": members[0].get("logical_sha256")},
+            "attempts": len(members), "valid_rounds": len(valid),
+            "business_passed_rounds": sum(row.get("business_passed") is True for row in valid),
+            "eligible_trials": sum(row.get("trial_eligible") is True for row in valid),
+            "scenario_matched_rounds": sum(row.get("scenario_match") is True for row in valid),
+            "recovery_confirmed_rounds": sum(row.get("recovery_confirmed") is True for row in valid),
+            "whole_window_terminal_p99_median_ms": median(p99s) if p99s else None,
+            "whole_window_terminal_p99_range_ms": [min(p99s), max(p99s)] if p99s else None,
+            "rounds": [{key: row.get(key) for key in (
+                "round", "invalid", "failures", "business_passed", "scenario_match", "recovery_confirmed",
+                "trial_eligible", "qualification_status")} for row in members],
+        })
+    return {"rounds": rounds, "groups": groups}
+
+
 def score_sql_review(work, result):
     """用归档的 SQL 子进程退出记录和诊断回执，统一运行与离线判定。"""
     reasons = []
@@ -108,6 +147,7 @@ def score_sql_review(work, result):
     if reasons:
         result["invalid"] = sorted(set(result["invalid"]) | {"sql_details"})
         result["sql_review_error"] = "; ".join(reasons)
+    finalize_qualification(result)
 
 
 def evaluate_trial(report, trial, whole, loaded=None, *, include_sql=True):
@@ -125,6 +165,8 @@ def evaluate_trial(report, trial, whole, loaded=None, *, include_sql=True):
     if any(value is None for value in result["service_cpu_segments_pct"]):
         result["invalid"].append("cpu_samples")
     result["cpu_band_passed"] = cpu_target(result, options.targets.get("cpu"))
+    if getattr(options, "stages", None):
+        evaluate_scenario(work, trial, whole, result, capacity.observe)
     if options.probes["pool_leases"]:
         diagnostic["score_probe"](work, result)
     if trial.tracing and options.environment["otel"]["traces_exporter"] == "otlp":
@@ -154,7 +196,7 @@ def evaluate_trial(report, trial, whole, loaded=None, *, include_sql=True):
     if include_sql and options.probes["sql_details"]:
         score_sql_review(work, result)
     result["invalid"] = sorted(set(result["invalid"]))
-    return result
+    return finalize_qualification(result)
 
 
 def configure_runtime(options, runner):
@@ -209,7 +251,7 @@ def configure_runtime(options, runner):
         # SQL 复算读取本轮稳态回执；先保存基础评分，再把子进程证据纳入最终评分。
         result = evaluate_trial(db.out, trial, whole, loaded, include_sql=False)
         runner.write_json(db.out / trial.name / "steady-summary.json", result)
-        runner.write_json(db.out / "steady-summary.json", capacity.observe.steady_report([result]))
+        runner.write_json(db.out / "steady-summary.json", report_results([result], capacity.observe))
         timeline = run_path(str(EVAL / "005-grant-latency/timeline.py"))
         if setting.probes["grant"]:
             row = timeline["analyze"](db.out, result, setting.measurement["warmup_seconds"], [], True)
@@ -237,7 +279,7 @@ def configure_runtime(options, runner):
             runner.write_json(db.out / trial.name / "sql-review-execution.json", execution)
             score_sql_review(db.out / trial.name, result)
             runner.write_json(db.out / trial.name / "steady-summary.json", result)
-            runner.write_json(db.out / "steady-summary.json", capacity.observe.steady_report([result]))
+            runner.write_json(db.out / "steady-summary.json", report_results([result], capacity.observe))
         print(f"{trial.name} CPU={result['cpu']['service']['average_pct']:.2f}% "
               f"TPS={result['grant_tps']:.2f} 终态P99={result['terminal_p99_ms']} "
               f"invalid={result['invalid']} failures={result['failures']} "
@@ -257,6 +299,7 @@ def configure_runtime(options, runner):
         "steady_policy_version": capacity.observe.STEADY_POLICY_VERSION,
         "probes": selected.probes, "targets": selected.targets,
         "driver_cycle_gc_disabled": selected.observation.get("driver_gc_disabled", True),
+        **({"stages": selected.stages, "scenario": selected.scenario} if getattr(selected, "stages", None) else {}),
     })
 
 
@@ -274,12 +317,13 @@ def recount(report):
             effective_app=effective, environment=config["run_environment"], observation=config["observation"],
             measurement=config["measurement"], probes=config["probes"], targets=config["targets"],
             steady_thresholds=config["steady_thresholds"],
+            stages=config.get("stages", []), scenario=config.get("scenario", {}),
             workload=SimpleNamespace(logical_sha256=config["logical_sha256"]),
         )
         trial = SimpleNamespace(name=name, kind=config["kind"], options=options,
                                 tracing=config["run_environment"]["otel"]["enabled"])
         results.append(evaluate_trial(report, trial, whole, loaded))
-    return loaded[0].observe.steady_report(results)
+    return report_results(results, loaded[0].observe)
 
 
 if __name__ == "__main__":

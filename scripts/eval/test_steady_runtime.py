@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from steady_runtime import components, cpu_target, evaluate_trial, recount, score_sql_review, validate_tracing
+from steady_runtime import components, cpu_target, evaluate_trial, recount, report_results, score_sql_review, validate_tracing
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +34,50 @@ def cpu_records(folder):
 
 
 class SteadyRuntimeTest(unittest.TestCase):
+    def test_legacy_report_uses_original_aggregator_without_new_qualification(self):
+        rows = [{"round": "old", "invalid": [], "failures": []}]
+        called = []
+        observer = SimpleNamespace(steady_report=lambda supplied: called.append(supplied) or {"original": supplied})
+        self.assertEqual(report_results(rows, observer), {"original": rows})
+        self.assertEqual(called, [rows])
+
+    def test_scenario_runtime_and_archive_recount_are_identical(self):
+        from test_scenario_analysis import Fixture, stage
+
+        with TemporaryDirectory() as temporary:
+            report = Path(temporary)
+            work = report / "fixture"
+            work.mkdir()
+            fixture = Fixture(work, [stage("steady", "steady", 0, 60)], scenario={"frozen": False})
+            fixture.write()
+            fixture.base["service_cpu_segments_pct"] = [60, 60]
+            fixture.options.probes = {name: False for name in (
+                "grant", "pool_leases", "commit_details", "sql_details", "jvm_pauses")}
+            fixture.options.environment = {"otel": {"enabled": False, "traces_exporter": "none"}}
+            fixture.options.effective_app = {"voucherx.redemption.database.maximum-pool-size": 4,
+                                             "voucherx.claim.redis.tokens-per-second": 400}
+            fixture.options.workload = SimpleNamespace(logical_sha256="fixture")
+            fixture.trial.kind, fixture.trial.tracing = "claim", False
+            config = {
+                "kind": "claim", "load": {"seconds": 60, "claim_rate": 2}, "fixtures": {"buckets": 1},
+                "effective_app": {key: {"value": value} for key, value in fixture.options.effective_app.items()},
+                "run_environment": fixture.options.environment, "observation": fixture.options.observation,
+                "measurement": fixture.options.measurement, "probes": fixture.options.probes,
+                "targets": {}, "steady_thresholds": fixture.options.steady_thresholds,
+                "stages": fixture.options.stages, "scenario": fixture.options.scenario,
+                "logical_sha256": "fixture",
+            }
+            (work / "app-config.json").write_text(json.dumps(config))
+            (report / "summary.json").write_text(json.dumps({"rounds": [{"label": "fixture", **fixture.whole}]}))
+            measured = SimpleNamespace(measure=lambda *args: deepcopy(fixture.base), observe=OBSERVE)
+            loaded = (measured, {}, {})
+            with patch("steady_runtime.components", return_value=loaded):
+                running = evaluate_trial(report, fixture.trial, fixture.whole, loaded)
+                replayed = recount(report)["rounds"][0]
+            self.assertEqual(running, replayed)
+            self.assertEqual(replayed["qualification_status"], "unfrozen")
+            self.assertFalse(replayed["trial_eligible"])
+
     def test_cpu_statistics_use_archived_masks_and_segments(self):
         with TemporaryDirectory() as temporary:
             folder = Path(temporary)

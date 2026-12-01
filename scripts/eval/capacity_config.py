@@ -32,6 +32,11 @@ def apply_cli(document, cli):
     definitions = result.get("rounds", [])
     if not isinstance(definitions, list) or any(not isinstance(row, dict) for row in definitions):
         raise ValueError("rounds 须使用 [[rounds]] 声明轮次")
+    if any("stages" in row for row in definitions):
+        conflicts = {"claim_rate", "redemption_rate", "burst_rate", "seconds", "steady"} & cli.keys()
+        if conflicts:
+            flags = ", ".join("--" + flag.replace("_", "-") for flag in sorted(conflicts))
+            raise ValueError(f"阶段负载不能用 {flags} 覆盖；请修改对应 rounds.stages")
     measured = "measurement" in result
     mapping = {"warmup": "warmup_seconds", "steady": "steady_seconds",
                "ramp_seconds": "warmup_low_rate_seconds", "warmup_ratio": "warmup_claim_rate_ratio"}
@@ -156,6 +161,8 @@ def batch_settings(value, rounds):
         if not isinstance(sequence, list) or not sequence or any(type(name) is not str or name not in rounds for name in sequence):
             raise ValueError("batch.sequence 须为非空的已声明轮名数组")
     else:
+        if any(getattr(trial.options, "stages", None) for trial in rounds.values()):
+            raise ValueError("cpu_band 不支持 stages；阶段场景须用 sequence 批次")
         if "sequence" in raw or batch["repeat"] != 1:
             raise ValueError("cpu_band 不能声明 sequence 或使用 repeat 重复整批")
         for key in ("screen_round", "confirm_round"):

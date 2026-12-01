@@ -69,6 +69,7 @@ def describe_plan(options):
         seconds = None
     return {
         "mode": "steady_capacity", "config": str(options.config), "batch": batch,
+        "selected_scenarios": getattr(options, "selected_scenarios", None),
         "sequence": sequence, "minimum_load_and_cooldown_seconds": seconds,
         "rounds": rounds, "cpu": options.cpu.requested if options.cpu else None,
         "jar": str(options.jar), "agent": str(options.agent) if options.agent else None,
@@ -153,6 +154,43 @@ def recommendation(rows, repetitions, center=60):
     return {"qualified": qualified, "recommended": qualified[0] if qualified else None}
 
 
+def scenario_groups(rows, rounds):
+    """同一冻结场景须恰好完成指定有效轮数；业务失败不得靠额外通过轮覆盖。"""
+    groups = {}
+    for name, trial in rounds.items():
+        metadata = getattr(trial.options, "scenario", None)
+        if not metadata:
+            continue
+        members = [row for row in rows if row["template"] == name]
+        valid = [row for row in members if not row["invalid"]]
+        expected = metadata["minimum_valid_trials"]
+        reasons = []
+        if len(valid) != expected:
+            reasons.append("valid_trial_count")
+        if any(row["failures"] for row in valid) or any(
+                CORRECTNESS & set(row["failures"]) for row in members):
+            reasons.append("business_failed")
+        if not metadata["frozen"]:
+            reasons.append("configuration_unfrozen")
+        if any(not row.get("trial_eligible", False) for row in valid):
+            reasons.append("trial_not_eligible")
+        if len({row.get("logical_sha256") for row in valid}) > 1 or len({
+                row.get("configuration_sha256") for row in valid}) > 1:
+            reasons.append("configuration_mismatch")
+        groups[name] = {
+            "description": metadata["description"], "required_valid_trials": expected,
+            "frozen": metadata["frozen"], "attempt_count": len(members), "valid_count": len(valid),
+            "business_pass_count": sum(row.get("business_passed", not row["failures"]) is True for row in valid),
+            "eligible_trial_count": sum(row.get("trial_eligible") is True for row in valid),
+            "baseline_qualified": not reasons, "reasons": reasons,
+            "attempts": [{"attempt": row["attempt"], "directory": row["directory"],
+                          "invalid": row["invalid"], "failures": row["failures"],
+                          "qualification_status": row.get("qualification_status")}
+                         for row in members],
+        }
+    return groups
+
+
 class Batch:
     """持有批次状态，子进程独立清理每轮资源后才开始静置。"""
 
@@ -183,8 +221,10 @@ class Batch:
             "status": status, "stop_reason": self.stopped, "attempts": self.attempts,
             "attempt_count": len(self.attempts),
             "valid_count": sum(not row["invalid"] for row in self.attempts),
-            "business_pass_count": sum(not row["invalid"] and not row["failures"] for row in self.attempts),
+            "business_pass_count": sum(not row["invalid"] and row.get("business_passed", not row["failures"]) is True
+                                       for row in self.attempts),
             "retry_count": self.retry_count, "decisions": self.decisions,
+            "scenarios": scenario_groups(self.attempts, self.options.rounds),
             **recommendation(self.attempts, self.settings.get("confirm_repetitions", 3), center),
         }
         write_json(self.options.out / "batch-summary.json", report)
@@ -228,11 +268,16 @@ class Batch:
         """一个试次一个子进程；原始退出码与评分结果分别归档。"""
         self.verify_frozen()
         gap = self.cooldown()
+        self.verify_frozen()
         ordinal = len(self.attempts) + 1
-        directory = self.options.out / "attempts" / f"{ordinal:03d}-{phase}-{template}-{rate or 'configured'}"
-        directory.mkdir(parents=True)
         trial = derived_trial(self.options, template, rate)
-        write_json(directory / "input-plan.json", round_archive(trial))
+        scope = self.options.out
+        if getattr(trial.options, "scenario", None):
+            scope = scope / "scenarios" / template
+        directory = scope / "attempts" / f"{ordinal:03d}-{phase}-{template}-{rate or 'configured'}"
+        directory.mkdir(parents=True)
+        input_plan = round_archive(trial)
+        write_json(directory / "input-plan.json", input_plan)
         command = [sys.executable, "-B", str(ROOT / "scripts/eval/run.py")]
         for key, value in self.options.cli.items():
             if key in {"out", "repeat"}:
@@ -277,13 +322,23 @@ class Batch:
             if len(members) == 1:
                 result = members[0]
         invalid = list(result.get("invalid", []))
+        frozen_error = None
+        try:
+            self.verify_frozen()
+        except (OSError, RuntimeError) as error:
+            frozen_error = str(error)
+            invalid.append("frozen_input_changed")
         if not result:
             invalid.append("missing_steady_report")
         elif result.get("logical_sha256") != trial.options.workload.logical_sha256:
             invalid.append("logical_plan_mismatch")
         environment_path = directory / "report/environment.json"
+        observed_plan = None
         if environment_path.is_file():
             environment = json.loads(environment_path.read_text())
+            observed_plan = environment.get("rounds", {}).get(template)
+            if observed_plan != input_plan:
+                invalid.append("configuration_mismatch")
             expected = self.hashes[str(self.options.jar.resolve())]
             if environment.get("jar_sha256") != expected:
                 invalid.append("artifact_mismatch")
@@ -302,11 +357,29 @@ class Batch:
             "directory": str(directory.relative_to(self.options.out)), "exit_status": code,
             "elapsed_seconds": self.last_finished - started, "cooldown_seconds": gap,
             "invalid": sorted(set(invalid)), "failures": result.get("failures", []),
+            "business_passed": not invalid and result.get("business_passed", not result.get("failures", [])),
             "cpu_pct": cpu, "cpu_band_passed": result.get("cpu_band_passed"),
             "grant_tps": result.get("grant_tps"), "terminal_p99_ms": result.get("terminal_p99_ms"),
             "pending_last_minus_first": result.get("pending_last_minus_first"),
             "logical_sha256": trial.options.workload.logical_sha256,
+            "configuration_sha256": hashlib.sha256(json.dumps(input_plan, sort_keys=True,
+                                                               separators=(",", ":")).encode()).hexdigest(),
+            "observed_configuration_sha256": hashlib.sha256(json.dumps(observed_plan, sort_keys=True,
+                                                                        separators=(",", ":")).encode()).hexdigest()
+            if observed_plan is not None else None,
+            "frozen_input_error": frozen_error,
         }
+        metadata = getattr(trial.options, "scenario", None)
+        if metadata:
+            if getattr(trial.options, "stages", None):
+                row.update({key: result.get(key) for key in (
+                    "scenario_match", "recovery_confirmed", "trial_eligible", "qualification_status")})
+            else:
+                eligible = (not row["invalid"] and not row["failures"] and metadata["frozen"]
+                            and (not trial.options.targets.get("cpu") or row["cpu_band_passed"] is True))
+                row.update(scenario_match=not row["invalid"] and not row["failures"],
+                           recovery_confirmed=None, trial_eligible=bool(eligible),
+                           qualification_status="eligible_trial" if eligible else "not_eligible")
         self.attempts.append(row)
         with (self.options.out / "attempts.jsonl").open("a") as journal:
             journal.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -333,7 +406,8 @@ class Batch:
                 self.stopped = "invalid_retry_budget"
                 return None
             if set(row["invalid"]) & {"missing_steady_report", "worker_exit", "cpu_missing", "logical_plan_mismatch",
-                                      "artifact_mismatch", "missing_environment"}:
+                                      "artifact_mismatch", "missing_environment", "configuration_mismatch",
+                                      "frozen_input_changed"}:
                 self.stopped = "worker_failure"
                 return None
             if set(row["invalid"]) & {"wall_clock", "driver"} and not self.resolve_invalid(row):

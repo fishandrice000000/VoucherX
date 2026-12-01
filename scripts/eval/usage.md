@@ -247,7 +247,10 @@ claim_rate = 175
 | `--config`、`--out` | 输入 TOML 和新输出目录 |
 | `--jar`、`--agent` | 本次软件制品路径 |
 | `--dry-run` | 只检查并展示计划 |
-| `--round NAME` | 只选择指定轮次模板 |
+| `--round NAME` | 旧式单模板选择；场景配置优先使用 `--scenario` 保留完整批次设置 |
+| `--list-scenarios` | 列出配置中的场景定义与默认选择，不发压 |
+| `--scenario ID` | 选择场景；可重复填写，保留批次重复、静置和无效处理预算 |
+| `--all-scenarios` | 显式选择配置中的全部场景 |
 | `--claim-rate`、`--redemption-rate`、`--concurrency`、`--seed` | 负载速率、并发和种子 |
 | `--request-timeout`、`--drain-timeout` | 请求超时、排空观察预算 |
 | `--warmup`、`--steady` | 预热和稳态秒数 |
@@ -260,6 +263,96 @@ claim_rate = 175
 | `--repeat` | `sequence` 完整序列重复次数 |
 
 命令行覆盖作用于被选中的所有模板。`sequence` 多档对照使用 `--claim-rate` 会把各模板覆盖为同一速率，应先读预览结果；`cpu_band` 通过 `initial_rates` 和搜索范围控制档位。窗口 CLI 要求配置已声明 `[measurement]`。
+
+## 场景选择与阶段负载
+
+场景沿用 `[[rounds]]`，`name` 即选择时使用的场景 ID。[007 场景目录](../../eval/007-scenario-baselines/README.md)登记五类场景，[候选配置](../../eval/007-scenario-baselines/candidates.toml)默认只选择四个新候选。已有 `steady-175` 保留旧的 90 s 预热＋180 s 稳态路径，默认不重跑；`--all-scenarios` 会显式把它加入本次执行。
+
+```bash
+# 在 WSL 列出配置中的场景。
+python3 -B scripts/eval/run.py --config eval/007-scenario-baselines/candidates.toml \
+  --list-scenarios
+
+# 预览一个场景、指定组合或全部场景。
+scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml \
+  --scenario opening-burst --dry-run
+scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml \
+  --scenario light-medium --scenario hotspot-background --dry-run
+scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml \
+  --all-scenarios --dry-run
+```
+
+场景选择保留 `batch.repeat`、`cooldown_seconds` 与无效处理预算；选一个场景仍通过批次控制器执行。没有选择参数时使用配置的默认序列。列表只展示定义，预览展示所选最终计划，两者都不创建业务资源。`--scenario`、`--all-scenarios` 与旧的 `--round` 不混用。场景目录来源于当前 TOML，历史 `baselines.json` 是人工可审计索引，不会自动触发重跑或导入历史结果。
+
+在场景内增加 `[[rounds.stages]]`，即可定义预热结束后的阶段。以下为可加入公共配置的片段：
+
+```toml
+[[rounds]]
+name = "opening-burst"
+[rounds.scenario]
+description = "开场峰值后降档恢复"
+frozen = false
+require_overload = true
+overload_cpu_pct = 85
+minimum_valid_trials = 5
+# 探索同配置低段后，再填写 recovery_pending_max 并冻结。
+
+[[rounds.stages]]
+name = "opening"
+role = "burst"
+seconds = 20
+claim_rate = 300
+redemption_rate = 10
+grant_rate_min = 166.25
+
+[[rounds.stages]]
+name = "recovery"
+role = "recovery"
+seconds = 60
+claim_rate = 100
+redemption_rate = 10
+recovery_start_seconds = 10
+recovery_stable_seconds = 30
+
+[[rounds.stages]]
+name = "steady"
+role = "steady"
+seconds = 180
+claim_rate = 100
+redemption_rate = 10
+```
+
+`measurement.warmup_seconds` 仍控制预热，预热速率来自公共或轮次 `load`，前段抢券比例由 `warmup_claim_rate_ratio` 指定。声明阶段时，正式测量时长由各阶段秒数求和；通常省略 `measurement.steady_seconds` 与 `load.seconds`，显式填写时必须与阶段总长及预热总长一致。发生器为每个请求保留阶段、活动和原申请号，阶段之间不清空正在处理的业务。
+
+| `rounds.scenario` 键 | 默认值 | 含义与约束 |
+| --- | --- | --- |
+| `description` | 空字符串 | 场景说明 |
+| `frozen` | `false` | 已冻结阶段、业务与恢复参考等参数；未冻结场景不会获得正式基线资格 |
+| `require_overload` | `false` | 要求每个 `burst` 阶段有过载触达证据；开启时至少需要一个峰值阶段 |
+| `overload_cpu_pct` | 85 | 过载证据使用的峰值阶段服务组 CPU **均值**阈值，范围 `(0,100]`；属于场景画像，不代表常规 CPU 健康上限 |
+| `recovery_pending_max` | 未确认 | 恢复稳定窗允许的最大 PENDING，非负有限数；依据同配置低段基线确定 |
+| `minimum_valid_trials` | 5 | 同一冻结场景正式确认所需有效试次数，正整数 |
+
+场景元数据也可单独用于原有恒定负载模板，无需改成阶段路径。已冻结且含恢复阶段的场景必须填写 `recovery_pending_max`；含抢券峰值的场景必须为每个峰值显式填写正的 `grant_rate_min`。候选可暂未确定这些参考，但结果会保留未确认状态，不能由默认值补成通过。
+
+| `rounds.stages` 键 | 默认值 | 含义与约束 |
+| --- | --- | --- |
+| `name` | 必填 | 轮内唯一阶段名，1–48 个字母、数字、下划线或连字符，首字符为字母或数字，不能为 `warmup` |
+| `role` | 必填 | `steady`、`burst` 或 `recovery` |
+| `seconds` | 必填 | 正整数秒数 |
+| `claim_rate`、`redemption_rate` | 必填 | 每秒抢券／首次核销数，非负整数；纯抢券或纯核销模式的另一类速率必须为 0 |
+| `activity_rates` | 沿夹具活动分配 | 各活动绝对抢券速率的非负整数数组，长度等于活动数、合计等于本阶段 `claim_rate` |
+| `grant_rate_min` | 未指定 | 本阶段确认发券 TPS 下限，非负有限数且不大于输入抢券速率；峰值参考由实验显式确定 |
+| `recovery_start_seconds` | 10 | 降档后允许找到稳定窗口起点的最晚秒数，非负有限数，仅适用于 `recovery` |
+| `recovery_stable_seconds` | 30 | 连续稳定观察时长，正有限秒数，仅适用于 `recovery` |
+
+恢复起点上限与连续稳定时长之和不能超过恢复阶段长度。例如 10＋30 配合 60 s 恢复阶段，表示从降档后的 0–10 s 内寻找一个完整连续 30 s 窗口。该窗口用原始请求重算 P99、吞吐，要求所有有效采样的 PENDING 不超过冻结参考且无暂停；缺少参考时 `recovery_confirmed` 为未确认。恢复前段允许明确的抢券拒绝或保护暂停，但核销在整个恢复阶段仍需成功率 ≥99%、P99 ≤150 ms，不采用抢券恢复宽限。
+
+只有显式 `burst` 允许输入抢券速率超过应用令牌速率，预热、稳态和恢复仍按令牌配置校验；场景不修改应用自身的限流规则。阶段模式暂不支持同原号重放，要求 `load.replay_share=0`，原有容量路径仍可使用重放。选中的模板包含阶段时，`--claim-rate`、`--redemption-rate`、`--burst-rate`、`--seconds`、`--steady` 会报冲突，应修改对应阶段后重新预览。
+
+多活动示例中 `activity_rates=[275,25]` 表示 A 275/s、B 25/s，输入总速率为 300/s；它不使用百分比随总速率同时放大 B。预热仍使用 `fixtures.hot_activity_share` 分配总速率，因此半速预热也会降低 B 的输入。预览须检查每个阶段、每个活动的请求数和全程账号／库存预算。
+
+007 当前四个候选均未冻结，默认 `batch.repeat=1` 用于探索准备。`light-medium` 的 CPU 均值 0%–55% 是本次轻中场景筛查条件，尚未由 100+10 实测证明；55% 不是通用健康门槛。三个峰值场景的 166.25 TPS 来自 175 档参照的 95%，该值只保存在实验 TOML，通用入口不内置。探索后冻结恢复参考与负载形状，再把正式配置的重复次数设为 5，核对五个有效轮全部通过。
 
 ## 环境与观测
 
@@ -337,6 +430,8 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacit
 
 包装入口接受配置后的 CLI 参数并透传，例如追加 `--round smoke` 只运行冒烟模板。追加 `--dry-run` 只检查计划，不构建、不发压，要求指定的 JAR 已存在。
 
+场景配置使用可重复的 `--scenario ID` 或 `--all-scenarios`，同样保留一个批次的源码锁和静置管理。`--list-scenarios` 列出目录，不构建、不启动压测任务。007 本次只准备入口与候选，示例中的正式五轮执行应在参数冻结及相应实测授权后进行。
+
 将启动器返回的名称填入 `JOB`：
 
 ```bash
@@ -390,6 +485,12 @@ scripts/remote-test/collect.sh "$JOB" 006-cpu-operating-range
 | `attempts/<编号-名称>/input-plan.json` | 该次尝试的实际输入计划 |
 | `attempts/<编号-名称>/task.log`、`exit.status` | 独立子进程日志及实际退出码 |
 | `attempts/<编号-名称>/report/` | 本次环境、配置、请求与稳态回执 |
+
+场景批次在报告根目录按 `scenarios/<场景ID>/attempts/<编号-fixed-名称>/` 隔离输出，其中单轮原始数据位于 `report/<场景ID>/`；`batch-summary.json` 和 `attempts.jsonl` 仍保留整批实际顺序。没有场景元数据的 006 配置继续使用原 `attempts/` 路径。阶段试次继续保存原始逐笔回执，并输出 `stage_results`，分别记录各阶段的请求 cohort 分位数、确认窗口吞吐、前段遗留提交、CPU、拒绝与积压，不能只用全程平均值判断峰值和恢复。
+
+`scenario_match` 表示负载形状是否与场景要求匹配，`scenario_witness` 保存证据。需要过载的场景逐个峰值阶段检查服务组 CPU **阶段均值**是否达到阈值，或是否有明确 `OVERLOADED` 拒绝；未触达时保留不匹配。约 1 s CPU 峰值和 PENDING 增长仅作诊断，不单独构成过载见证。声明 CPU 目标的场景还检查该目标。`recovery_confirmed` 区分通过、失败和参考缺失时的未确认，`trial_eligible` 与 `qualification_status` 表示该次试次是否具备正式确认资格；`frozen=false` 永远不会获得该资格。
+
+批次 `scenarios` 按场景分别列出尝试数、有效数、业务通过数、具备资格的试次数及 `baseline_qualified`／`reasons`。只有冻结配置与逻辑计划一致、有效轮数恰好达到 `minimum_valid_trials`、全部有效轮均具备资格，才标记基线达标。有效业务失败不靠增跑成功轮覆盖；单轮探索成功、恢复参考未定或配置未冻结均不能写为新基线。
 
 `batch-summary.json.status` 为 `running`、`needs_attention`、`stopped` 或 `completed`。`attempt_count`、`valid_count`、`business_pass_count` 和 `retry_count` 分别统计尝试、有效、业务通过及补测次数；`qualified`、`recommended` 给出通过完整长窗要求的候选和推荐档位，空值表示没有取得相应结论。
 

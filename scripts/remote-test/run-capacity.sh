@@ -32,7 +32,7 @@ for argument in "$@"; do
             exit 2
             ;;
     esac
-    if [[ $argument == --dry-run ]]; then
+    if [[ $argument == --dry-run || $argument == --list-scenarios ]]; then
         preview=true
     fi
 done

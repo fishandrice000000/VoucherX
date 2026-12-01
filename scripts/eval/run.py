@@ -1156,11 +1156,15 @@ def paired_report(round_pairs, thresholds):
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path, help="TOML v1。spec06 沿用评测预设，capacity 从 JAR 业务默认起步")
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--jar", type=Path)
     parser.add_argument("--agent", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="只校验配置并打印展开后的请求计划，不创建服务")
     parser.add_argument("--round", dest="selected_round", help="只执行指定的轮次模板")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--scenario", action="append", help="选择容量场景，可多次指定；保留批次规则")
+    selection.add_argument("--all-scenarios", action="store_true", help="选择配置中的所有容量场景")
+    parser.add_argument("--list-scenarios", action="store_true", help="列出场景声明，不要求 JAR 或输出目录")
     parser.add_argument("--worker-round", help=argparse.SUPPRESS)
     parser.add_argument("--worker-rate", type=int, help=argparse.SUPPRESS)
     for flag in ("warmup", "steady", "ramp-seconds", "consumer", "ordinary-pool", "redemption-pool"):
@@ -1182,9 +1186,28 @@ def arguments(argv=None):
         worker = cli.pop("worker_round", None)
         selected = cli.pop("selected_round", None)
         worker_rate = cli.pop("worker_rate", None)
+        scenarios = cli.pop("scenario", None)
+        all_scenarios = cli.pop("all_scenarios", False)
+        list_scenarios = cli.pop("list_scenarios", False)
+        if (scenarios or all_scenarios or list_scenarios) and (worker or selected):
+            raise ValueError("场景选择与 --round / 内部 worker 参数不能同时使用")
+        if scenarios or all_scenarios or list_scenarios:
+            from config import parse_document
+            from scenario_selection import catalog, select_scenarios
+            if "config" not in cli:
+                raise ValueError("场景选择需要 --config")
+            document = parse_document(cli["config"])[0]
+            if list_scenarios:
+                if scenarios or all_scenarios or worker_rate is not None:
+                    raise ValueError("--list-scenarios 不能与执行选择或 worker 速率同时使用")
+                return argparse.Namespace(list_scenarios=True, scenario_catalog=catalog(document))
+            document = select_scenarios(document, scenarios, all_scenarios=all_scenarios)
+        else:
+            document = None
+        if "out" not in cli:
+            raise ValueError("运行或预览需要 --out")
         if worker and selected:
             raise ValueError("--round 与内部 worker 参数不能同时使用")
-        document = None
         if selected or worker:
             from copy import deepcopy
             from config import parse_document
@@ -1203,6 +1226,7 @@ def arguments(argv=None):
         result.dry_run = dry_run
         result.worker = bool(worker)
         result.selected_round = selected
+        result.selected_scenarios = [row["name"] for row in document["rounds"]] if scenarios or all_scenarios else None
         return result
     except (ValueError, OSError, BadZipFile, KeyError) as error:
         parser.error(str(error))
@@ -1276,6 +1300,11 @@ def run_spec06(db, options):
 
 def main():
     args = arguments()
+    if getattr(args, "list_scenarios", False):
+        print(json.dumps({"scenarios": args.scenario_catalog,
+                          "note": "声明清单；实际运行前仍须通过 --dry-run 的完整配置与预算校验"},
+                         ensure_ascii=False, indent=2))
+        return
     if getattr(args, "measurement_enabled", False):
         # 历史采集模块通过 import run 复用同一个运行器，避免脚本入口被加载两次。
         sys.modules["run"] = sys.modules[__name__]

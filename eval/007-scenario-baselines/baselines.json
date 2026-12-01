@@ -1,0 +1,444 @@
+{
+  "version": 1,
+  "path_base": "this_manifest_directory",
+  "purpose": "人工可审计的场景基线索引；执行入口从 candidates.toml 读取场景，不自动重跑或加载历史结果。",
+  "selection_default": [
+    "light-medium",
+    "opening-burst",
+    "repeated-burst",
+    "hotspot-background"
+  ],
+  "scenarios": [
+    {
+      "id": "steady-175",
+      "description": "175+10 稳态基线",
+      "status": "baseline",
+      "frozen": true,
+      "minimum_valid_trials": 5,
+      "valid_trials": 5,
+      "passed_trials": 5,
+      "evidence_origin": "006 历史归档中的五个指定有效长窗",
+      "configuration": {
+        "load": {
+          "seconds": 270,
+          "claim_rate": 175,
+          "burst_rate": 75,
+          "redemption_rate": 10,
+          "concurrency": 128,
+          "seed": 20261129,
+          "request_timeout_seconds": 4,
+          "drain_timeout_seconds": 30,
+          "replay_share": 0.0
+        },
+        "fixtures": {
+          "activity_count": 1,
+          "buckets": 64,
+          "quantity_per_activity": 100000,
+          "max_users": 72700,
+          "hot_activity_share": null,
+          "user_distribution": "round-robin",
+          "claim_users": 70000
+        },
+        "measurement": {
+          "warmup_seconds": 90,
+          "steady_seconds": 180,
+          "warmup_low_rate_seconds": 45,
+          "warmup_claim_rate_ratio": 0.5,
+          "pending_window_seconds": 30,
+          "segment_seconds": 30
+        },
+        "probes": {
+          "grant": true,
+          "pool_leases": true,
+          "commit_details": false,
+          "sql_details": false,
+          "jvm_pauses": true
+        },
+        "targets": {
+          "cpu": {
+            "min_pct": 50,
+            "max_pct": 70
+          }
+        },
+        "steady_thresholds": {
+          "throughput_ratio_min": 0.95,
+          "entry_p99_ms_max": 150,
+          "terminal_p99_ms_max": 500,
+          "redemption_success_min": 0.99,
+          "redemption_p99_ms_max": 150,
+          "pending_growth_max": 2,
+          "oldest_pending_seconds_max": 5,
+          "drain_seconds_max": 10
+        },
+        "run_environment": {
+          "jvm": {
+            "heap_initial_mib": 256,
+            "heap_max_mib": 512,
+            "active_processors": 4
+          },
+          "rocketmq": {
+            "read_queues": 8,
+            "write_queues": 8
+          },
+          "otel": {
+            "service_name": "voucherx-006",
+            "sampler": "parentbased_traceidratio",
+            "sampler_arg": 0.05,
+            "traces_exporter": "otlp",
+            "logs_exporter": "none",
+            "metrics_exporter": "none",
+            "bsp_schedule_delay_ms": 200,
+            "endpoint": "http://127.0.0.1:14318",
+            "protocol": "http/protobuf",
+            "headers_env": null,
+            "enabled": true
+          },
+          "mysql": {
+            "events_statements_history_long_size": 30000,
+            "events_waits_history_long_size": 50000
+          },
+          "redis": {
+            "appendonly": false,
+            "appendfsync": "everysec",
+            "rdb_save": []
+          }
+        },
+        "observation": {
+          "sample_interval_ms": 1000,
+          "recovery_stable_seconds": 0.5,
+          "recovery_timeout_seconds": 30,
+          "application_interval_ms": 250,
+          "lock_interval_ms": 1000,
+          "broker_interval_ms": 1000,
+          "driver_gc_disabled": true,
+          "admission_sample_validity_seconds": 5
+        },
+        "app_overrides": {
+          "spring.datasource.hikari.pool-name": "voucherx-ordinary",
+          "logging.level.com.voucherx.claim.DefaultClaimSubmissionService": "DEBUG",
+          "spring.output.ansi.enabled": "never",
+          "voucherx.claim.redis.tokens-per-second": 400,
+          "voucherx.claim.redis.token-capacity": 100,
+          "voucherx.claim.delivery.consumer-concurrency": 16,
+          "spring.datasource.hikari.maximum-pool-size": 32,
+          "voucherx.redemption.database.maximum-pool-size": 4,
+          "voucherx.redemption.database.minimum-idle": 0
+        },
+        "cpu_requested": {
+          "service_cpus": "4-7",
+          "driver_cpus": "8-9",
+          "collector_cpus": "10-11"
+        }
+      },
+      "evidence": [
+        {
+          "reference": 1,
+          "source_attempt": "005-confirm-confirm-175",
+          "steady_summary": "../006-cpu-operating-range/raw/report/attempts/005-confirm-confirm-175/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "c2c3dd9cfd57036970dd57139f0f3962ab721b23ce51015ea7503bc36c5939aa",
+          "app_config": "../006-cpu-operating-range/raw/report/attempts/005-confirm-confirm-175/report/confirm/app-config.json",
+          "environment": "../006-cpu-operating-range/raw/report/attempts/005-confirm-confirm-175/report/environment.json",
+          "source_config": "/home/fishandrice/voucherx-runner/src/eval/006-cpu-operating-range/exploration.toml",
+          "source_config_sha256": "0c3018d12f73f7155bf2d02fe521a73a8362aab140b85e5281c9ff01d41d3a77",
+          "commit": "acdda0bd76d5fa529099a7ecf9563f362188df2d",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "ab1047110ab17d1573523f7548d15e61593042543622d00db9cb43653d2c6677",
+          "steady_start_at_epoch": "1796115128.009223",
+          "steady_end_at_epoch": "1796115308.009223",
+          "metrics": {
+            "grant_tps": 174.9777777777778,
+            "entry_p99_ms": 67.51178299964522,
+            "terminal_p99_ms": 84.432561,
+            "redemption_p99_ms": 58.688386001449544,
+            "redemption_success": 1,
+            "pending_last_minus_first": -0.13333333333333333,
+            "pending_at_steady_start": 7,
+            "oldest_pending_peak_s": 0.088,
+            "drain_confirmed_upper_s": 0.049410785,
+            "invalid": [],
+            "failures": [],
+            "cpu_band_passed": true,
+            "cpu": {
+              "average_pct": 65.73303982531878,
+              "per_cpu_average_pct": {
+                "cpu4": 66.24686607194916,
+                "cpu5": 65.06773649630793,
+                "cpu6": 65.645821157218,
+                "cpu7": 65.97173557580005
+              },
+              "group_p95_pct": 68.54268491365266,
+              "group_peak_pct": 70.34341263073676
+            }
+          }
+        },
+        {
+          "reference": 2,
+          "source_attempt": "006-confirm-confirm-175",
+          "steady_summary": "../006-cpu-operating-range/raw/report/attempts/006-confirm-confirm-175/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "22b364ce0ff05dd2fbeb79d1c933c771b5481d50f3bd5c2c1ccfbcab414e565d",
+          "app_config": "../006-cpu-operating-range/raw/report/attempts/006-confirm-confirm-175/report/confirm/app-config.json",
+          "environment": "../006-cpu-operating-range/raw/report/attempts/006-confirm-confirm-175/report/environment.json",
+          "source_config": "/home/fishandrice/voucherx-runner/src/eval/006-cpu-operating-range/exploration.toml",
+          "source_config_sha256": "0c3018d12f73f7155bf2d02fe521a73a8362aab140b85e5281c9ff01d41d3a77",
+          "commit": "acdda0bd76d5fa529099a7ecf9563f362188df2d",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "ab1047110ab17d1573523f7548d15e61593042543622d00db9cb43653d2c6677",
+          "steady_start_at_epoch": "1796115546.895116",
+          "steady_end_at_epoch": "1796115726.895116",
+          "metrics": {
+            "grant_tps": 174.97222222222223,
+            "entry_p99_ms": 68.64921499982302,
+            "terminal_p99_ms": 82.417371,
+            "redemption_p99_ms": 56.64234100004251,
+            "redemption_success": 1,
+            "pending_last_minus_first": 1.5,
+            "pending_at_steady_start": 6,
+            "oldest_pending_peak_s": 0.144,
+            "drain_confirmed_upper_s": 0.052091557,
+            "invalid": [],
+            "failures": [],
+            "cpu_band_passed": true,
+            "cpu": {
+              "average_pct": 65.78023918171235,
+              "per_cpu_average_pct": {
+                "cpu4": 66.26013921647586,
+                "cpu5": 65.2053530226119,
+                "cpu6": 65.23320249365042,
+                "cpu7": 66.4222619941112
+              },
+              "group_p95_pct": 68.79998009842234,
+              "group_peak_pct": 70.8380347765473
+            }
+          }
+        },
+        {
+          "reference": 3,
+          "source_attempt": "009-confirm-confirm-175",
+          "steady_summary": "../006-cpu-operating-range/raw/report/attempts/009-confirm-confirm-175/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "72355c7ed05a33c9d6a5d2518ff2147b27831923d7c96efa06786c8c096a9a1c",
+          "app_config": "../006-cpu-operating-range/raw/report/attempts/009-confirm-confirm-175/report/confirm/app-config.json",
+          "environment": "../006-cpu-operating-range/raw/report/attempts/009-confirm-confirm-175/report/environment.json",
+          "source_config": "/home/fishandrice/voucherx-runner/src/eval/006-cpu-operating-range/exploration.toml",
+          "source_config_sha256": "0c3018d12f73f7155bf2d02fe521a73a8362aab140b85e5281c9ff01d41d3a77",
+          "commit": "acdda0bd76d5fa529099a7ecf9563f362188df2d",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "ab1047110ab17d1573523f7548d15e61593042543622d00db9cb43653d2c6677",
+          "steady_start_at_epoch": "1796116798.848959",
+          "steady_end_at_epoch": "1796116978.848959",
+          "metrics": {
+            "grant_tps": 174.95,
+            "entry_p99_ms": 71.18048499978613,
+            "terminal_p99_ms": 87.659808,
+            "redemption_p99_ms": 57.4469470011536,
+            "redemption_success": 1,
+            "pending_last_minus_first": -0.7333333333333333,
+            "pending_at_steady_start": 9,
+            "oldest_pending_peak_s": 0.146,
+            "drain_confirmed_upper_s": 0.05721857,
+            "invalid": [],
+            "failures": [],
+            "cpu_band_passed": true,
+            "cpu": {
+              "average_pct": 65.84445522872511,
+              "per_cpu_average_pct": {
+                "cpu4": 65.81425084272928,
+                "cpu5": 66.22819725328853,
+                "cpu6": 65.74633806091606,
+                "cpu7": 65.58903475796657
+              },
+              "group_p95_pct": 68.86155496560475,
+              "group_peak_pct": 71.62359314435156
+            }
+          }
+        },
+        {
+          "reference": 4,
+          "source_attempt": "001-fixed-confirm-configured",
+          "steady_summary": "../006-cpu-operating-range/raw/confirmation-175/report/attempts/001-fixed-confirm-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "af952c9fbf760ce3c42e9b5ec66fe09b1d8d057f2d9965c74872f74edf8632f3",
+          "app_config": "../006-cpu-operating-range/raw/confirmation-175/report/attempts/001-fixed-confirm-configured/report/confirm/app-config.json",
+          "environment": "../006-cpu-operating-range/raw/confirmation-175/report/attempts/001-fixed-confirm-configured/report/environment.json",
+          "source_config": "/home/fishandrice/voucherx-runner/src/eval/006-cpu-operating-range/confirmation-175.toml",
+          "source_config_sha256": "d074f41bc251aa3f80f35e26d1d07958d4ec8725fcbdb8fc267ec17eb5db25dc",
+          "commit": "acdda0bd76d5fa529099a7ecf9563f362188df2d",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "ab1047110ab17d1573523f7548d15e61593042543622d00db9cb43653d2c6677",
+          "steady_start_at_epoch": "1796117583.680874",
+          "steady_end_at_epoch": "1796117763.680874",
+          "metrics": {
+            "grant_tps": 174.97222222222223,
+            "entry_p99_ms": 65.44763099736883,
+            "terminal_p99_ms": 79.688491,
+            "redemption_p99_ms": 54.203355000936426,
+            "redemption_success": 1,
+            "pending_last_minus_first": -1.6333333333333333,
+            "pending_at_steady_start": 11,
+            "oldest_pending_peak_s": 0.078,
+            "drain_confirmed_upper_s": 0.066756477,
+            "invalid": [],
+            "failures": [],
+            "cpu_band_passed": true,
+            "cpu": {
+              "average_pct": 66.1019402857421,
+              "per_cpu_average_pct": {
+                "cpu4": 65.79770594369134,
+                "cpu5": 65.95092024539878,
+                "cpu6": 66.92446356922719,
+                "cpu7": 65.73467138465108
+              },
+              "group_p95_pct": 68.27982303229079,
+              "group_peak_pct": 69.38665465699401
+            }
+          }
+        },
+        {
+          "reference": 5,
+          "source_attempt": "002-fixed-confirm-configured",
+          "steady_summary": "../006-cpu-operating-range/raw/confirmation-175/report/attempts/002-fixed-confirm-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "8c3f5b53a735c97aae688c21d8d4f15c76cbcbea2c54f1bb08d8d4d99ccdbb3d",
+          "app_config": "../006-cpu-operating-range/raw/confirmation-175/report/attempts/002-fixed-confirm-configured/report/confirm/app-config.json",
+          "environment": "../006-cpu-operating-range/raw/confirmation-175/report/attempts/002-fixed-confirm-configured/report/environment.json",
+          "source_config": "/home/fishandrice/voucherx-runner/src/eval/006-cpu-operating-range/confirmation-175.toml",
+          "source_config_sha256": "d074f41bc251aa3f80f35e26d1d07958d4ec8725fcbdb8fc267ec17eb5db25dc",
+          "commit": "acdda0bd76d5fa529099a7ecf9563f362188df2d",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "ab1047110ab17d1573523f7548d15e61593042543622d00db9cb43653d2c6677",
+          "steady_start_at_epoch": "1796118002.511964",
+          "steady_end_at_epoch": "1796118182.511964",
+          "metrics": {
+            "grant_tps": 174.96666666666667,
+            "entry_p99_ms": 64.1592940010014,
+            "terminal_p99_ms": 79.625388,
+            "redemption_p99_ms": 50.49977700036834,
+            "redemption_success": 1,
+            "pending_last_minus_first": 0.6333333333333333,
+            "pending_at_steady_start": 5,
+            "oldest_pending_peak_s": 0.171,
+            "drain_confirmed_upper_s": 0.049596247,
+            "invalid": [],
+            "failures": [],
+            "cpu_band_passed": true,
+            "cpu": {
+              "average_pct": 65.46532149696986,
+              "per_cpu_average_pct": {
+                "cpu4": 66.04270254460369,
+                "cpu5": 65.44945458787844,
+                "cpu6": 66.17793095391086,
+                "cpu7": 64.19119790148645
+              },
+              "group_p95_pct": 67.63331435184335,
+              "group_peak_pct": 71.86624362062774
+            }
+          }
+        }
+      ],
+      "summary": {
+        "grant_tps": {
+          "min": 174.95,
+          "max": 174.9777777777778,
+          "mean": 174.96777777777777,
+          "median": 174.97222222222223
+        },
+        "entry_p99_ms": {
+          "min": 64.1592940010014,
+          "max": 71.18048499978613,
+          "mean": 67.38968159952492,
+          "median": 67.51178299964522
+        },
+        "terminal_p99_ms": {
+          "min": 79.625388,
+          "max": 87.659808,
+          "mean": 82.7647238,
+          "median": 82.417371
+        },
+        "redemption_p99_ms": {
+          "min": 50.49977700036834,
+          "max": 58.688386001449544,
+          "mean": 55.496161200790084,
+          "median": 56.64234100004251
+        },
+        "pending_last_minus_first": {
+          "min": -1.6333333333333333,
+          "max": 1.5,
+          "mean": -0.07333333333333332,
+          "median": -0.13333333333333333
+        },
+        "cpu_average_pct": {
+          "min": 65.46532149696986,
+          "max": 66.1019402857421,
+          "mean": 65.78499920369364,
+          "median": 65.78023918171235
+        },
+        "cpu_group_peak_pct": {
+          "min": 69.38665465699401,
+          "max": 71.86624362062774,
+          "mean": 70.81158776585147,
+          "median": 70.8380347765473
+        }
+      }
+    },
+    {
+      "id": "light-medium",
+      "description": "轻中负载",
+      "status": "candidate",
+      "frozen": false,
+      "minimum_valid_trials": 5,
+      "valid_trials": 0,
+      "passed_trials": 0,
+      "candidate_config": "candidates.toml",
+      "round_name": "light-medium",
+      "evidence": [],
+      "candidate_cpu_target": {
+        "min_pct": 0,
+        "max_pct": 55,
+        "meaning": "本次轻中场景的未冻结筛查条件，尚未由实测证明；非通用CPU健康门槛"
+      }
+    },
+    {
+      "id": "opening-burst",
+      "description": "开场峰值",
+      "status": "candidate",
+      "frozen": false,
+      "minimum_valid_trials": 5,
+      "valid_trials": 0,
+      "passed_trials": 0,
+      "candidate_config": "candidates.toml",
+      "round_name": "opening-burst",
+      "evidence": []
+    },
+    {
+      "id": "repeated-burst",
+      "description": "重复峰值",
+      "status": "candidate",
+      "frozen": false,
+      "minimum_valid_trials": 5,
+      "valid_trials": 0,
+      "passed_trials": 0,
+      "candidate_config": "candidates.toml",
+      "round_name": "repeated-burst",
+      "evidence": []
+    },
+    {
+      "id": "hotspot-background",
+      "description": "热点活动叠加背景流量",
+      "status": "candidate",
+      "frozen": false,
+      "minimum_valid_trials": 5,
+      "valid_trials": 0,
+      "passed_trials": 0,
+      "candidate_config": "candidates.toml",
+      "round_name": "hotspot-background",
+      "evidence": []
+    }
+  ]
+}

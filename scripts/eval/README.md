@@ -12,9 +12,12 @@
 | [统一入口](run.py) | 解析 TOML 与命令行、预览计划、执行压测 |
 | [WSL 容量任务](../remote-test/run-capacity.sh) | 一次构建、tmux、源码锁及校时管理 |
 | [006 CPU 区间探索](../../eval/006-cpu-operating-range/README.md) | 50%–70% CPU 目标、本轮配置与结果入口 |
+| [007 场景基线](../../eval/007-scenario-baselines/README.md) | 五类场景目录、175 既有基线与四个待探索候选 |
 | [容量指标手册](../../eval/metrics.md) | 计量有效性、业务验收和资源指标口径 |
 
 下面保留原有 SPEC 06 场景和不含 `[measurement]` 的容量配置说明。新稳态实验的完整操作以[使用说明](usage.md)为准。
+
+新容量场景使用 `[[rounds]]` 的名称作为 ID，可通过 `--list-scenarios` 查看、可重复的 `--scenario ID` 选择组合，或用 `--all-scenarios` 选择全部。选择保留 `batch.repeat`、静置和无效处理预算。`[[rounds.stages]]` 声明稳态、峰值及恢复阶段，按阶段与活动记录结果；候选未冻结或恢复参考未确定时，不标记正式基线达标。007 当前默认仅选择四个新候选、每场景一次探索，正式五轮确认尚未执行。
 
 ## 运行
 

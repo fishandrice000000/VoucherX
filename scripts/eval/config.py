@@ -14,6 +14,8 @@ from zipfile import ZipFile
 from experiment import configured_thresholds, mysql_settings, observe_settings, preflight_environment, round_environment
 from capacity_config import (apply_cli, batch_settings, measurement_settings, probe_settings,
                              steady_threshold_settings, target_settings)
+from scenario_config import (offset_stages, scenario_settings, stage_measurement, stage_settings,
+                             validate_stage_limits)
 from workload import capacity_workload
 
 RATE = "voucherx.claim.redis.tokens-per-second"
@@ -223,7 +225,7 @@ def round_tables(doc):
     rounds = {}
     for entry in values:
         table(entry, {"name", "load", "fixtures", "app", "environment", "observation", "thresholds",
-                      "measurement", "targets"}, "rounds")
+                      "measurement", "targets", "scenario", "stages"}, "rounds")
         name = entry.get("name")
         require(isinstance(name, str) and ROUND_NAME.fullmatch(name), "轮名须为 1–48 个字母、数字、下划线或连字符")
         collision = name.replace("-", "_").lower()
@@ -405,16 +407,24 @@ def configure(cli, root, document_override=None):
         local_app = {}
         local_load = unique_app(local_app, definition, defaults, name)
         load, kind = resolve_load(mode, (common_load, local_load), cli, flags.get("kind", "mixed"), name)
-        require(measured or not ({"measurement", "targets"} & definition.keys()),
+        require(measured or not ({"measurement", "targets", "scenario", "stages"} & definition.keys()),
                 f"{name} 的稳态覆盖需要公共 measurement")
-        measurement = measurement_settings(doc["measurement"], definition.get("measurement", {}), name) if measured else None
+        fixtures = resolve_fixtures(mode, common_fixtures, definition.get("fixtures", {}), cli,
+                                    flags.get("forced_buckets"), name)
+        stages = stage_settings(definition["stages"], fixtures, kind, name) if "stages" in definition else None
+        scenario = (scenario_settings(definition.get("scenario", {}), stages or [], name)
+                    if stages or "scenario" in definition else None)
+        local_measurement = definition.get("measurement", {})
+        if stages:
+            local_measurement = stage_measurement(doc["measurement"], local_measurement, stages, name)
+        measurement = measurement_settings(doc["measurement"], local_measurement, name) if measured else None
         if measured:
             seconds = measurement["warmup_seconds"] + measurement["steady_seconds"]
             if "seconds" in cli or "seconds" in common_load or "seconds" in local_load:
                 require(load["seconds"] == seconds, f"{name}.load.seconds 须等于预热与稳态总时长 {seconds}")
             load["seconds"] = seconds
-        fixtures = resolve_fixtures(mode, common_fixtures, definition.get("fixtures", {}), cli,
-                                    flags.get("forced_buckets"), name)
+        if stages:
+            stages = offset_stages(stages, measurement["warmup_seconds"])
         app = dict(EVIDENCE_APP)
         if mode == "spec06":
             app.update(SPEC_APP)
@@ -458,6 +468,12 @@ def configure(cli, root, document_override=None):
         if measured:
             require(measurement["steady_seconds"] * 1000 // observation["sample_interval_ms"] >= 55,
                     f"{name} 的稳态窗口与 sample_interval_ms 无法提供至少 55 个 CPU/积压样本")
+            for stage in stages or []:
+                require(stage["seconds"] * 1000 / observation["sample_interval_ms"] >= 2,
+                        f"{name}.{stage['name']} 的阶段窗口与 sample_interval_ms 无法提供至少 2 个 CPU 样本")
+                if stage["role"] == "steady":
+                    require(2 * measurement["pending_window_seconds"] <= stage["seconds"],
+                            f"{name}.{stage['name']} 的稳态阶段积压首尾窗口不能重叠")
             observation.setdefault("driver_gc_disabled", True)
             for key, value in (("application_interval_ms", 250), ("lock_interval_ms", 1000), ("broker_interval_ms", 1000)):
                 observation.setdefault(key, value)
@@ -467,14 +483,17 @@ def configure(cli, root, document_override=None):
                 require(environment["otel"]["protocol"] == "http/protobuf" and
                         environment["otel"]["endpoint"] in ("http://127.0.0.1:14318", "http://localhost:14318"),
                         f"{name} 的受控 Collector 使用 http/protobuf 与本机 14318 端口")
-            require(kind == "redeem" or load["claim_rate"] <= effective[RATE],
-                    f"{name} 的抢券速率超过入口令牌速率，请显式对齐限流配置")
+            if stages:
+                validate_stage_limits(stages, load, effective[RATE], name, kind)
+            else:
+                require(kind == "redeem" or load["claim_rate"] <= effective[RATE],
+                        f"{name} 的抢券速率超过入口令牌速率，请显式对齐限流配置")
         options = Namespace(**{arg: load[key] for key, arg in LOAD_CLI.items()},
                             jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
                             bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
-                            workload=capacity_workload(load, fixtures, kind, name, measurement) if mode == "capacity" else None,
+                            workload=capacity_workload(load, fixtures, kind, name, measurement, stages) if mode == "capacity" else None,
                             environment={**environment, "redis": redis}, observation=observation, thresholds=gates,
-                            measurement=measurement, probes=probes, targets=targets,
+                            measurement=measurement, probes=probes, targets=targets, stages=stages, scenario=scenario,
                             steady_thresholds=steady_threshold_settings(gates) if measured else {},
                             rate=effective[RATE], capacity=effective[CAPACITY])
         rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
@@ -514,6 +533,10 @@ def round_archive(trial):
     if getattr(options, "measurement", None) is not None:
         result.update(measurement=options.measurement, probes=options.probes, targets=options.targets,
                       steady_thresholds=options.steady_thresholds)
+    if getattr(options, "stages", None):
+        result["stages"] = options.stages
+    if getattr(options, "scenario", None) is not None:
+        result["scenario"] = options.scenario
     if workload := options.workload:
         result["logical_sha256"] = workload.logical_sha256
         result["fixture_plan"] = {

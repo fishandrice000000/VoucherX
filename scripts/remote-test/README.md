@@ -33,6 +33,17 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacit
 ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/006-cpu-operating-range/exploration.toml'
 ```
 
+[007 场景目录](../../eval/007-scenario-baselines/README.md)提供五个可选定义，默认批次只选择四个新候选；已有 175+10 场景仅在显式选择时重跑。场景列表与候选计划可先只读检查：
+
+```bash
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml --list-scenarios'
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml --scenario opening-burst --dry-run'
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml --scenario light-medium --scenario hotspot-background --dry-run'
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml --all-scenarios --dry-run'
+```
+
+`--list-scenarios` 不构建或发压；`--dry-run` 需要已有 JAR／Agent。可重复 `--scenario` 与 `--all-scenarios` 均透传到入口并保留原批次重复次数、60 s 静置及无效处理预算；执行时仍只有一个持锁任务。007 候选的 `repeat=1` 用于探索准备，未冻结参数不能标记新基线。正式冻结后才改为每场景五个有效轮全部通过；本次未运行正式场景压测。
+
 批次内部不再次调用 `start-job.sh` 或 `run-capacity.sh`，以免嵌套争抢源码锁或重新构建。CPU 目标未命中、业务门槛未通过及计量无效分别写入回执，任务退出码不能代替业务结论。时钟或发生器计量异常需要排查时，查看报告目录的 `attention.json` 和任务日志，再按使用说明处理。
 
 容量任务在构建完成后临时停止 WSL 的 `systemd-timesyncd`，评测结束后恢复任务开始时的服务运行状态。评测仍以普通用户运行。任务日志记录暂停和恢复结果，无法暂停时任务退出。若校时服务原本已停，评测沿用该状态。[校时服务管理脚本](with-clock-sync-paused.sh)

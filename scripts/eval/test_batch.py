@@ -1,9 +1,13 @@
 """离线验证探索边界、固定长窗验收和无效重试预算。"""
 
+import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
-from batch import Batch, candidate_rates, next_screen_rate, recommendation
+from batch import Batch, candidate_rates, next_screen_rate, recommendation, scenario_groups
 
 
 SETTINGS = {"initial_rates": [150, 175], "min_rate": 100, "max_rate": 225,
@@ -85,6 +89,74 @@ class BatchTest(unittest.TestCase):
         batch = self.batch([result(150, 60, failures=["stock_buckets"])])
         self.assertIsNone(batch.slot("confirm", "long", 150))
         self.assertEqual(batch.retry_count, 0)
+
+    def test_scenario_baseline_requires_exactly_five_valid_eligible_trials(self):
+        metadata = {"description": "opening", "minimum_valid_trials": 5, "frozen": True}
+        rounds = {"opening": SimpleNamespace(options=SimpleNamespace(scenario=metadata))}
+        rows = [{**result(100, 60), "template": "opening", "attempt": i, "directory": str(i),
+                 "trial_eligible": True, "logical_sha256": "plan", "configuration_sha256": "config"}
+                for i in range(1, 6)]
+        self.assertTrue(scenario_groups(rows, rounds)["opening"]["baseline_qualified"])
+        rows.append({**rows[0], "invalid": ["wall_clock"]})
+        self.assertTrue(scenario_groups(rows, rounds)["opening"]["baseline_qualified"])
+        rows[0]["failures"] = ["terminal_p99"]
+        rows[0]["trial_eligible"] = False
+        self.assertFalse(scenario_groups(rows, rounds)["opening"]["baseline_qualified"])
+        rows.append({**rows[1], "attempt": 7})
+        self.assertIn("valid_trial_count", scenario_groups(rows, rounds)["opening"]["reasons"])
+
+    def test_scenario_unfrozen_or_mixed_configuration_cannot_be_baseline(self):
+        metadata = {"description": "opening", "minimum_valid_trials": 5, "frozen": False}
+        rounds = {"opening": SimpleNamespace(options=SimpleNamespace(scenario=metadata))}
+        rows = [{**result(100, 60), "template": "opening", "attempt": i, "directory": str(i),
+                 "trial_eligible": True, "logical_sha256": "plan", "configuration_sha256": "config"}
+                for i in range(1, 6)]
+        self.assertIn("configuration_unfrozen", scenario_groups(rows, rounds)["opening"]["reasons"])
+        metadata["frozen"] = True
+        rows[-1]["configuration_sha256"] = "changed"
+        self.assertIn("configuration_mismatch", scenario_groups(rows, rounds)["opening"]["reasons"])
+
+    def test_worker_actual_configuration_and_post_run_freeze_are_checked(self):
+        for changed_plan, changed_source in ((False, False), (True, False), (False, True)):
+            with self.subTest(plan=changed_plan, source=changed_source), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                jar = root / "app.jar"
+                jar.write_bytes(b"test fixture")
+                batch = Batch.__new__(Batch)
+                batch.options = SimpleNamespace(out=root / "out", cli={}, jar=jar, agent=None)
+                batch.attempts = []
+                batch.hashes = {str(jar): "jar-hash"}
+                batch.consecutive_invalid = 0
+                batch.cooldown = Mock(return_value=60)
+                batch.verify_frozen = Mock(side_effect=[None, None, RuntimeError("changed") if changed_source else None])
+                batch.save = Mock()
+                plan = {"load": {"claim_rate": 175}, "pool": 32}
+                trial = SimpleNamespace(options=SimpleNamespace(
+                    claim_rate=175, redemption_rate=10, workload=SimpleNamespace(logical_sha256="plan")))
+
+                class Worker:
+                    def __init__(self, command, **kwargs):
+                        report = Path(command[command.index("--out") + 1])
+                        report.mkdir()
+                        (report / "steady-summary.json").write_text(json.dumps({"rounds": [{
+                            "invalid": [], "failures": [], "logical_sha256": "plan",
+                            "cpu": {"service": {"average_pct": 66}}}]}))
+                        (report / "environment.json").write_text(json.dumps({
+                            "jar_sha256": "jar-hash", "rounds": {
+                                "opening": {**plan, "pool": 24} if changed_plan else plan}}))
+                        self.returncode = 0
+
+                    def wait(self):
+                        return 0
+
+                with patch("batch.derived_trial", return_value=trial), patch("batch.round_archive", return_value=plan), patch(
+                        "batch.subprocess.Popen", Worker):
+                    row = batch.attempt("fixed", "opening", None, "slot", 0)
+                self.assertEqual(3, batch.verify_frozen.call_count)
+                self.assertEqual(changed_plan, "configuration_mismatch" in row["invalid"])
+                self.assertEqual(changed_source, "frozen_input_changed" in row["invalid"])
+                if not changed_plan:
+                    self.assertEqual(row["configuration_sha256"], row["observed_configuration_sha256"])
 
 
 if __name__ == "__main__":

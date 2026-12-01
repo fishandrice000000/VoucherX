@@ -83,6 +83,38 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(select({250: observation(250, "fit")}, 255)["phase"], "confirmation")
         self.assertEqual(select({250: observation(250, "fit", formal=True)}, 255)["phase"], "done")
 
+    def test_new_adjustment_starts_at_latest_trial_instead_of_distant_diagnostic(self):
+        select = POLICY["next_action"]
+        history = {205: observation(205, "under", 9.25), 255: observation(255, "over", .0933),
+                   250: observation(250, "over", .1943, formal=True)}
+        action = select(history, 255, previous_rate=250)
+        self.assertEqual((action["anchor_rate"], action["delta_rate"], action["rate"]), (250, -10, 240))
+        history[250]["severity"] /= 5
+        self.assertEqual(select(history, 255, previous_rate=250)["rate"], 245)
+
+    def test_five_trial_frequency_changes_step_without_changing_the_failure(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = {"name": "burst-1", "role": "burst", "claim_rate": 250, "failures": []}
+            trial = {"scenario_match_checks": {"cpu_target": True, "dispatch_matches_plan": True}, "scenario": {},
+                     "scenario_match": True, "steady_thresholds": {"entry_p99_ms_max": 150},
+                     "stage_results": [dict(stage, name=f"burst-{i}") for i in range(1, 4)],
+                     "business_passed": True, "failures": []}
+            rows = []
+            for n in range(5):
+                actual = deepcopy(trial)
+                if n == 0:
+                    actual["business_passed"] = False
+                    actual["failures"] = ["stage:burst-3:entry_p99"]
+                    actual["stage_results"][-1].update(failures=["entry_p99"], entry_p99_ms=237.42)
+                name = f"{n}.json"
+                MODULE["save"](root / name, {"rounds": [actual]})
+                rows.append({"invalid": [], "result_file": name})
+            result = POLICY["assess_group"](root, {"attempts": rows, "verdict": {"qualified": False}})
+            self.assertEqual((result["outcome"], result["affected_trials"], result["valid_trials"]), ("over", 1, 5))
+            self.assertAlmostEqual(result["worst_trial_severity"], (237.42 / 150 - 1) / 3)
+            self.assertAlmostEqual(result["severity"], (237.42 / 150 - 1) / 3 / 5)
+
     def test_recovery_records_closest_complete_window_and_actual_limit(self):
         stage = {"failures": ["recovery"], "grant_rate_min": 95, "recovery": {"candidates": [
             {"invalid": [], "start_after_drop_seconds": off, "checks": {"pending_reference": False}, "pending_peak": peak}

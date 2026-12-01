@@ -114,11 +114,13 @@ def assess_group(root, group):
     worst = max(assessments, key=lambda a: (priority[a["outcome"]], a["severity"]))
     if worst["outcome"] == "fit" and not group["verdict"]["qualified"]:
         return dict(worst, outcome="other_mismatch")
-    return worst
+    affected = sum(a["outcome"] == worst["outcome"] for a in assessments)
+    return dict(worst, worst_trial_severity=worst["severity"], valid_trials=len(assessments),
+                affected_trials=affected, severity=worst["severity"] * affected / len(assessments))
 
 
-def next_action(observations, initial):
-    """保留已测高低边界。两边都有证据时从相对偏差较小的一侧向区间内部调整。"""
+def next_action(observations, initial, previous_rate=None):
+    """从最近完成的档位小步调整。只有接手没有调档顺序的旧组时才从偏差较小的一侧起步。"""
     if not observations:
         return {"phase": "exploration", "rate": initial, "reason": "initial"}
     for obs in observations.values():
@@ -139,8 +141,12 @@ def next_action(observations, initial):
         if lo["rate"] >= hi["rate"]:
             return {"phase": "stop", "reason": "inconsistent_bounds", "bounds": [lo["rate"], hi["rate"]]}
         lower, upper = lo["rate"] + 1, hi["rate"] - 1
-        cpu_fraction = max(v["fraction"] for v in lo["details"])
-        anchor = lo if cpu_fraction < hi["severity"] else hi
+        previous = observations.get(previous_rate)
+        if previous:
+            anchor = min((lo, hi), key=lambda bound: abs(bound["rate"] - previous_rate))
+        else:
+            cpu_fraction = max(v["fraction"] for v in lo["details"])
+            anchor = lo if cpu_fraction < hi["severity"] else hi
     else:
         anchor = max(under, key=lambda o: o["rate"]) if under else min(over, key=lambda o: o["rate"])
     increase = anchor["outcome"] == "under"
@@ -184,7 +190,9 @@ def run_peak_trials(controller, case, low, pending, initial, make_document):
                 observations[assessed["rate"]] = assessed
         action = state.get("pending_peak_action")
         if action is None:
-            action = next_action(observations, initial)
+            previous = next((a["rate"] for a in reversed(state.get("peak_adjustments", []))
+                             if a["phase"] in ("exploration", "confirmation") and not a.get("superseded_before_start")), None)
+            action = next_action(observations, initial, previous)
             state.setdefault("peak_adjustments", []).append(action)
             state["pending_peak_action"] = action
             controller.persist()

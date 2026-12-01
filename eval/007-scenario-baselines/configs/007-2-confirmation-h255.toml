@@ -1,0 +1,145 @@
+"version" = 1
+"mode" = "capacity"
+"jar" = "/home/fishandrice/voucherx-runner/src/target/voucherx-0.1.0-SNAPSHOT.jar"
+
+["load"]
+"kind" = "mixed"
+"claim_rate" = 100
+"redemption_rate" = 10
+"concurrency" = 128
+"request_timeout_seconds" = 4
+"drain_timeout_seconds" = 30
+"seed" = 20261129
+"replay_share" = 0.0
+
+["fixtures"]
+"activity_count" = 1
+"buckets" = 64
+"quantity_per_activity" = 100000
+"user_distribution" = "round-robin"
+"claim_users" = 70000
+"max_users" = 75100
+
+["measurement"]
+"warmup_seconds" = 90
+"warmup_low_rate_seconds" = 45
+"warmup_claim_rate_ratio" = 0.5
+"pending_window_seconds" = 30
+"segment_seconds" = 30
+
+["environment"]
+
+["environment"."cpu"]
+"service_cpus" = "4-7"
+"driver_cpus" = "8-9"
+"collector_cpus" = "10-11"
+
+["environment"."jvm"]
+"heap_initial_mib" = 256
+"heap_max_mib" = 512
+"active_processors" = 4
+
+["environment"."redis"]
+"appendonly" = false
+"appendfsync" = "everysec"
+"rdb_save" = []
+
+["environment"."rocketmq"]
+"read_queues" = 8
+"write_queues" = 8
+
+["environment"."mysql"]
+"events_statements_history_long_size" = 30000
+"events_waits_history_long_size" = 50000
+
+["environment"."otel"]
+"enabled" = true
+"agent" = "/home/fishandrice/voucherx-runner/state/opentelemetry-javaagent-2.28.1.jar"
+"service_name" = "voucherx-006"
+"sampler" = "parentbased_traceidratio"
+"sampler_arg" = 0.05
+"traces_exporter" = "otlp"
+"metrics_exporter" = "none"
+"logs_exporter" = "none"
+"protocol" = "http/protobuf"
+"endpoint" = "http://127.0.0.1:14318"
+"bsp_schedule_delay_ms" = 200
+
+["app"]
+"voucherx.claim.redis.tokens-per-second" = 400
+"voucherx.claim.redis.token-capacity" = 100
+"voucherx.claim.delivery.consumer-concurrency" = 16
+"spring.datasource.hikari.maximum-pool-size" = 32
+"voucherx.redemption.database.maximum-pool-size" = 4
+"voucherx.redemption.database.minimum-idle" = 0
+
+["observation"]
+"sample_interval_ms" = 1000
+"application_interval_ms" = 250
+"lock_interval_ms" = 1000
+"broker_interval_ms" = 1000
+"driver_gc_disabled" = true
+
+["observation"."probes"]
+"grant" = true
+"pool_leases" = true
+"commit_details" = false
+"sql_details" = false
+"jvm_pauses" = true
+
+["thresholds"]
+"throughput_ratio_min" = 0.95
+"entry_p99_ms_max" = 150
+"terminal_p99_ms_max" = 500
+"redemption_success_min" = 0.99
+"redemption_p99_ms_max" = 150
+"pending_growth_max" = 2
+"oldest_pending_seconds_max" = 5
+"drain_seconds_max" = 10
+
+["batch"]
+"strategy" = "sequence"
+"sequence" = ["opening-burst"]
+"repeat" = 5
+"cooldown_seconds" = 60
+"retry_invalid_per_round" = 0
+"retry_invalid_total" = 0
+"stop_after_consecutive_invalid" = 2
+
+[["rounds"]]
+"name" = "opening-burst"
+
+["rounds"."scenario"]
+"description" = "007-2 opening-burst L=100 H=255 R=7.0"
+"frozen" = true
+"minimum_valid_trials" = 5
+"require_overload" = true
+"overload_cpu_pct" = 85
+"recovery_pending_max" = 7.0
+
+[["rounds"."stages"]]
+"name" = "opening"
+"role" = "burst"
+"seconds" = 20
+"claim_rate" = 255
+"redemption_rate" = 10
+"grant_rate_min" = 166.25
+
+[["rounds"."stages"]]
+"name" = "recovery"
+"role" = "recovery"
+"seconds" = 60
+"claim_rate" = 100
+"redemption_rate" = 10
+"recovery_start_seconds" = 10
+"recovery_stable_seconds" = 30
+
+[["rounds"."stages"]]
+"name" = "steady"
+"role" = "steady"
+"seconds" = 180
+"claim_rate" = 100
+"redemption_rate" = 10
+
+["rounds"."load"]
+"claim_rate" = 100

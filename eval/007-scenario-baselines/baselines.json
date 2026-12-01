@@ -390,43 +390,979 @@
     {
       "id": "light-medium",
       "description": "轻中负载",
-      "status": "candidate",
-      "frozen": false,
+      "status": "baseline",
+      "frozen": true,
       "minimum_valid_trials": 5,
-      "valid_trials": 0,
-      "passed_trials": 0,
+      "valid_trials": 5,
+      "passed_trials": 5,
       "candidate_config": "candidates.toml",
       "round_name": "light-medium",
-      "evidence": [],
-      "candidate_cpu_target": {
-        "min_pct": 0,
-        "max_pct": 55,
-        "meaning": "本次轻中场景的未冻结筛查条件，尚未由实测证明；非通用CPU健康门槛"
+      "evidence": [
+        {
+          "reference": 1,
+          "steady_summary": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/001-fixed-light-medium-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "170f978a2a8b7087861acf17f94ba7c23d9b32da2b97e3d66f3613fbef17004c",
+          "environment": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/001-fixed-light-medium-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "5e2b7ba2fdaf47d20091f99dd271622ae184580a9d9c4f9f5c1150ee263deb71",
+          "configuration_sha256": "cb160c72b4eec68fbf6dc2aac421bbee0311b500e42f58ec852dc278a8e966f2",
+          "drain_confirmed_upper_s": 0.060280086,
+          "stages": [
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.95555555555555,
+              "entry_p99_ms": 48.35805200127652,
+              "terminal_p99_ms": 55.202723,
+              "redemption_p99_ms": 43.82581500249216,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.2266274373114,
+              "cpu_peak_pct": 53.32125048024589
+            }
+          ]
+        },
+        {
+          "reference": 2,
+          "steady_summary": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/002-fixed-light-medium-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "11411ac998972e3a332c0f0630acc2cf60d7fb2e98c30b20c12e8e52dbca60f9",
+          "environment": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/002-fixed-light-medium-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "5e2b7ba2fdaf47d20091f99dd271622ae184580a9d9c4f9f5c1150ee263deb71",
+          "configuration_sha256": "cb160c72b4eec68fbf6dc2aac421bbee0311b500e42f58ec852dc278a8e966f2",
+          "drain_confirmed_upper_s": 0.04142794,
+          "stages": [
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.97222222222223,
+              "entry_p99_ms": 50.49891900125658,
+              "terminal_p99_ms": 56.98656,
+              "redemption_p99_ms": 45.11193600046681,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.341816702078226,
+              "cpu_peak_pct": 56.57013772003647
+            }
+          ]
+        },
+        {
+          "reference": 3,
+          "steady_summary": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/003-fixed-light-medium-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "f205a760ca19e1a900009e9c015cdb4b31a8a1f2b47412c811cdaf883d6312d4",
+          "environment": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/003-fixed-light-medium-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "5e2b7ba2fdaf47d20091f99dd271622ae184580a9d9c4f9f5c1150ee263deb71",
+          "configuration_sha256": "cb160c72b4eec68fbf6dc2aac421bbee0311b500e42f58ec852dc278a8e966f2",
+          "drain_confirmed_upper_s": 0.046111266,
+          "stages": [
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.96666666666667,
+              "entry_p99_ms": 47.59685300086858,
+              "terminal_p99_ms": 53.757112,
+              "redemption_p99_ms": 40.73235699979705,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 39.61345175810385,
+              "cpu_peak_pct": 51.41556625928646
+            }
+          ]
+        },
+        {
+          "reference": 4,
+          "steady_summary": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/004-fixed-light-medium-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "570f79af32469f583b87ae0e3db34a093760661ffebc48dfb11dff5ababe8bda",
+          "environment": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/004-fixed-light-medium-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "5e2b7ba2fdaf47d20091f99dd271622ae184580a9d9c4f9f5c1150ee263deb71",
+          "configuration_sha256": "cb160c72b4eec68fbf6dc2aac421bbee0311b500e42f58ec852dc278a8e966f2",
+          "drain_confirmed_upper_s": 0.05215086,
+          "stages": [
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.96111111111111,
+              "entry_p99_ms": 49.15033600263996,
+              "terminal_p99_ms": 56.102463,
+              "redemption_p99_ms": 44.054885001969524,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 39.39071544186111,
+              "cpu_peak_pct": 46.59857196578531
+            }
+          ]
+        },
+        {
+          "reference": 5,
+          "steady_summary": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/005-fixed-light-medium-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "95c7daa4fb24700d8092d17dc90daacaa1dad9a188cf31e9394ed225551c6d55",
+          "environment": "raw/007-1/confirmation/frozen/segment-001/report/scenarios/light-medium/attempts/005-fixed-light-medium-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "5e2b7ba2fdaf47d20091f99dd271622ae184580a9d9c4f9f5c1150ee263deb71",
+          "configuration_sha256": "cb160c72b4eec68fbf6dc2aac421bbee0311b500e42f58ec852dc278a8e966f2",
+          "drain_confirmed_upper_s": 0.042737811,
+          "stages": [
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.97222222222223,
+              "entry_p99_ms": 50.55006099792081,
+              "terminal_p99_ms": 57.201162,
+              "redemption_p99_ms": 44.2825560021447,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 40.87405055194376,
+              "cpu_peak_pct": 52.66479683224617
+            }
+          ]
+        }
+      ],
+      "report": "007-1.md",
+      "evaluated_status": "qualified",
+      "scene_matched_trials": 5,
+      "eligible_trials": 5,
+      "formal_groups": [
+        {
+          "group": "confirmation/frozen",
+          "rate": 100,
+          "expected_slots": 5,
+          "valid": 5,
+          "business": 5,
+          "matching": 5,
+          "eligible": 5,
+          "qualified": true,
+          "closed_early": null
+        }
+      ],
+      "evidence_origin": "007-1 五轮正式确认",
+      "selected_rate": 100,
+      "configuration": {
+        "frozen_files": [
+          {
+            "config": "configs/007-1-confirmation-l100.toml",
+            "sha256": "7603cfbe6b8d45895af56dc79357443a720fa4a6a44832eea166c215eeb681b8",
+            "repeat": 5
+          }
+        ],
+        "logical_group": "confirmation/frozen",
+        "plan_fingerprint": "e594fa986f16b1013f107d051e2e02144231c91389e488c41431e89bd4881bea"
+      },
+      "summary": {
+        "稳态阶段CPU均值": {
+          "min": 39.39071544186111,
+          "max": 41.341816702078226,
+          "mean": 40.48933237825967,
+          "median": 40.87405055194376
+        },
+        "稳态阶段CPU采样峰值": {
+          "min": 46.59857196578531,
+          "max": 56.57013772003647,
+          "mean": 52.11406465152006,
+          "median": 52.66479683224617
+        },
+        "稳态阶段终态P99毫秒": {
+          "min": 53.757112,
+          "max": 57.201162,
+          "mean": 55.850004,
+          "median": 56.102463
+        }
+      },
+      "pending_reference": {
+        "value": 7.0,
+        "source": "007-1/confirmation/frozen"
       }
     },
     {
       "id": "opening-burst",
       "description": "开场峰值",
-      "status": "candidate",
-      "frozen": false,
+      "status": "baseline",
+      "frozen": true,
       "minimum_valid_trials": 5,
-      "valid_trials": 0,
-      "passed_trials": 0,
+      "valid_trials": 5,
+      "passed_trials": 5,
       "candidate_config": "candidates.toml",
       "round_name": "opening-burst",
-      "evidence": []
+      "evidence": [
+        {
+          "reference": 1,
+          "steady_summary": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/001-fixed-opening-burst-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "1107d200d0498332922068cab21fc280cf15cccd0b01837cf65003945850c4f0",
+          "environment": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/001-fixed-opening-burst-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "4e6e9003368541fa59748853a8b6302b01662b1b7020cd15aa88bc7f92c9b4cb",
+          "configuration_sha256": "3689379fca83138aebf1cf5227a6ed1fccd2d5352abe8c041f1fe06e5b9e6082",
+          "drain_confirmed_upper_s": 0.040434895,
+          "stages": [
+            {
+              "name": "opening",
+              "role": "burst",
+              "new_grant_tps": 253.95,
+              "entry_p99_ms": 91.01451100286795,
+              "terminal_p99_ms": 179.409023,
+              "redemption_p99_ms": 70.2358619964798,
+              "redemption_success": 1,
+              "sent_claims": 5100,
+              "accepted_cohort": 5100,
+              "overload_rejections": 0,
+              "cpu_average_pct": 88.01574782909795,
+              "cpu_peak_pct": 93.276840570655
+            },
+            {
+              "name": "recovery",
+              "role": "recovery",
+              "new_grant_tps": 99.91666666666667,
+              "entry_p99_ms": 47.391351996338926,
+              "terminal_p99_ms": 55.678703,
+              "redemption_p99_ms": 44.06826700142119,
+              "redemption_success": 1,
+              "sent_claims": 6000,
+              "accepted_cohort": 6000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 40.72874615394112,
+              "cpu_peak_pct": 45.889524759985385
+            },
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.96666666666667,
+              "entry_p99_ms": 49.52083100215532,
+              "terminal_p99_ms": 57.063435,
+              "redemption_p99_ms": 44.22910200082697,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 40.629360524596194,
+              "cpu_peak_pct": 48.82008592910849
+            }
+          ]
+        },
+        {
+          "reference": 2,
+          "steady_summary": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/002-fixed-opening-burst-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "c60bd689ad72b9ff52136ba50f8a7349b6323ad23a5fcdd1b5120766d63dfff7",
+          "environment": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/002-fixed-opening-burst-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "4e6e9003368541fa59748853a8b6302b01662b1b7020cd15aa88bc7f92c9b4cb",
+          "configuration_sha256": "3689379fca83138aebf1cf5227a6ed1fccd2d5352abe8c041f1fe06e5b9e6082",
+          "drain_confirmed_upper_s": 0.041051636,
+          "stages": [
+            {
+              "name": "opening",
+              "role": "burst",
+              "new_grant_tps": 253.9,
+              "entry_p99_ms": 90.37081299902638,
+              "terminal_p99_ms": 129.504737,
+              "redemption_p99_ms": 59.29700900014723,
+              "redemption_success": 1,
+              "sent_claims": 5100,
+              "accepted_cohort": 5100,
+              "overload_rejections": 0,
+              "cpu_average_pct": 88.58458888793561,
+              "cpu_peak_pct": 93.86418891205342
+            },
+            {
+              "name": "recovery",
+              "role": "recovery",
+              "new_grant_tps": 99.9,
+              "entry_p99_ms": 49.223160996916704,
+              "terminal_p99_ms": 55.713379,
+              "redemption_p99_ms": 42.45260699826758,
+              "redemption_success": 1,
+              "sent_claims": 6000,
+              "accepted_cohort": 6000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.265791712368,
+              "cpu_peak_pct": 47.2785711263434
+            },
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.97222222222223,
+              "entry_p99_ms": 52.85046499921009,
+              "terminal_p99_ms": 58.606947,
+              "redemption_p99_ms": 45.25842700240901,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.32561973163489,
+              "cpu_peak_pct": 50.716072580673746
+            }
+          ]
+        },
+        {
+          "reference": 3,
+          "steady_summary": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/003-fixed-opening-burst-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "411d99250d6a4e6cef8be45a0e9f396f1fbe48e1b633eadc6c9379e4f1063db5",
+          "environment": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/003-fixed-opening-burst-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "4e6e9003368541fa59748853a8b6302b01662b1b7020cd15aa88bc7f92c9b4cb",
+          "configuration_sha256": "3689379fca83138aebf1cf5227a6ed1fccd2d5352abe8c041f1fe06e5b9e6082",
+          "drain_confirmed_upper_s": 0.048484521,
+          "stages": [
+            {
+              "name": "opening",
+              "role": "burst",
+              "new_grant_tps": 254.1,
+              "entry_p99_ms": 100.14884900010657,
+              "terminal_p99_ms": 194.519411,
+              "redemption_p99_ms": 69.24606499524089,
+              "redemption_success": 1,
+              "sent_claims": 5100,
+              "accepted_cohort": 5100,
+              "overload_rejections": 0,
+              "cpu_average_pct": 88.77495558060383,
+              "cpu_peak_pct": 93.50746627118747
+            },
+            {
+              "name": "recovery",
+              "role": "recovery",
+              "new_grant_tps": 99.91666666666667,
+              "entry_p99_ms": 50.5433290018118,
+              "terminal_p99_ms": 57.00214,
+              "redemption_p99_ms": 45.68743100389838,
+              "redemption_success": 1,
+              "sent_claims": 6000,
+              "accepted_cohort": 6000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.36948712255713,
+              "cpu_peak_pct": 47.49133330308068
+            },
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.97777777777777,
+              "entry_p99_ms": 50.486166997870896,
+              "terminal_p99_ms": 57.419538,
+              "redemption_p99_ms": 43.63096199813299,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 40.52196516231259,
+              "cpu_peak_pct": 46.86063289171858
+            }
+          ]
+        },
+        {
+          "reference": 4,
+          "steady_summary": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/004-fixed-opening-burst-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "de038d50c9bf9359b4212a5a5261c187f98f9e0b16848d6b9c46dd8e06d38527",
+          "environment": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/004-fixed-opening-burst-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "4e6e9003368541fa59748853a8b6302b01662b1b7020cd15aa88bc7f92c9b4cb",
+          "configuration_sha256": "3689379fca83138aebf1cf5227a6ed1fccd2d5352abe8c041f1fe06e5b9e6082",
+          "drain_confirmed_upper_s": 0.042715997,
+          "stages": [
+            {
+              "name": "opening",
+              "role": "burst",
+              "new_grant_tps": 254.0,
+              "entry_p99_ms": 99.70865099603543,
+              "terminal_p99_ms": 210.044797,
+              "redemption_p99_ms": 59.506671997951344,
+              "redemption_success": 1,
+              "sent_claims": 5100,
+              "accepted_cohort": 5100,
+              "overload_rejections": 0,
+              "cpu_average_pct": 91.25075989862016,
+              "cpu_peak_pct": 95.93464214842537
+            },
+            {
+              "name": "recovery",
+              "role": "recovery",
+              "new_grant_tps": 99.91666666666667,
+              "entry_p99_ms": 52.69587100337958,
+              "terminal_p99_ms": 59.495925,
+              "redemption_p99_ms": 45.33170500508277,
+              "redemption_success": 1,
+              "sent_claims": 6000,
+              "accepted_cohort": 6000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.73989419876654,
+              "cpu_peak_pct": 48.14233346532096
+            },
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.97222222222223,
+              "entry_p99_ms": 52.00347600475652,
+              "terminal_p99_ms": 59.468822,
+              "redemption_p99_ms": 46.63050000090152,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 40.69903666073841,
+              "cpu_peak_pct": 49.462563334743784
+            }
+          ]
+        },
+        {
+          "reference": 5,
+          "steady_summary": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/005-fixed-opening-burst-configured/report/steady-summary.json",
+          "round_json_pointer": "/rounds/0",
+          "steady_summary_sha256": "d453db9b6703fa52038afcaf630d68083b33e00136bc7fc9957efad1ff319794",
+          "environment": "raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/005-fixed-opening-burst-configured/report/environment.json",
+          "commit": "89069fe78eaf51e4fa85b0eaa9780459a3117ff3",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "4e6e9003368541fa59748853a8b6302b01662b1b7020cd15aa88bc7f92c9b4cb",
+          "configuration_sha256": "3689379fca83138aebf1cf5227a6ed1fccd2d5352abe8c041f1fe06e5b9e6082",
+          "drain_confirmed_upper_s": 0.038768171,
+          "stages": [
+            {
+              "name": "opening",
+              "role": "burst",
+              "new_grant_tps": 254.1,
+              "entry_p99_ms": 85.61464100057492,
+              "terminal_p99_ms": 127.140054,
+              "redemption_p99_ms": 67.94711299880873,
+              "redemption_success": 1,
+              "sent_claims": 5100,
+              "accepted_cohort": 5100,
+              "overload_rejections": 0,
+              "cpu_average_pct": 86.6942955684995,
+              "cpu_peak_pct": 93.4179423096949
+            },
+            {
+              "name": "recovery",
+              "role": "recovery",
+              "new_grant_tps": 99.91666666666667,
+              "entry_p99_ms": 49.09294300159672,
+              "terminal_p99_ms": 55.652795,
+              "redemption_p99_ms": 43.927844999416266,
+              "redemption_success": 1,
+              "sent_claims": 6000,
+              "accepted_cohort": 6000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.68217258091225,
+              "cpu_peak_pct": 48.07742245834504
+            },
+            {
+              "name": "steady",
+              "role": "steady",
+              "new_grant_tps": 99.97222222222223,
+              "entry_p99_ms": 50.51679800089914,
+              "terminal_p99_ms": 57.346796,
+              "redemption_p99_ms": 44.886568997753784,
+              "redemption_success": 1,
+              "sent_claims": 18000,
+              "accepted_cohort": 18000,
+              "overload_rejections": 0,
+              "cpu_average_pct": 41.84147603552247,
+              "cpu_peak_pct": 48.4271835236065
+            }
+          ]
+        }
+      ],
+      "report": "007-2.md",
+      "evaluated_status": "qualified",
+      "scene_matched_trials": 5,
+      "eligible_trials": 5,
+      "formal_groups": [
+        {
+          "group": "confirmation/frozen",
+          "rate": 250,
+          "expected_slots": 5,
+          "valid": 3,
+          "business": 3,
+          "matching": 2,
+          "eligible": 2,
+          "qualified": false,
+          "closed_early": {
+            "reason": "user_requested_260_after_missed_overload",
+            "valid_slots": 3
+          }
+        },
+        {
+          "group": "confirmation/h255",
+          "rate": 255,
+          "expected_slots": 5,
+          "valid": 5,
+          "business": 5,
+          "matching": 5,
+          "eligible": 5,
+          "qualified": true,
+          "closed_early": null
+        }
+      ],
+      "evidence_origin": "007-2 五轮正式确认",
+      "selected_rate": 255,
+      "configuration": {
+        "frozen_files": [
+          {
+            "config": "configs/007-2-confirmation-h255.toml",
+            "sha256": "d0d72a1a30cac51743fc13e6138cf5d3eda5a2b566c1f2533d16615595346cfd",
+            "repeat": 5
+          }
+        ],
+        "logical_group": "confirmation/h255",
+        "plan_fingerprint": "89337774a9a5588940f858539a952857c4d797883241c25ae7ab1bddd8303f01"
+      },
+      "summary": {
+        "高峰阶段CPU均值": {
+          "min": 86.6942955684995,
+          "max": 91.25075989862016,
+          "mean": 88.6640695529514,
+          "median": 88.58458888793561
+        },
+        "高峰阶段CPU采样峰值": {
+          "min": 93.276840570655,
+          "max": 95.93464214842537,
+          "mean": 94.00021604240322,
+          "median": 93.50746627118747
+        },
+        "高峰阶段终态P99毫秒": {
+          "min": 127.140054,
+          "max": 210.044797,
+          "mean": 168.1236044,
+          "median": 179.409023
+        }
+      },
+      "pending_reference": {
+        "value": 7.0,
+        "source": "007-1/confirmation/frozen"
+      }
     },
     {
       "id": "repeated-burst",
       "description": "重复峰值",
-      "status": "candidate",
-      "frozen": false,
+      "status": "baseline",
+      "frozen": true,
       "minimum_valid_trials": 5,
-      "valid_trials": 0,
-      "passed_trials": 0,
+      "valid_trials": 5,
+      "passed_trials": 5,
       "candidate_config": "candidates.toml",
       "round_name": "repeated-burst",
-      "evidence": []
+      "evidence": [
+        {
+          "reference": 1,
+          "steady_summary": "raw/pending8-review/h245/confirmation/round-1.json",
+          "steady_summary_sha256": "a47c6d6703dd37fb892e7458f1843fce31e0b83923dfbee7ac8c7a48eefc5024",
+          "environment": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/001-fixed-repeated-burst-configured/report/environment.json",
+          "round_json_pointer": "/rounds/0",
+          "source_config": "raw/pending8-review/h245/confirmation/input.toml",
+          "source_config_sha256": "a5e0851692725e2c7e2405dd4cfecaf607ccfea5116642836052d7f26d887e4e",
+          "commit": "d4966d33e93a252038ced96c96011cc15632307f",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "92da353319c4a278d89454cc64ffb895b727c1333427ddfcb980a8d5726c3f88",
+          "configuration_sha256": "f6ed55469599b800ca9bf43a37654b73b2cc174063c1c7c0a2fc4e24676152d2",
+          "stages": [
+            {
+              "name": "burst-1",
+              "cpu_mean_pct": 88.15125014748561,
+              "cpu_peak_pct": 95.1071735395189,
+              "entry_p99_ms": 96.71052799967583,
+              "terminal_p99_ms": 127.564388
+            },
+            {
+              "name": "recovery-1",
+              "cpu_mean_pct": 43.918855647548796,
+              "cpu_peak_pct": 49.43083058305831,
+              "entry_p99_ms": 50.015216002066154,
+              "terminal_p99_ms": 59.553289
+            },
+            {
+              "name": "burst-2",
+              "cpu_mean_pct": 85.97371677864894,
+              "cpu_peak_pct": 87.63644633110977,
+              "entry_p99_ms": 94.62159399845405,
+              "terminal_p99_ms": 111.850446
+            },
+            {
+              "name": "recovery-2",
+              "cpu_mean_pct": 43.28804359816588,
+              "cpu_peak_pct": 49.27320368792613,
+              "entry_p99_ms": 54.46231299720239,
+              "terminal_p99_ms": 61.599399
+            },
+            {
+              "name": "burst-3",
+              "cpu_mean_pct": 85.41334010512247,
+              "cpu_peak_pct": 87.56766466120297,
+              "entry_p99_ms": 87.01330199983204,
+              "terminal_p99_ms": 115.28321
+            },
+            {
+              "name": "recovery-3",
+              "cpu_mean_pct": 43.92245552458187,
+              "cpu_peak_pct": 49.705585264408796,
+              "entry_p99_ms": 67.17421899520559,
+              "terminal_p99_ms": 68.809674
+            },
+            {
+              "name": "steady",
+              "cpu_mean_pct": 43.74677199225965,
+              "cpu_peak_pct": 49.80811665241708,
+              "entry_p99_ms": 52.93320900091203,
+              "terminal_p99_ms": 61.217437
+            }
+          ],
+          "measurement_summary": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/001-fixed-repeated-burst-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "f5ed06e2b42b63489548610eb4d0d6106606ee31c96f33ab5fbedeb43487638d",
+          "measurement_config": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "c4629fa572e8e8d4b2160e27e843b6082082ad54a878bf6d3064c5a561e930ac",
+          "scoring_commit": "4e1341df787550652099a07acc772671d14be0c5"
+        },
+        {
+          "reference": 2,
+          "steady_summary": "raw/pending8-review/h245/confirmation/round-2.json",
+          "steady_summary_sha256": "8fc0183cae1d08fae34b251f2122525e4a558368546c2430180e940492d40c19",
+          "environment": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/002-fixed-repeated-burst-configured/report/environment.json",
+          "round_json_pointer": "/rounds/0",
+          "source_config": "raw/pending8-review/h245/confirmation/input.toml",
+          "source_config_sha256": "a5e0851692725e2c7e2405dd4cfecaf607ccfea5116642836052d7f26d887e4e",
+          "commit": "d4966d33e93a252038ced96c96011cc15632307f",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "92da353319c4a278d89454cc64ffb895b727c1333427ddfcb980a8d5726c3f88",
+          "configuration_sha256": "f6ed55469599b800ca9bf43a37654b73b2cc174063c1c7c0a2fc4e24676152d2",
+          "stages": [
+            {
+              "name": "burst-1",
+              "cpu_mean_pct": 86.90853215523444,
+              "cpu_peak_pct": 95.97856692885783,
+              "entry_p99_ms": 93.60706599545665,
+              "terminal_p99_ms": 121.554558
+            },
+            {
+              "name": "recovery-1",
+              "cpu_mean_pct": 42.06522926039891,
+              "cpu_peak_pct": 51.464701127520144,
+              "entry_p99_ms": 52.386529998329934,
+              "terminal_p99_ms": 59.938097
+            },
+            {
+              "name": "burst-2",
+              "cpu_mean_pct": 84.55362685369704,
+              "cpu_peak_pct": 88.337397923364,
+              "entry_p99_ms": 88.78707599797053,
+              "terminal_p99_ms": 111.176662
+            },
+            {
+              "name": "recovery-2",
+              "cpu_mean_pct": 41.44743069580409,
+              "cpu_peak_pct": 47.17793059252686,
+              "entry_p99_ms": 53.16042199410731,
+              "terminal_p99_ms": 60.782264
+            },
+            {
+              "name": "burst-3",
+              "cpu_mean_pct": 85.10955624552481,
+              "cpu_peak_pct": 88.4096185704588,
+              "entry_p99_ms": 86.26335999724688,
+              "terminal_p99_ms": 111.658586
+            },
+            {
+              "name": "recovery-3",
+              "cpu_mean_pct": 41.86481331605157,
+              "cpu_peak_pct": 47.604804421768705,
+              "entry_p99_ms": 55.18065200158162,
+              "terminal_p99_ms": 63.128042
+            },
+            {
+              "name": "steady",
+              "cpu_mean_pct": 43.18294538130627,
+              "cpu_peak_pct": 51.54845290629652,
+              "entry_p99_ms": 50.89280300308019,
+              "terminal_p99_ms": 58.220985
+            }
+          ],
+          "measurement_summary": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/002-fixed-repeated-burst-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "0fbecc191d2225455b8d825930cfb81e8a4683728c9ee52a993c4d3091f48579",
+          "measurement_config": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "c4629fa572e8e8d4b2160e27e843b6082082ad54a878bf6d3064c5a561e930ac",
+          "scoring_commit": "4e1341df787550652099a07acc772671d14be0c5"
+        },
+        {
+          "reference": 3,
+          "steady_summary": "raw/pending8-review/h245/confirmation/round-3.json",
+          "steady_summary_sha256": "7e1dc4acd3922ef150cf22559fb86035f8e7c4cd4481174a4c5196512b419fc5",
+          "environment": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/003-fixed-repeated-burst-configured/report/environment.json",
+          "round_json_pointer": "/rounds/0",
+          "source_config": "raw/pending8-review/h245/confirmation/input.toml",
+          "source_config_sha256": "a5e0851692725e2c7e2405dd4cfecaf607ccfea5116642836052d7f26d887e4e",
+          "commit": "d4966d33e93a252038ced96c96011cc15632307f",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "92da353319c4a278d89454cc64ffb895b727c1333427ddfcb980a8d5726c3f88",
+          "configuration_sha256": "f6ed55469599b800ca9bf43a37654b73b2cc174063c1c7c0a2fc4e24676152d2",
+          "stages": [
+            {
+              "name": "burst-1",
+              "cpu_mean_pct": 87.03192850970733,
+              "cpu_peak_pct": 95.44871394355931,
+              "entry_p99_ms": 98.95959000277799,
+              "terminal_p99_ms": 169.942691
+            },
+            {
+              "name": "recovery-1",
+              "cpu_mean_pct": 41.67667768306197,
+              "cpu_peak_pct": 51.95770763210277,
+              "entry_p99_ms": 52.713249999214895,
+              "terminal_p99_ms": 58.500204
+            },
+            {
+              "name": "burst-2",
+              "cpu_mean_pct": 85.72980238405337,
+              "cpu_peak_pct": 87.88452824874324,
+              "entry_p99_ms": 94.34346400666982,
+              "terminal_p99_ms": 116.316497
+            },
+            {
+              "name": "recovery-2",
+              "cpu_mean_pct": 42.61093462973042,
+              "cpu_peak_pct": 49.194608968112476,
+              "entry_p99_ms": 54.026521000196226,
+              "terminal_p99_ms": 60.772375
+            },
+            {
+              "name": "burst-3",
+              "cpu_mean_pct": 86.77928258676663,
+              "cpu_peak_pct": 93.74242424242425,
+              "entry_p99_ms": 99.10116600076435,
+              "terminal_p99_ms": 152.564562
+            },
+            {
+              "name": "recovery-3",
+              "cpu_mean_pct": 42.79455669962708,
+              "cpu_peak_pct": 49.373562356235624,
+              "entry_p99_ms": 58.84089000028325,
+              "terminal_p99_ms": 64.445589
+            },
+            {
+              "name": "steady",
+              "cpu_mean_pct": 42.10354429470909,
+              "cpu_peak_pct": 50.857140892631,
+              "entry_p99_ms": 52.44682000193279,
+              "terminal_p99_ms": 59.92432
+            }
+          ],
+          "measurement_summary": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/003-fixed-repeated-burst-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "03e1e4f0d857cf5b890afc83dc6285e7f3ff2482a967da29bc3d0993d3522ebd",
+          "measurement_config": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "c4629fa572e8e8d4b2160e27e843b6082082ad54a878bf6d3064c5a561e930ac",
+          "scoring_commit": "4e1341df787550652099a07acc772671d14be0c5"
+        },
+        {
+          "reference": 4,
+          "steady_summary": "raw/pending8-review/h245/confirmation/round-4.json",
+          "steady_summary_sha256": "87668e49a0142acd29391f8451656cfe89a1134f949a74fc5957b2345cec4f8d",
+          "environment": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/004-fixed-repeated-burst-configured/report/environment.json",
+          "round_json_pointer": "/rounds/0",
+          "source_config": "raw/pending8-review/h245/confirmation/input.toml",
+          "source_config_sha256": "a5e0851692725e2c7e2405dd4cfecaf607ccfea5116642836052d7f26d887e4e",
+          "commit": "d4966d33e93a252038ced96c96011cc15632307f",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "92da353319c4a278d89454cc64ffb895b727c1333427ddfcb980a8d5726c3f88",
+          "configuration_sha256": "f6ed55469599b800ca9bf43a37654b73b2cc174063c1c7c0a2fc4e24676152d2",
+          "stages": [
+            {
+              "name": "burst-1",
+              "cpu_mean_pct": 87.25963939218911,
+              "cpu_peak_pct": 94.75666801374015,
+              "entry_p99_ms": 87.05387599911774,
+              "terminal_p99_ms": 116.482351
+            },
+            {
+              "name": "recovery-1",
+              "cpu_mean_pct": 43.56409523426912,
+              "cpu_peak_pct": 49.534475404320766,
+              "entry_p99_ms": 49.287804002233315,
+              "terminal_p99_ms": 57.402199
+            },
+            {
+              "name": "burst-2",
+              "cpu_mean_pct": 86.49318912150358,
+              "cpu_peak_pct": 88.7373415275201,
+              "entry_p99_ms": 88.36632900056429,
+              "terminal_p99_ms": 123.048834
+            },
+            {
+              "name": "recovery-2",
+              "cpu_mean_pct": 42.33926189380643,
+              "cpu_peak_pct": 49.52884210614939,
+              "entry_p99_ms": 54.680318004102446,
+              "terminal_p99_ms": 62.18133
+            },
+            {
+              "name": "burst-3",
+              "cpu_mean_pct": 85.28190991521771,
+              "cpu_peak_pct": 87.71612745171669,
+              "entry_p99_ms": 82.43093800410861,
+              "terminal_p99_ms": 96.209265
+            },
+            {
+              "name": "recovery-3",
+              "cpu_mean_pct": 43.81108350812151,
+              "cpu_peak_pct": 48.76553621857031,
+              "entry_p99_ms": 59.89331999444403,
+              "terminal_p99_ms": 66.983639
+            },
+            {
+              "name": "steady",
+              "cpu_mean_pct": 43.67125451300565,
+              "cpu_peak_pct": 54.372276548855424,
+              "entry_p99_ms": 53.81130299792858,
+              "terminal_p99_ms": 61.117497
+            }
+          ],
+          "measurement_summary": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/004-fixed-repeated-burst-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "a574f3544c3c6de3fdf962d50374b3cb92352fdc8e6ae2331a8585ed4213bc22",
+          "measurement_config": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "c4629fa572e8e8d4b2160e27e843b6082082ad54a878bf6d3064c5a561e930ac",
+          "scoring_commit": "4e1341df787550652099a07acc772671d14be0c5"
+        },
+        {
+          "reference": 5,
+          "steady_summary": "raw/pending8-review/h245/confirmation/round-5.json",
+          "steady_summary_sha256": "e99c2313491f3f7eaa2d1e5f02e8611444c64860eb96835b1010ec2bc660a6e3",
+          "environment": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/005-fixed-repeated-burst-configured/report/environment.json",
+          "round_json_pointer": "/rounds/0",
+          "source_config": "raw/pending8-review/h245/confirmation/input.toml",
+          "source_config_sha256": "a5e0851692725e2c7e2405dd4cfecaf607ccfea5116642836052d7f26d887e4e",
+          "commit": "d4966d33e93a252038ced96c96011cc15632307f",
+          "jar_sha256": "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+          "agent_sha256": "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
+          "logical_sha256": "92da353319c4a278d89454cc64ffb895b727c1333427ddfcb980a8d5726c3f88",
+          "configuration_sha256": "f6ed55469599b800ca9bf43a37654b73b2cc174063c1c7c0a2fc4e24676152d2",
+          "stages": [
+            {
+              "name": "burst-1",
+              "cpu_mean_pct": 86.32638389537436,
+              "cpu_peak_pct": 93.41347144918574,
+              "entry_p99_ms": 87.98920600384008,
+              "terminal_p99_ms": 132.734665
+            },
+            {
+              "name": "recovery-1",
+              "cpu_mean_pct": 41.3507548464643,
+              "cpu_peak_pct": 48.822500268643886,
+              "entry_p99_ms": 48.909267999988515,
+              "terminal_p99_ms": 58.745891
+            },
+            {
+              "name": "burst-2",
+              "cpu_mean_pct": 83.97350096631656,
+              "cpu_peak_pct": 89.87728249194414,
+              "entry_p99_ms": 81.28828599728877,
+              "terminal_p99_ms": 99.048312
+            },
+            {
+              "name": "recovery-2",
+              "cpu_mean_pct": 41.48074578180502,
+              "cpu_peak_pct": 48.06100313836875,
+              "entry_p99_ms": 52.72304700338282,
+              "terminal_p99_ms": 57.606363
+            },
+            {
+              "name": "burst-3",
+              "cpu_mean_pct": 83.90708576358651,
+              "cpu_peak_pct": 86.4075693283614,
+              "entry_p99_ms": 86.91548299975693,
+              "terminal_p99_ms": 103.422569
+            },
+            {
+              "name": "recovery-3",
+              "cpu_mean_pct": 41.97988016200291,
+              "cpu_peak_pct": 47.589879053694844,
+              "entry_p99_ms": 60.29615899751661,
+              "terminal_p99_ms": 63.831209
+            },
+            {
+              "name": "steady",
+              "cpu_mean_pct": 43.35906170007168,
+              "cpu_peak_pct": 50.25658179660747,
+              "entry_p99_ms": 56.40031900111353,
+              "terminal_p99_ms": 65.703066
+            }
+          ],
+          "measurement_summary": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/report/scenarios/repeated-burst/attempts/005-fixed-repeated-burst-configured/report/steady-summary.json",
+          "measurement_summary_sha256": "a4092b7e8574dad52911580ba6588fab3f81a2cce9056bac08d1c903fad4c307",
+          "measurement_config": "raw/tolerance-10-245/007-3/confirmation/frozen/segment-001/config.toml",
+          "measurement_config_sha256": "c4629fa572e8e8d4b2160e27e843b6082082ad54a878bf6d3064c5a561e930ac",
+          "scoring_commit": "4e1341df787550652099a07acc772671d14be0c5"
+        }
+      ],
+      "report": "007-3.md",
+      "eligible_trials": 5,
+      "recovery_pending_limit": 8,
+      "relative_tolerance": 0.1,
+      "selected_rate": 245,
+      "summary": {
+        "峰段CPU均值": {
+          "min": 83.90708576358651,
+          "max": 88.15125014748561,
+          "mean": 85.92618298802857,
+          "median": 85.97371677864894
+        },
+        "峰段CPU采样峰值": {
+          "min": 86.4075693283614,
+          "max": 95.97856692885783,
+          "mean": 90.73473297678049,
+          "median": 88.7373415275201
+        },
+        "峰段入口P99毫秒": {
+          "min": 81.28828599728877,
+          "max": 99.10116600076435,
+          "mean": 90.23008426690164,
+          "median": 88.36632900056429
+        },
+        "峰段终态P99毫秒": {
+          "min": 96.209265,
+          "max": 169.942691,
+          "mean": 120.5905064,
+          "median": 116.316497
+        }
+      },
+      "evidence_origin": "007-3 的五个 245+10 正式确认轮",
+      "configuration": {
+        "source_config": "raw/pending8-review/h245/confirmation/input.toml",
+        "sha256": "a5e0851692725e2c7e2405dd4cfecaf607ccfea5116642836052d7f26d887e4e"
+      }
     },
     {
       "id": "hotspot-background",

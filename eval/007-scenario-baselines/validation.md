@@ -34,3 +34,18 @@
 | [全部预览](.raw-entry-validation/all-preview.json) | 显式五场景计划 |
 | [旧175预览](.raw-entry-validation/legacy-preview.json) | 原006配置的展开结果 |
 | [制品摘要](.raw-entry-validation/artifact-check.txt) | 复用的JAR摘要 |
+
+## 有界执行控制器验证
+
+2026-12-01 在 WSL 完成任务 `vx007-controller-final-validation-20261201T120246Z-lJANFB`，实际退出码 0。原有评测测试 111 项通过，新增控制器测试 12 项通过；六组派生配置均经通用入口解析，包括最低轻段、最高峰值、最长重复峰值、双活动分配及三轮低段校准。该验证没有启动业务容器或发压。
+
+控制器测试覆盖 200–400 的搜索边界、一次 25 档细化、继承 275/325 档的搜索、有效失败不可替换、混合配置与正确性失败阻断、硬错误不可作为计量补测、五个通过轮仍不能掩盖批次异常退出、已完成组不重放，以及每编号最多两次显式补测。恢复参考从完整低段原始采样提取最大 PENDING，排除预热并校验采样有效期；同时记录文件摘要、窗口边界与最大值对应时刻。
+
+| 回执 | 内容 |
+| --- | --- |
+| [任务日志](.raw-controller-validation/task.log) | 来源状态与配置检查结果 |
+| [退出码](.raw-controller-validation/exit.status) | 实际退出码 0 |
+| [既有测试](.raw-controller-validation/eval-tests.log) | 111 项通过 |
+| [控制器测试](.raw-controller-validation/controller-tests.log) | 12 项通过 |
+| [边界配置与制品摘要](.raw-controller-validation/configuration-check.json) | 六组派生计划、预算、逻辑摘要及复用制品 SHA-256 |
+| [执行策略](.raw-controller-validation/plan.json) | 搜索、确认与补测上限 |

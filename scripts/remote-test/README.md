@@ -42,7 +42,15 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacit
 ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-capacity.sh eval/007-scenario-baselines/candidates.toml --all-scenarios --dry-run'
 ```
 
-`--list-scenarios` 不构建或发压；`--dry-run` 需要已有 JAR／Agent。可重复 `--scenario` 与 `--all-scenarios` 均透传到入口并保留原批次重复次数、60 s 静置及无效处理预算；执行时仍只有一个持锁任务。007 候选的 `repeat=1` 用于探索准备，未冻结参数不能标记新基线。正式冻结后才改为每场景五个有效轮全部通过；本次未运行正式场景压测。
+`--list-scenarios` 不构建或发压；`--dry-run` 需要已有 JAR／Agent。可重复 `--scenario` 与 `--all-scenarios` 均透传到入口并保留原批次重复次数、60 s 静置及无效处理预算；执行时仍只有一个持锁任务。007 候选的 `repeat=1` 用于探索，未冻结参数不能标记新基线，正式确认要求每场景五个有效轮全部通过。
+
+007 本轮的探索、校准和确认使用 [execute.py](../../eval/007-scenario-baselines/execute.py) 在一个总任务中编排。先只读查看有界计划：
+
+```bash
+ssh voucherx-runner 'cd ~/voucherx-runner/src && python3 -B eval/007-scenario-baselines/execute.py plan --template eval/007-scenario-baselines/candidates.toml'
+```
+
+执行通过 `start-job.sh vx007 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/007-scenario-baselines/execute.py run ...` 启动，复用并冻结已有 JAR／Agent，全程持锁并管理校时，不重新构建。子批次之间也静置 60 s；无效轮立即暂停，排查后显式恢复。完整启动、恢复与 `raw/007-X/` 分类归档步骤见 [007 本轮执行说明](../../eval/007-scenario-baselines/README.md#本轮执行与恢复)。
 
 批次内部不再次调用 `start-job.sh` 或 `run-capacity.sh`，以免嵌套争抢源码锁或重新构建。CPU 目标未命中、业务门槛未通过及计量无效分别写入回执，任务退出码不能代替业务结论。时钟或发生器计量异常需要排查时，查看报告目录的 `attention.json` 和任务日志，再按使用说明处理。
 

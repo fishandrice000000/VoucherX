@@ -375,6 +375,10 @@ scripts/remote-test/collect.sh "$JOB" 006-cpu-operating-range
 
 单试次 `report/summary.json` 保留整轮结果，`report/steady-summary.json` 汇总稳态轮次；每轮目录也有 `steady-summary.json`。稳态回执同时保存测量窗口、探针、评分门槛、CPU 分组均值及分核结果、分段值、峰值和逐笔业务指标。启用 OTel 时保留 `otel_validation`，连接借还探针保留池计量校验。
 
+`cpu.service.average_pct` 是服务组稳态均值，`cpu.service.group_peak_pct` 是窗口内相邻 CPU 采样之间的服务组平均忙碌率最大值。名义间隔为 1 s 时，可称为约 1 s 采样峰值；它不表示瞬时峰值，也不表示单核或宿主机整机峰值。分析原始 `cpu.jsonl` 中的预热数据时，应与稳态分别统计，剔除负载起点之前的样本，不跨阶段连接采样点。
+
+启用 SQL 明细时，每轮还保存 `sql-review-execution.json`，记录 SQL 复算子进程的实际退出状态。SQL 复算执行失败或归因证据不可用会进入计量无效原因；离线复算读取同一份执行回执。
+
 批次的报告目录包括：
 
 | 文件或目录 | 内容 |

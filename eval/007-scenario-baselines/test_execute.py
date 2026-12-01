@@ -91,6 +91,8 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual((action["anchor_rate"], action["delta_rate"], action["rate"]), (250, -10, 240))
         history[250]["severity"] /= 5
         self.assertEqual(select(history, 255, previous_rate=250)["rate"], 245)
+        history[245] = observation(245, "under", .2)
+        self.assertEqual(select(history, 255, previous_rate=245)["rate"], 247)
 
     def test_five_trial_frequency_changes_step_without_changing_the_failure(self):
         with TemporaryDirectory() as directory:

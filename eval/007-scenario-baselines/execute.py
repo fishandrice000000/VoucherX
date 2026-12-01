@@ -487,7 +487,7 @@ def main(argv=None):
                           "peak_selection": "按业务相对超限及失败阶段占比、CPU 与阈值的百分点差选择步长，已知边界内可缩小至整数档",
                           "business_step_bands": [[bound if math.isfinite(bound) else None, step] for bound, step in BUSINESS_STEPS],
                           "cpu_gap_step_bands": [[bound if math.isfinite(bound) else None, step] for bound, step in CPU_STEPS],
-                          "maximum_initial_peak_candidates": CANDIDATE_LIMIT, "additional_candidates_per_formal_underload": 1,
+                          "maximum_initial_peak_candidates": CANDIDATE_LIMIT, "additional_candidates_per_failed_formal_group": 1,
                           "formal_valid_trials_per_scene": 5,
                           "hotspot_calibration_valid_trials": 3, "invalid_replacements_per_scene": 2,
                           "cooldown_seconds": 60, "template_sha256": digest(args.template),

@@ -129,8 +129,8 @@ def next_action(observations, initial, previous_rate=None):
                     "reason": "qualified" if obs["formal"] else "candidate_fit"}
     if any(o["outcome"] == "other_mismatch" for o in observations.values()):
         return {"phase": "stop", "reason": "non_load_mismatch"}
-    # 正式组只差超重条件时可另试一个更高候选。原组的有效结果完整保留。
-    limit = CANDIDATE_LIMIT + sum(o["formal"] and o["outcome"] == "under" for o in observations.values())
+    # 每个已跑满且需要调档的正式组允许再试一个邻档，原组的有效结果完整保留。
+    limit = CANDIDATE_LIMIT + sum(o["formal"] and o["outcome"] in ("under", "over") for o in observations.values())
     if len(observations) >= limit:
         return {"phase": "stop", "reason": "candidate_budget", "limit": limit}
     lower, upper = RATE_RANGE

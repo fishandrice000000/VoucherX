@@ -56,7 +56,7 @@ def write_receipt(path, content):
     temporary.replace(path)
 
 
-def run_groups(out, source, inputs, experiment):
+def run_groups(out, source, inputs, experiment, max_replacements=MAX_REPLACEMENTS):
     """仅为计量无效重跑整组，正确性失败立即结束。"""
     unit = "pair" if experiment == "008-1" else "group"
     replacements = 0
@@ -104,7 +104,7 @@ def run_groups(out, source, inputs, experiment):
                 completed += 1
                 write_receipt(dir_receipt, {completed_key: completed, "replacements": replacements})
                 break
-            if status not in {"invalid_retry_budget", "consecutive_invalid"} or replacements >= MAX_REPLACEMENTS:
+            if status not in {"invalid_retry_budget", "consecutive_invalid"} or replacements >= max_replacements:
                 write_receipt(dir_receipt, {completed_key: completed, "replacements": replacements,
                                            "stop_reason": status})
                 raise RuntimeError(f"{folder.name} 停止：{status}")
@@ -125,6 +125,8 @@ def verify_inputs(inputs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", choices=ORDERS, default="008-1", help="选择对照批次")
+    parser.add_argument("--max-replacements", type=int, choices=range(MAX_REPLACEMENTS + 1),
+                        default=MAX_REPLACEMENTS, help="本次任务可用的整组补跑次数")
     parser.add_argument("--prepare", type=Path, help="仅生成各组配置到指定目录")
     args = parser.parse_args()
     source = BASELINE.read_text()
@@ -143,7 +145,7 @@ def main():
     (out / "baseline.toml").write_text(source)
     write_receipt(out / "artifacts.json", inputs)
     write_receipt(out / "schedule.json", ORDERS[args.experiment])
-    run_groups(out, source, inputs, args.experiment)
+    run_groups(out, source, inputs, args.experiment, args.max_replacements)
 
 
 if __name__ == "__main__":

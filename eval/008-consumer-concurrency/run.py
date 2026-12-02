@@ -1,4 +1,4 @@
-"""按轮换顺序执行冻结的 007-3 场景，记录消费并发对照回执。"""
+"""按轮换顺序执行消费并发对照，保存冻结配置和执行回执。"""
 
 import argparse
 import hashlib
@@ -13,11 +13,14 @@ import tomllib
 EVAL = Path(__file__).resolve().parents[1]
 ROOT = EVAL.parent
 BASELINE = EVAL / "007-scenario-baselines/configs/007-3-confirmation-h245-pending8.toml"
+STEADY_BASELINE = EVAL / "008-3-consumer-concurrency/steady.toml"
 ENTRY = ROOT / "scripts/eval/run.py"
 ORDERS = {
     "008-1": [(16, 18), (18, 16), (16, 18), (18, 16), (16, 18)],
     "008-2": [(16, 18, 20), (18, 20, 16), (20, 16, 18)],
+    "008-3": [(18, 20), (20, 18), (18, 20), (20, 18), (20, 18), (18, 20)],
 }
+STEADY_RATES = (175, 205, 205, 175, 175, 205)
 COOLDOWN = 60
 MAX_REPLACEMENTS = 2
 CONCURRENCY = "voucherx.claim.delivery.consumer-concurrency"
@@ -32,13 +35,14 @@ def configure_group(source, order, dest):
         f'[batch]\nstrategy = "sequence"\nsequence = {sequence}\nrepeat = 1\n'
         f'cooldown_seconds = {COOLDOWN}\nretry_invalid_per_round = 0\nretry_invalid_total = 0\n\n'
     )
+    reference = tomllib.loads(source)
+    reference_name = json.dumps(reference["rounds"][0]["name"])
     sections = []
     for value in sorted(order):
-        body = rounds.replace('"name" = "repeated-burst"', f'"name" = "concurrency-{value}"', 1)
+        body = rounds.replace(f'"name" = {reference_name}', f'"name" = "concurrency-{value}"', 1)
         sections.append(f'[["rounds"]]{body}\n[rounds.app]\n"{CONCURRENCY}" = {value}\n')
     result = common + batch + "\n".join(sections)
     config = tomllib.loads(result)
-    reference = tomllib.loads(source)
     assert {k: v for k, v in config.items() if k not in ("batch", "rounds")} == {
         k: v for k, v in reference.items() if k not in ("batch", "rounds")
     }
@@ -56,16 +60,17 @@ def write_receipt(path, content):
     temporary.replace(path)
 
 
-def run_groups(out, source, inputs, experiment, max_replacements=MAX_REPLACEMENTS):
+def run_groups(out, sources, schedule, inputs, experiment, max_replacements=MAX_REPLACEMENTS):
     """仅为计量无效重跑整组，正确性失败立即结束。"""
-    unit = "pair" if experiment == "008-1" else "group"
+    unit = "group" if experiment == "008-2" else "pair"
     replacements = 0
     completed = 0
     last_finished = None
+    plan_hashes = {}
     dir_receipt = out / f"{unit}s.json"
     completed_key = f"completed_{unit}s"
     write_receipt(dir_receipt, {completed_key: 0, "replacements": 0})
-    for index, order in enumerate(ORDERS[experiment], 1):
+    for index, (rate, order) in enumerate(schedule, 1):
         attempt = 0
         while True:
             pause = None
@@ -76,11 +81,14 @@ def run_groups(out, source, inputs, experiment, max_replacements=MAX_REPLACEMENT
             folder = out / f"{unit}-{index:02d}-attempt-{attempt + 1}"
             folder.mkdir()
             config = folder / "input.toml"
-            configure_group(source, order, config)
+            configure_group(sources[rate], order, config)
             receipt = {unit: index, "order": order, "attempt": attempt + 1, "cooldown_seconds": pause,
                        "directory": folder.name, "status": "running", "started_at": time.time()}
+            if rate is not None:
+                receipt["claim_rate"] = rate
             write_receipt(folder / "execution.json", receipt)
-            print(f"启动 {folder.name}：{order}", flush=True)
+            load = f" {rate}+10" if rate is not None else ""
+            print(f"启动 {folder.name}{load}：{order}", flush=True)
             code = subprocess.run([sys.executable, "-B", str(ENTRY), "--config", str(config),
                                    "--out", str(folder / "report")], cwd=ROOT, check=False).returncode
             last_finished = time.monotonic()
@@ -92,7 +100,7 @@ def run_groups(out, source, inputs, experiment, max_replacements=MAX_REPLACEMENT
             batch = json.loads(summary_path.read_text())
             status = batch["stop_reason"] or batch["status"]
             rows = [{"template": row["template"], "directory": row["directory"],
-                     "exit_status": row["exit_status"], "invalid": row["invalid"]}
+                                     "exit_status": row["exit_status"], "invalid": row["invalid"]}
                     for row in batch["attempts"]]
             receipt.update(status=status, exit_status=code, trials=rows, finished_at=time.time())
             write_receipt(folder / "execution.json", receipt)
@@ -101,6 +109,16 @@ def run_groups(out, source, inputs, experiment, max_replacements=MAX_REPLACEMENT
             if code == 0 and status == "completed" and [row["template"] for row in rows] == expected and not any(
                 row["invalid"] for row in rows
             ):
+                if rate is not None:
+                    digests = [row["logical_sha256"] for row in batch["attempts"]]
+                    if (any(row["claim_rate"] != rate for row in batch["attempts"])
+                            or not digests[0] or len(set(digests)) != 1
+                            or plan_hashes.setdefault(rate, digests[0]) != digests[0]):
+                        receipt.update(status="logical_plan_mismatch")
+                        write_receipt(folder / "execution.json", receipt)
+                        raise RuntimeError(f"{folder.name} 实际档位或逻辑计划不一致")
+                    receipt.update(logical_sha256=digests[0])
+                    write_receipt(folder / "execution.json", receipt)
                 completed += 1
                 write_receipt(dir_receipt, {completed_key: completed, "replacements": replacements})
                 break
@@ -129,23 +147,40 @@ def main():
                         default=MAX_REPLACEMENTS, help="本次任务可用的整组补跑次数")
     parser.add_argument("--prepare", type=Path, help="仅生成各组配置到指定目录")
     args = parser.parse_args()
-    source = BASELINE.read_text()
+    orders = ORDERS[args.experiment]
+    if args.experiment == "008-3":
+        schedule = list(zip(STEADY_RATES, orders, strict=True))
+        template = STEADY_BASELINE.read_text()
+        sources = {rate: template.replace('"claim_rate" = 175', f'"claim_rate" = {rate}', 1)
+                   for rate in dict.fromkeys(STEADY_RATES)}
+        for rate, source in sources.items():
+            if tomllib.loads(source)["load"]["claim_rate"] != rate:
+                raise ValueError(f"稳态配置未包含预定负载 {rate}")
+    else:
+        schedule = [(None, order) for order in orders]
+        sources = {None: BASELINE.read_text()}
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=True)
-        for order in dict.fromkeys(ORDERS[args.experiment]):
-            filename = "-".join(map(str, order)) + ".toml"
-            configure_group(source, order, args.prepare / filename)
+        for rate, order in dict.fromkeys(schedule):
+            prefix = f"{rate}-" if rate is not None else ""
+            filename = prefix + "-".join(map(str, order)) + ".toml"
+            configure_group(sources[rate], order, args.prepare / filename)
         return
     out = Path(os.environ["VOUCHERX_RESULT_DIR"])
+    reference = tomllib.loads(next(iter(sources.values())))
     inputs = {
-        tomllib.loads(source)["jar"]: "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
-        tomllib.loads(source)["environment"]["otel"]["agent"]:
+        reference["jar"]: "decf969fb781f09759f3acace6ddb029ada7f8a342c742f4a3bac69ab1068718",
+        reference["environment"]["otel"]["agent"]:
             "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589",
     }
-    (out / "baseline.toml").write_text(source)
+    for rate, source in sources.items():
+        name = "baseline.toml" if rate is None else f"baseline-{rate}.toml"
+        (out / name).write_text(source)
     write_receipt(out / "artifacts.json", inputs)
-    write_receipt(out / "schedule.json", ORDERS[args.experiment])
-    run_groups(out, source, inputs, args.experiment, args.max_replacements)
+    archived_schedule = ([{"claim_rate": rate, "order": order} for rate, order in schedule]
+                         if args.experiment == "008-3" else orders)
+    write_receipt(out / "schedule.json", archived_schedule)
+    run_groups(out, sources, schedule, inputs, args.experiment, args.max_replacements)
 
 
 if __name__ == "__main__":

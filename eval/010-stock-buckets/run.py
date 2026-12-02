@@ -32,7 +32,7 @@ verify_artifacts = run_path(str(HERE.parent / "008-consumer-concurrency/run.py")
 
 
 def configuration(source, order):
-    """继承冻结场景，在两轮显式设置桶数与共同消费并发。"""
+    """继承冻结场景，为选中的桶数显式设置发券消费并发。"""
     config = deepcopy(source)
     template, = config["rounds"]
     config["app"][CONCURRENCY] = 18
@@ -42,6 +42,13 @@ def configuration(source, order):
     ]
     config["batch"].update(sequence=[f"buckets-{count}" for count in order], repeat=1,
                            cooldown_seconds=COOLDOWN, retry_invalid_per_round=0, retry_invalid_total=0)
+    return config
+
+
+def standalone_configuration(source):
+    """用同一模板串行运行五个 192 桶试次。"""
+    config = configuration(source, (192,))
+    config["batch"]["repeat"] = 5
     return config
 
 
@@ -101,7 +108,7 @@ def resume(out, job, artifacts, schedule):
     return {"completed_pairs": 2, "replacements": 1, "stop_reason": None, "resumed_from": job}
 
 
-def execute(out, source, parent_job=None, *, additional=False):
+def execute(out, source, parent_job=None, *, additional=False, standalone=False):
     """计量无效时原序补跑整对，保留有效业务失败。"""
     if (out / "schedule.json").exists():
         raise FileExistsError(out / "schedule.json")
@@ -112,6 +119,24 @@ def execute(out, source, parent_job=None, *, additional=False):
     }
     verify_artifacts(artifacts)
     save(out / "artifacts.json", artifacts)
+    if standalone:
+        folder = out / "standalone"
+        folder.mkdir()
+        config = folder / "input.toml"
+        config.write_text(toml_text(standalone_configuration(source)))
+        save(out / "schedule.json", {"experiment": "010-3", "buckets": 192, "trials": 5,
+                                     "cooldown_seconds": COOLDOWN, "config_sha256": digest(config),
+                                     "baseline_sha256": digest(BASELINE)})
+        save(out / "clock-preflight.json", {"max_step_ms": clock_preflight()})
+        code = run_batch(folder)
+        batch = read(folder / "report/batch-summary.json")
+        if (code or batch["status"] != "completed" or batch["valid_count"] != 5
+                or [r["template"] for r in batch["attempts"]] != ["buckets-192"] * 5):
+            raise RuntimeError(f"010-3 实测中止，exit={code}，有效轮数={batch['valid_count']}，"
+                               f"原因={batch['stop_reason']}")
+        for row in batch["attempts"]:
+            check_trial_input(folder / "report" / row["directory"] / "report" / row["template"], 192)
+        return
     orders = ADDITIONAL_ORDERS if additional else ORDERS
     first_pair = len(ORDERS) + 1 if additional else 1
     max_replacements = 0 if additional else MAX_REPLACEMENTS
@@ -184,6 +209,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume-from", help="从第三对 Collector 启动失败的原任务继续")
     mode.add_argument("--additional", action="store_true", help="追加第 4、5 对，最多四个试次")
+    mode.add_argument("--standalone-192", action="store_true", help="执行 010-3 的五轮 192 桶试次")
     parser.add_argument("--prepare", type=Path, help="仅生成输入到新目录")
     args = parser.parse_args()
     if args.prepare and args.resume_from:
@@ -191,12 +217,16 @@ def main():
     source = tomllib.loads(BASELINE.read_text())
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=False)
+        if args.standalone_192:
+            (args.prepare / "standalone-192.toml").write_text(toml_text(standalone_configuration(source)))
+            return
         orders = ADDITIONAL_ORDERS if args.additional else ORDERS
         first_pair = len(ORDERS) + 1 if args.additional else 1
         for index, order in enumerate(orders, first_pair):
             (args.prepare / f"pair-{index:02d}.toml").write_text(toml_text(configuration(source, order)))
         return
-    execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), source, args.resume_from, additional=args.additional)
+    execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), source, args.resume_from, additional=args.additional,
+            standalone=args.standalone_192)
 
 
 if __name__ == "__main__":

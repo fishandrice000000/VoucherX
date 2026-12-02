@@ -19,6 +19,7 @@ commit_clusters = run_path(str(HERE.parent / "008-consumer-concurrency/compare-0
 PLAN_DIGESTS = {
     64: "92da353319c4a278d89454cc64ffb895b727c1333427ddfcb980a8d5726c3f88",
     128: "52efbbfb95183dc4190ba92faa78c315782d93cd2fa0a3e4daf0091cac3565b7",
+    192: "af8bfe0e5ee71ba11d55e578c3cd76a4fb068a8055a79eecd7bf035a2c1dcea5",
 }
 COMMON_DIGEST = "04509888f815f4f5c96ecd37327e34a292a24112bebc60488942e766adcdc00c"
 

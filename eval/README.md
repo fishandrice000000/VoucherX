@@ -19,4 +19,6 @@
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 
+010 继续保留 128 桶为候选。独立五轮 192 桶的负载及统计口径见 [010-3](010-stock-buckets/010-3.md)。
+
 分析已回收的 trace 从 [OTel 归档分析](otel-analysis/README.md)开始。

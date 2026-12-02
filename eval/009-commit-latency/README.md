@@ -16,6 +16,19 @@
 
 若要调优这段停顿，可优先对照 InnoDB 的 `innodb_redo_log_capacity`。它决定 redo 总容量，并影响目标文件大小。本轮容量固定为 100 MiB。调大后能否降低回收频率、缩短单次停顿或改善发券终态 P99，均须另行实测。009 已完成慢提交归因和独立复核。[009-3 实测配置与结果](009-3.md#正式结果) · [MySQL redo 容量说明](https://dev.mysql.com/doc/refman/8.0/en/innodb-redo-log.html)
 
+## 开放问题 · 预热首批消息拉取延迟（低优先级）
+
+离线核对 001–009 的本机归档。005–009 有 158 次独立启动同时保留 Broker 队列位点和消费回调采样（57、12、44、35、10 次，已去除 009 续跑的四份父档副本）。其中四次在起发至少 10 秒后，Broker 已有消息，拉取位点和累计回调仍为零，随后均有进展。统计包含探索、诊断和提前结束但已采到回调的启动，不能据此推算线上发生率。
+
+| 现场 | 起发后采样时刻 | 八队列消息末端位点合计 | 拉取位点合计 / 累计回调 |
+| --- | ---: | ---: | ---: |
+| [005-2，260+10 诊断轮](../005-grant-latency/raw/005-2/vx0052-on-20261130T054845Z-GgiuVB/report/mix-260-r1-c16/grant-diagnostics.jsonl) | 12.69 s | 693 | 0 / 0 |
+| [007-2，255/s 单峰确认第 5 轮](../007-scenario-baselines/raw/007-2/confirmation/h255/segment-001/report/scenarios/opening-burst/attempts/005-fixed-opening-burst-configured/report/opening-burst/grant-diagnostics.jsonl) | 12.69 s | 669 | 0 / 0 |
+| [007-3，205/s 反复突发探索轮](../007-scenario-baselines/raw/007-3/exploration/h205/segment-001/report/scenarios/repeated-burst/attempts/001-fixed-repeated-burst-configured/report/repeated-burst/grant-diagnostics.jsonl) | 10.69 s | 607 | 0 / 0 |
+| [009-3，第一对 50% 预热组](raw/009-3/pair-01/report/attempts/001-fixed-half-configured/report/half/grant-diagnostics.jsonl) | 12.66 s | 703 | 0 / 0 |
+
+001–004 另有 136 次启动可按应用日志核对。两次从首次发送确认到首次发券终态超过 10 秒，分别为 [001 抢券 125/s](../001-capacity-baseline/raw/retry-02/report/claim-125/app.log) 的 14.79 秒和 [002 混合 75/s](../002-otel-impact/raw/report/mix-75-p2-off/app.log) 的 13.82 秒。两轮均缺少 Broker 拉取轨迹，具体等待环节未定。此项保留备查，当前调优优先处理持续负载下可重复测量的问题。
+
 ## 分批报告与工具
 
 | 子批次 | 负载和目的 | 状态 |

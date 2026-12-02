@@ -11,6 +11,13 @@ python3 -B eval/010-stock-buckets/run.py --prepare /tmp/voucherx-010-preview
 scripts/remote-test/start-job.sh vx010-1 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/010-stock-buckets/run.py
 ```
 
+若第三对的 128 桶轮在发流前因 Collector 端口绑定失败，确认端口释放后，从原任务补跑第三对。新任务保留原尝试与回执，回收时使用新任务名。
+
+```bash
+scripts/remote-test/start-job.sh vx010-1-resume scripts/remote-test/with-clock-sync-paused.sh \
+  python3 -B eval/010-stock-buckets/run.py --resume-from "$PARENT_JOB"
+```
+
 在 thinkpad-server 的仓库根目录回收任务并生成指标回执。
 
 ```bash

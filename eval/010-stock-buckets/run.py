@@ -4,7 +4,9 @@ import argparse
 from copy import deepcopy
 import os
 from pathlib import Path
+import re
 from runpy import run_path
+import shutil
 import time
 import tomllib
 
@@ -61,7 +63,44 @@ def clock_preflight():
     return maximum / 1e6
 
 
-def execute(out, source):
+def resume(out, job, artifacts, schedule):
+    """回收已完成的前两对，保留 Collector 启动失败的第三对原始尝试。"""
+    if not re.fullmatch(r"vx010-1-[\w-]+", job):
+        raise ValueError(f"无效的父任务名 {job}")
+    parent = out.parent / job
+    prior = read(parent / "pairs.json")
+    if (parent == out or read(parent / "exit.status") != 1 or read(parent / "artifacts.json") != artifacts
+            or read(parent / "schedule.json") != schedule
+            or (prior["completed_pairs"], prior["replacements"]) != (2, 0)):
+        raise ValueError(f"{parent} 父任务、制品或补跑额度未通过核验")
+    folders = [parent / f"pair-{index:02d}-attempt-1" for index in range(1, 4)]
+    for index, folder in enumerate(folders):
+        receipt = read(folder / "execution.json")
+        if (receipt["pair"] != index + 1 or receipt["order"] != schedule["orders"][index]
+                or receipt["config_sha256"] != digest(folder / "input.toml")):
+            raise ValueError(f"{folder} 父任务试次回执不一致")
+        if index < 2:
+            if receipt["status"] != "completed" or any(row["invalid"] for row in receipt["trials"]):
+                raise ValueError(f"{folder} 已完成配对无效")
+        else:
+            row = receipt["trials"][-1]
+            trial = folder / "report" / row["directory"]
+            collector = trial / "report" / "collector" / row["template"] / "collector.log"
+            if (receipt["status"] != "invalid_retry_budget" or row["template"] != "buckets-128"
+                    or "missing_steady_report" not in row["invalid"]
+                    or "127.0.0.1:14318: bind: address already in use" not in collector.read_text()
+                    or (trial / "report" / row["template"] / "plan.json").exists()):
+                raise ValueError(f"{folder} 未核实为发流前 Collector 绑定失败")
+    previous = out / "previous-job"
+    previous.mkdir()
+    for name in ("task.log", "exit.status", "pairs.json", "boot.id"):
+        shutil.copy2(parent / name, previous / name)
+    for folder in folders:
+        shutil.copytree(folder, out / folder.name, copy_function=os.link)
+    return {"completed_pairs": 2, "replacements": 1, "stop_reason": None, "resumed_from": job}
+
+
+def execute(out, source, parent_job=None):
     """计量无效时原序补跑整对，保留有效业务失败。"""
     if (out / "schedule.json").exists():
         raise FileExistsError(out / "schedule.json")
@@ -72,16 +111,19 @@ def execute(out, source):
     }
     verify_artifacts(artifacts)
     save(out / "artifacts.json", artifacts)
-    save(out / "schedule.json", {"orders": ORDERS, "cooldown_seconds": COOLDOWN,
-                                 "max_replacements": MAX_REPLACEMENTS, "baseline_sha256": digest(BASELINE)})
-    progress = {"completed_pairs": 0, "replacements": 0, "stop_reason": None}
+    schedule = {"orders": [list(order) for order in ORDERS], "cooldown_seconds": COOLDOWN,
+                "max_replacements": MAX_REPLACEMENTS, "baseline_sha256": digest(BASELINE)}
+    save(out / "schedule.json", schedule)
+    progress = resume(out, parent_job, artifacts, schedule) if parent_job else {
+        "completed_pairs": 0, "replacements": 0, "stop_reason": None}
     save(out / "pairs.json", progress)
     last_finished = None
     try:
         print("开始 75 秒墙钟预检", flush=True)
         progress["clock_preflight_max_step_ms"] = clock_preflight()
-        for index, order in enumerate(ORDERS, 1):
-            attempt = 0
+        completed = progress["completed_pairs"]
+        for index, order in enumerate(ORDERS[completed:], completed + 1):
+            attempt = 1 if parent_job else 0
             while True:
                 if last_finished is not None:
                     time.sleep(max(0, last_finished + COOLDOWN - time.monotonic()))
@@ -106,7 +148,8 @@ def execute(out, source):
                 if [row["template"] for row in rows] != [f"buckets-{count}" for count in order[:len(rows)]]:
                     raise ValueError(f"{folder} 实际顺序与预定顺序不符")
                 if any(row["frozen_input_error"] or INPUT_FAILURES.intersection(row["invalid"]) for row in rows):
-                    raise ValueError(f"{folder} 冻结输入与试次回执不符")
+                    details = [(row["template"], row["invalid"], row["frozen_input_error"]) for row in rows]
+                    raise ValueError(f"{folder} 启动或冻结输入核验失败 {details}")
                 if status == "business_correctness":
                     raise RuntimeError("business_correctness")
                 for count, row in zip(order, rows):
@@ -132,7 +175,9 @@ def execute(out, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prepare", type=Path, help="仅生成输入到新目录")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", type=Path, help="仅生成输入到新目录")
+    mode.add_argument("--resume-from", help="从第三对 Collector 启动失败的原任务继续")
     args = parser.parse_args()
     source = tomllib.loads(BASELINE.read_text())
     if args.prepare:
@@ -140,7 +185,7 @@ def main():
         for index, order in enumerate(ORDERS, 1):
             (args.prepare / f"pair-{index:02d}.toml").write_text(toml_text(configuration(source, order)))
         return
-    execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), source)
+    execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), source, args.resume_from)
 
 
 if __name__ == "__main__":

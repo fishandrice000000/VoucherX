@@ -1,4 +1,4 @@
-"""执行 010-1 的三对库存桶数试次，保存每次尝试和原始回执。"""
+"""执行 010 库存桶数配对试次，保存每次尝试和原始回执。"""
 
 import argparse
 from copy import deepcopy
@@ -16,6 +16,7 @@ from evidence_010 import check_trial_input, read
 HERE = Path(__file__).resolve().parent
 BASELINE = HERE.parent / "007-scenario-baselines/configs/007-3-confirmation-h245-pending8.toml"
 ORDERS = ((64, 128), (128, 64), (64, 128))
+ADDITIONAL_ORDERS = ((128, 64), (64, 128))
 COOLDOWN = 60
 MAX_REPLACEMENTS = 2
 CONCURRENCY = "voucherx.claim.delivery.consumer-concurrency"
@@ -100,7 +101,7 @@ def resume(out, job, artifacts, schedule):
     return {"completed_pairs": 2, "replacements": 1, "stop_reason": None, "resumed_from": job}
 
 
-def execute(out, source, parent_job=None):
+def execute(out, source, parent_job=None, *, additional=False):
     """计量无效时原序补跑整对，保留有效业务失败。"""
     if (out / "schedule.json").exists():
         raise FileExistsError(out / "schedule.json")
@@ -111,8 +112,13 @@ def execute(out, source, parent_job=None):
     }
     verify_artifacts(artifacts)
     save(out / "artifacts.json", artifacts)
-    schedule = {"orders": [list(order) for order in ORDERS], "cooldown_seconds": COOLDOWN,
-                "max_replacements": MAX_REPLACEMENTS, "baseline_sha256": digest(BASELINE)}
+    orders = ADDITIONAL_ORDERS if additional else ORDERS
+    first_pair = len(ORDERS) + 1 if additional else 1
+    max_replacements = 0 if additional else MAX_REPLACEMENTS
+    schedule = {"orders": [list(order) for order in orders], "cooldown_seconds": COOLDOWN,
+                "max_replacements": max_replacements, "baseline_sha256": digest(BASELINE)}
+    if additional:
+        schedule["first_pair"] = first_pair
     save(out / "schedule.json", schedule)
     progress = resume(out, parent_job, artifacts, schedule) if parent_job else {
         "completed_pairs": 0, "replacements": 0, "stop_reason": None}
@@ -122,7 +128,7 @@ def execute(out, source, parent_job=None):
         print("开始 75 秒墙钟预检", flush=True)
         progress["clock_preflight_max_step_ms"] = clock_preflight()
         completed = progress["completed_pairs"]
-        for index, order in enumerate(ORDERS[completed:], completed + 1):
+        for index, order in enumerate(orders[completed:], completed + first_pair):
             attempt = 1 if parent_job else 0
             while True:
                 if last_finished is not None:
@@ -162,7 +168,7 @@ def execute(out, source, parent_job=None):
                     break
                 if status not in {"invalid_retry_budget", "consecutive_invalid"}:
                     raise RuntimeError(f"{folder.name} {status}, exit={code}")
-                if progress["replacements"] >= MAX_REPLACEMENTS:
+                if progress["replacements"] >= max_replacements:
                     raise RuntimeError("整对补跑预算已用尽")
                 progress["replacements"] += 1
                 save(out / "pairs.json", progress)
@@ -176,16 +182,21 @@ def execute(out, source, parent_job=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--prepare", type=Path, help="仅生成输入到新目录")
     mode.add_argument("--resume-from", help="从第三对 Collector 启动失败的原任务继续")
+    mode.add_argument("--additional", action="store_true", help="追加第 4、5 对，最多四个试次")
+    parser.add_argument("--prepare", type=Path, help="仅生成输入到新目录")
     args = parser.parse_args()
+    if args.prepare and args.resume_from:
+        parser.error("--prepare 和 --resume-from 不能同时使用")
     source = tomllib.loads(BASELINE.read_text())
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=False)
-        for index, order in enumerate(ORDERS, 1):
+        orders = ADDITIONAL_ORDERS if args.additional else ORDERS
+        first_pair = len(ORDERS) + 1 if args.additional else 1
+        for index, order in enumerate(orders, first_pair):
             (args.prepare / f"pair-{index:02d}.toml").write_text(toml_text(configuration(source, order)))
         return
-    execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), source, args.resume_from)
+    execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), source, args.resume_from, additional=args.additional)
 
 
 if __name__ == "__main__":

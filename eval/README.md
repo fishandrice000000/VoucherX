@@ -15,7 +15,7 @@
 | [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
 | [008](008-consumer-concurrency/README.md) | 发券消费并发 16、18、20 对照 | [008-1](008-consumer-concurrency/008-1.md) 和 [008-2](008-consumer-concurrency/008-2.md) 比较反复突发，[008-3](008-consumer-concurrency/008-3.md) 比较持续负载。依据 008-2 和 008-3，默认并发选定为 18 |
 | [009](009-commit-latency/README.md) | 多连接慢提交来源 | 已结项。[009-1](009-commit-latency/009-1.md) 将 31 个会话的慢提交定位到 MySQL 提交阶段。[009-2](009-commit-latency/009-2.md) 将三个会话的主要耗时追到 InnoDB 批量回收 redo 文件时的父目录同步。[009-3](009-commit-latency/009-3.md) 四轮复现，改变预热量后仍在同一 redo 文件边界观察到回收。数据库调参效果待验证 |
-| [010](010-stock-buckets/README.md) | 热门抢券活动 64 与 128 库存桶对照 | [010-1](010-stock-buckets/010-1.md) 完成 245+10 反复突发的三对有效试次，实测指标已回收 |
+| [010](010-stock-buckets/README.md) | 热门抢券活动 64 与 128 库存桶对照 | [010-1](010-stock-buckets/010-1.md) 完成 245+10 反复突发的三对有效试次。[010-2](010-stock-buckets/010-2.md) 沿同一配置追加第 4、5 对 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

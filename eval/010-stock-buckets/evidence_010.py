@@ -170,7 +170,8 @@ def trial_result(work, count):
 def results(raw):
     """保留每次尝试，基于完整配对计算逐对差值和降幅。"""
     progress = read(raw / "pairs.json")
-    schedule = read(raw / "schedule.json")["orders"]
+    schedule = read(raw / "schedule.json")
+    orders = dict(enumerate(schedule["orders"], schedule.get("first_pair", 1)))
     attempts, pairs = [], []
     for path in sorted(raw.glob("pair-*-attempt-*/execution.json")):
         receipt = read(path)
@@ -178,7 +179,7 @@ def results(raw):
         if receipt["status"] != "completed":
             continue
         order = receipt["order"]
-        if order != schedule[receipt["pair"] - 1] or any(p["pair"] == receipt["pair"] for p in pairs):
+        if order != orders.get(receipt["pair"]) or any(p["pair"] == receipt["pair"] for p in pairs):
             raise ValueError(f"{path} 组别重复或顺序不符")
         report = path.parent / "report"
         trials = [trial_result(report / r["directory"] / "report" / r["template"], count)

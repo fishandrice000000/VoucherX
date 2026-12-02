@@ -169,26 +169,43 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
         missing = [row for row in local_rows if row["host_tid"] not in vm_ids]
         workers = ThreadPoolExecutor(max_workers=1)
         late = workers.submit(resolve, proc, missing, duration_s + 3)
-        time.sleep(max(0.0, (start_epoch_ns - time.time_ns()) / 1e9))
-        clocks = [bracket()]
-        set_value("tracing_on", "1")
-        start = time.monotonic_ns()
-        deadline = start + round(duration_s * 1e9)
-        samples = []
-        next_sample, next_clock = start, start + 10**9
-        while time.monotonic_ns() < deadline:
-            now = time.monotonic_ns()
-            if now >= next_sample:
-                if not fixture:
-                    samples.append(redo_sample(proc, directory))
-                next_sample = now + 20_000_000
-            if now >= next_clock:
-                clocks.append(bracket())
-                next_clock = now + 10**9
-            time.sleep(max(0, (min(deadline, next_sample, next_clock) - time.monotonic_ns()) / 1e9))
-        end = time.monotonic_ns()
-        set_value("tracing_on", "0")
-        clocks.append(bracket())
+        guard_s = 0 if fixture else .2
+        time.sleep(max(0.0, (start_epoch_ns - time.time_ns()) / 1e9 - guard_s))
+        sidecars = {}
+        with contextlib.ExitStack() as stack:
+            watcher = None
+            if not fixture:
+                watch = run_path(str(HERE.with_name("redo_directory.py")))["DirectoryWatch"]
+                watcher = stack.enter_context(watch(proc, vol))
+            samples = [redo_sample(proc, directory)] if watcher else []
+            time.sleep(max(0.0, (start_epoch_ns - time.time_ns()) / 1e9))
+            clocks = [bracket()]
+            set_value("tracing_on", "1")
+            start = time.monotonic_ns()
+            deadline = start + round(duration_s * 1e9)
+            next_sample, next_clock = start, start + 10**9
+            while time.monotonic_ns() < deadline:
+                now = time.monotonic_ns()
+                if now >= next_sample:
+                    if not fixture:
+                        watcher.poll()
+                        samples.append(redo_sample(proc, directory))
+                    next_sample = now + 20_000_000
+                if now >= next_clock:
+                    clocks.append(bracket())
+                    next_clock = now + 10**9
+                time.sleep(max(0, (min(deadline, next_sample, next_clock) - time.monotonic_ns()) / 1e9))
+            end = time.monotonic_ns()
+            set_value("tracing_on", "0")
+            clocks.append(bracket())
+            if watcher:
+                # 覆盖两端的取证保护时间，归档的固定事件搜索边界仍是稳态第 115–145 秒。
+                until = time.monotonic_ns() + int(guard_s * 1e9)
+                while time.monotonic_ns() < until:
+                    watcher.poll()
+                    time.sleep(.02)
+                samples.append(redo_sample(proc, directory))
+                sidecars = watcher.finish()
         cpu_stats = {}
         lost = 0
         for path in (instance / "per_cpu").glob("cpu*/stats"):
@@ -207,7 +224,7 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
         meta = dict(status="complete", clock=clocks, start_mono_ns=start, end_mono_ns=end,
                     map_before=before, map_after=translated(mappings(proc)), unmapped_container_tids=[
                         r["container_tid"] for r in local_rows if r["host_tid"] not in vm_ids], fd_before=fd_before, fd_after=descriptors(proc),
-                    lost=lost, per_cpu=cpu_stats, redo_samples=samples, device=f"{major}:{minor}", process_pid=pid,
+                    lost=lost, per_cpu=cpu_stats, redo_samples=samples, directory_sidecars=sidecars, device=f"{major}:{minor}", process_pid=pid,
                     boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
         # 外层评测进程以普通用户身份创建并持有两个输出文件。
         with (instance / "trace").open("rb") as stream:
@@ -237,6 +254,13 @@ def capture(folder, pid, anchor, start, duration, fixture=False):
     if run.returncode or not lines:
         raise RuntimeError("tracefs short window: " + " ".join(lines[-7:]))
     meta = json.loads(lines[-1])
+    sidecars = meta.pop("directory_sidecars", {})
+    for kind, rows in sidecars.items():
+        if kind not in ("directories", "renames"):
+            raise ValueError(f"未知 redo 目录旁证 {kind}")
+        with (folder / f"mysql-redo-{kind}.jsonl").open("x") as stream:
+            for row in rows:
+                stream.write(json.dumps(row, separators=(",", ":")) + "\n")
     meta.update(run=folder.parent.parent.name, round=folder.name, steady_start_ns=anchor)
     (folder / "mysql-chain-os.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n")
 

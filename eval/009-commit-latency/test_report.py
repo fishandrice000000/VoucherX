@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from report import main, replay, review_pair, summarize
+from report import SUPPLEMENTAL_INPUTS, file_digest, main, parent_receipt, replay, review_pair, summarize
 
 
 HERE = Path(__file__).resolve().parent
@@ -201,6 +201,81 @@ class PairReportTests(unittest.TestCase):
         write(self.root / "pairs.json", job)
         write(self.root / "schedule.json", schedule)
         (self.root / "exit.status").write_text("0" if any(outcomes) else "1")
+
+    def test_verified_second_pair_signal_preserves_frozen_exit_and_requires_both_sidecars(self):
+        archive = self.root / 'continued'
+        parent = archive/'parents'/'first'
+        parent.mkdir(parents=True)
+        csum = hashlib.sha256(b'frozen').hexdigest()
+        schedule = {'experiment':'009-2','max_pairs':3,'pairs':[{'pair':i,'config_sha256':csum} for i in (1,2,3)]}
+        for folder in (parent, archive):
+            write(folder/'schedule.json',schedule)
+            write(folder/'artifacts.json',{'app':'hash'})
+        first=build_pair(parent,1,self.origin,experiment='009-2')
+        with patch('chain_review.review_chain',return_value={'decision':'blind_spot','reason':'lost'}):
+            original=review_pair(first,1,experiment='009-2')
+            write(first/'review.json',original)
+            job={'experiment':'009-2','started_pairs':1,'max_pairs':3,'status':'stopped','stop_reason':'instrumentation_blind_spot',
+                 'pairs':[{'pair':1,'started_at':1,'classification':'blind_spot','status':'reviewed','reason':original['reason']}],
+                 'summary':{'decision':'blind_spot'}}
+            write(parent/'pairs.json',job)
+            (parent/'exit.status').write_text('1')
+            resume=parent_receipt(parent,'switch collector',replay(parent))
+        two=build_pair(archive,2,self.origin+400*SECOND,experiment='009-2')
+        (two/'input.toml').write_bytes(b'frozen')
+        three=archive/'pair-03'
+        three.mkdir()
+        (three/'input.toml').write_bytes(b'frozen')
+        with patch('chain_review.review_chain',return_value={'decision':'insufficient','reason':'missing_file'}):
+            frozen=review_pair(two,2,experiment='009-2')
+        write(two/'review.json',frozen)
+        batch=json.loads((two/'report/batch-summary.json').read_bytes())
+        job={'experiment':'009-2','max_pairs':3,'started_pairs':2,'status':'stopped','stop_reason':'SystemExit: 143',
+             'summary':{'decision':'insufficient'},'resume_from':resume,'finished_at':12.1,
+             'pairs':[{'pair':2,'status':'reviewed','classification':'insufficient','started_at':7,'finished_at':10,
+                       'reason':frozen['reason'],'review':'pair-02/review.json','exit_status':0,'batch_status':'completed',
+                       'trials':batch['attempts']},{'pair':3,'status':'stopped','reason':'SystemExit: 143'}]}
+        write(archive/'pairs.json',job)
+        (archive/'exit.status').write_text('147')
+        (archive/'boot.id').write_text('boot')
+        (archive/'task.log').write_text('a'*40+'\n## main\npid 100\nWSL time sync paused for evaluation\nWSL time sync after evaluation: active\n')
+        work=two/'report'/frozen['trials']['diagnosis']['directory']
+        for name in SUPPLEMENTAL_INPUTS:
+            (work/name).write_bytes(name.encode())
+        observer='Held before third pair, all current tests completed'
+        script=archive/'supplemental-observer.py'
+        script.write_text(f"p='/tmp/results/continued'\npid=109\nos.kill(pid, signal.SIGSTOP)\nprint('{observer}')\n")
+        receipt={'schema':2,'job':'continued','source_commit':'a'*40,'boot_id':'boot','reason':'supplemental_evidence_sufficient',
+                 'action':'SIGSTOP','orchestrator_pid':109,'recorded_after_exit_epoch_ns':13*SECOND,
+                 'outer_exit':147,'orchestrator_exit':143,'observer_stdout':observer,'observer_script_sha256':file_digest(script),
+                 'started_pairs':2,'completed_pair':2,'next_pair':3,'next_started':False,'pair_review_sha256':file_digest(two/'review.json'),
+                 'diagnostic_inputs_sha256':{name:file_digest(work/name) for name in SUPPLEMENTAL_INPUTS}}
+        body={'decision':'sufficient','evidence_sufficient':True,'lost':0,'sidecars':{'directories':2,'inotify':15},
+              'chains':[{'redo_renames':{'verified':True,'paired_rename_count':4,'verified_recycled_inode_count':2},
+                         'operations':[{'identity':{'kind':'ext4_directory_brackets_inode'}}]}]}
+        write(archive/'supplemental-chain.json',{'decision':'sufficient','redo':body})
+        receipt['supplemental_chain_sha256']=file_digest(archive/'supplemental-chain.json')
+        write(archive/'supplemental-stop.json',receipt)
+        def analysis(work, window, diagnostic):
+            if 'parents' in work.parts:
+                return {'decision':'blind_spot','reason':'lost'}
+            return {'decision':'sufficient','reason':'named-files','redo':body}
+        with patch('chain_review.review_chain',side_effect=analysis):
+            summary=replay(archive)['summary']
+            self.assertEqual((summary['decision'],summary['job_exit_status'],summary['review_errors']),('sufficient',147,[]))
+            self.assertTrue(summary['supplemental_evidence'])
+            self.assertEqual(summary['supplemental_stop']['frozen_pair_classification'],'insufficient')
+            body['chains'][0]['redo_renames']['verified']=False
+            self.assertEqual(replay(archive)['summary']['decision'],'invalid')
+            body['chains'][0]['redo_renames']['verified']=True
+            (work/SUPPLEMENTAL_INPUTS[0]).write_bytes(b'changed')
+            self.assertIn('SHA256',str(replay(archive)['summary']['review_errors']))
+            (work/SUPPLEMENTAL_INPUTS[0]).write_bytes(SUPPLEMENTAL_INPUTS[0].encode())
+            (archive/'exit.status').write_text('143')
+            self.assertEqual(replay(archive)['summary']['decision'],'invalid')
+            (archive/'exit.status').write_text('147')
+            (three/'report').mkdir()
+            self.assertTrue(replay(archive)['summary']['review_errors'])
 
     def test_early_success_ignores_unused_inputs(self):
         self.archive([True])

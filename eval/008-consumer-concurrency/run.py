@@ -13,7 +13,7 @@ import tomllib
 EVAL = Path(__file__).resolve().parents[1]
 ROOT = EVAL.parent
 BASELINE = EVAL / "007-scenario-baselines/configs/007-3-confirmation-h245-pending8.toml"
-STEADY_BASELINE = EVAL / "008-3-consumer-concurrency/steady.toml"
+STEADY_BASELINE = Path(__file__).with_name("008-3-steady.toml")
 ENTRY = ROOT / "scripts/eval/run.py"
 ORDERS = {
     "008-1": [(16, 18), (18, 16), (16, 18), (18, 16), (16, 18)],

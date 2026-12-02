@@ -13,11 +13,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "scripts/eval"))
 from evidence import KEY_VALUE, epoch_seconds, percentile
 
-PREVIOUS = HERE.parent / "008-consumer-concurrency"
-PREVIOUS_COMPARE = run_path(str(PREVIOUS / "compare.py"))
+PREVIOUS_COMPARE = run_path(str(HERE / "compare.py"))
 read = PREVIOUS_COMPARE["read"]
 compare_trial = PREVIOUS_COMPARE["compare_trial"]
-ORDERS = run_path(str(PREVIOUS / "run.py"))["ORDERS"]
+ORDERS = run_path(str(HERE / "run.py"))["ORDERS"]
 SECOND_NS = 1_000_000_000
 SLOW_COMMIT_NS = 70_000_000
 COMPARISONS = ((16, 18), (16, 20), (18, 20))
@@ -197,7 +196,7 @@ def compare(raw):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raw", type=Path, default=HERE / "raw")
+    parser.add_argument("--raw", type=Path, default=HERE / "raw" / "008-2")
     args = parser.parse_args()
     print(json.dumps(compare(args.raw), ensure_ascii=False, indent=2, allow_nan=False))
 

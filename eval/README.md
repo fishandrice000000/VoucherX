@@ -13,9 +13,7 @@
 | [005](005-grant-latency/README.md) | 260+10 的发券消费等待、提交延时与轮间静置 | [005-1](005-grant-latency/005-1.md) 定位客户端积压和普通池等待。[005-2](005-grant-latency/005-2.md) 测量连接持有时间。[005-3](005-grant-latency/005-3.md) 配对 JDBC 与 MySQL 提交。[005-4](005-grant-latency/005-4.md) 完成 24 次轮间静置对照，积压改善尚未稳定复现 |
 | [006](006-cpu-operating-range/README.md) | 当前配置下的 CPU 50%–70% 运行区间 | [006-1](006-cpu-operating-range/006-1.md) 已收工，采用 175+10 基线；共 12 轮整窗通过，175 档六个长窗 CPU 均值 65.47%–66.10%，偶发短时波动经用户接受并保留记录 |
 | [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
-| [008-1](008-consumer-concurrency/README.md) | 245+10 反复突发下的发券消费并发对照 | [五对实测](008-consumer-concurrency/008-1.md)中，并发 16 合格 5/5，并发 18 合格 4/5，终态 P99 配对降幅中位数为 3.47%，保留 16 |
-| [008-2](008-2-consumer-concurrency/README.md) | 发券消费并发 16、18、20 的三档对照 | [九轮结果](008-2-consumer-concurrency/008-2.md)中，18 和 20 各合格 3/3，相对 16 的高峰终态 P99 配对降幅中位数分别为 18.87% 和 12.37%，优先复验 18 |
-| [008-3](008-3-consumer-concurrency/README.md) | 175+10、205+10 持续负载的发券消费对照 | [六对实测](008-3-consumer-concurrency/008-3.md)全部业务合格。并发 20 的配对降幅中位数分别为 −4.04% 和 +4.74%，两档优先 18 |
+| [008](008-consumer-concurrency/README.md) | 发券消费并发 16、18、20 对照 | [008-1](008-consumer-concurrency/008-1.md) 和 [008-2](008-consumer-concurrency/008-2.md) 比较反复突发，[008-3](008-consumer-concurrency/008-3.md) 比较持续负载。依据 008-2 和 008-3，默认并发选定为 18 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

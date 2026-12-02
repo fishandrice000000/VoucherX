@@ -77,3 +77,5 @@ scripts/remote-test/collect.sh "$JOB" 002-capacity-smoke
 ```
 
 [回收脚本](collect.sh)检验退出记录后保存到编号目录的 `raw/`，保留成功和失败的任务证据。编号先查[评测结果索引](../../eval/README.md)。
+
+同一编号包含多个子批次时，第三个参数指定子批次号。例如 `scripts/remote-test/collect.sh "$JOB" 008-consumer-concurrency 008-2` 写入 `eval/008-consumer-concurrency/raw/008-2/`。目标目录已存在时，脚本保留归档并退出。

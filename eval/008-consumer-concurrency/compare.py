@@ -102,4 +102,4 @@ def compare(raw):
 
 
 if __name__ == "__main__":
-    print(json.dumps(compare(HERE / "raw"), ensure_ascii=False, indent=2, allow_nan=False))
+    print(json.dumps(compare(HERE / "raw" / "008-1"), ensure_ascii=False, indent=2, allow_nan=False))

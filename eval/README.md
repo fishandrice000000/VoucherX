@@ -15,7 +15,7 @@
 | [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
 | [008-1](008-consumer-concurrency/README.md) | 245+10 反复突发下的发券消费并发对照 | [五对实测](008-consumer-concurrency/008-1.md)中，并发 16 合格 5/5，并发 18 合格 4/5，终态 P99 配对降幅中位数为 3.47%，保留 16 |
 | [008-2](008-2-consumer-concurrency/README.md) | 发券消费并发 16、18、20 的三档对照 | [九轮结果](008-2-consumer-concurrency/008-2.md)中，18 和 20 各合格 3/3，相对 16 的高峰终态 P99 配对降幅中位数分别为 18.87% 和 12.37%，优先复验 18 |
-| [008-3](008-3-consumer-concurrency/README.md) | 175+10、205+10 持续负载的发券消费对照 | 两档各三对，比较并发 18 与 20 |
+| [008-3](008-3-consumer-concurrency/README.md) | 175+10、205+10 持续负载的发券消费对照 | [六对实测](008-3-consumer-concurrency/008-3.md)全部业务合格。并发 20 的配对降幅中位数分别为 −4.04% 和 +4.74%，两档优先 18 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

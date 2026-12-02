@@ -132,6 +132,7 @@ class DiagnosticApplication(run.Application):
     lease_experiment = False
     pool_probe = False
     commit_probe = False
+    group_commit_chain = None
     sql_probe = False
     warmup = 90
     jvm_pauses = None
@@ -214,6 +215,11 @@ def observed_load(options, app, rows, seconds, during=None):
         during = prepare_leases
     stop = threading.Event()
     selected = ([collect_app] if app.grant_probe else [])
+    if app.group_commit_chain:
+        def collect_current(instance, stop_event):
+            app.group_commit_chain["collect_current"](instance, stop_event, mysql_commit.MysqlClient)
+
+        selected.extend([collect_current, run_path(str(EVAL / "009-commit-latency/chain_os.py"))["collect"]])
     if app.grant_probe or app.lease_experiment:
         selected.append(collect_locks)
     collectors = [threading.Thread(target=collect, args=(app, stop), daemon=True) for collect in selected]

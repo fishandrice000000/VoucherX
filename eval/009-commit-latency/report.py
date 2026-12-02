@@ -1,4 +1,4 @@
-"""从 009-1 原始轮次复核生效配置、两组开销及逐对证据决策。"""
+"""从 009 慢提交实验原始轮次复核生效配置、两组开销及逐对证据决策。"""
 
 import argparse
 import hashlib
@@ -18,7 +18,7 @@ def config_digest(config):
     return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def effective_settings(work, summary, attempt):
+def effective_settings(work, summary, attempt, experiment="009-1"):
     """把进程、容器实测值与批次冻结配置对齐，返回组间可比较的配置摘要。"""
     report = work.parent
     env = read(report / "environment.json")
@@ -32,8 +32,10 @@ def effective_settings(work, summary, attempt):
     expected_masks = dict.fromkeys(("app", "redis", "mysql", "namesrv", "broker"), "4-7")
     expected_masks.update(driver="8-9", collector="10-11")
     diagnosis = work.name == "diagnosis"
+    commit_details = diagnosis or experiment == "009-2"
+    group_chain = diagnosis and experiment == "009-2"
     probes = {"grant": True, "pool_leases": True, "sql_details": False, "jvm_pauses": True,
-              "commit_details": diagnosis}
+              "commit_details": commit_details}
     # 环境与应用均保存解析后的轮次配置。应用另有随机生成的地址和端口。
     invalid = []
     if any(app.get(key) != value for key, value in config.items()):
@@ -41,8 +43,16 @@ def effective_settings(work, summary, attempt):
     if read(report.parent / "input-plan.json") != config:
         invalid.append("input_plan_mismatch")
     if (summary["probes"] != probes or config["probes"] != probes
-            or app["app"].get("voucherx.observation.pool-commit-details", False) is not diagnosis):
+            or app["app"].get("voucherx.observation.pool-commit-details", False) is not commit_details):
         invalid.append("probe_mismatch")
+    observation = config.get("observation", {})
+    if observation.get("group_commit_chain", False) is not group_chain:
+        invalid.append("group_commit_chain_configuration_mismatch")
+    if experiment == "009-2":
+        with (work / "mysql-commits.jsonl").open() as capture:
+            setup = json.loads(capture.readline())
+        if setup.get("type") != "setup" or setup.get("group_commit_chain", False) is not group_chain:
+            invalid.append("group_commit_chain_capture_mismatch")
     consumer = observed["grant_consumer_concurrency"]
     if consumer != 18 or summary["consumer"] != 18:
         invalid.append("observed_consumer_mismatch")
@@ -58,13 +68,19 @@ def effective_settings(work, summary, attempt):
         invalid.append("logical_plan_mismatch")
     if not (attempt["configuration_sha256"] == attempt["observed_configuration_sha256"] == config_digest(config)):
         invalid.append("configuration_digest_mismatch")
-    comparable = {**config, "probes": {key: value for key, value in probes.items() if key != "commit_details"}}
-    return {"consumer": consumer, "probes": summary["probes"], "effective_cpu_masks": masks,
-            "logical_sha256": digest, "common_configuration_sha256": config_digest(comparable),
-            "jar_sha256": env["jar_sha256"], "agent_sha256": env["agent_sha256"], "invalid": invalid}
+    if experiment == "009-2":
+        comparable = {**config, "observation": {k: v for k, v in observation.items() if k != "group_commit_chain"}}
+    else:
+        comparable = {**config, "probes": {key: value for key, value in probes.items() if key != "commit_details"}}
+    settings = {"consumer": consumer, "probes": summary["probes"], "effective_cpu_masks": masks,
+                "logical_sha256": digest, "common_configuration_sha256": config_digest(comparable),
+                "jar_sha256": env["jar_sha256"], "agent_sha256": env["agent_sha256"], "invalid": invalid}
+    if experiment == "009-2":
+        settings["group_commit_chain"] = setup.get("group_commit_chain", False)
+    return settings
 
 
-def review_trial(base, attempt):
+def review_trial(base, attempt, experiment="009-1"):
     """即使采集缺文件，也保留已有计量、业务和诊断回执。"""
     name = attempt["template"]
     if name not in ("reference", "diagnosis"):
@@ -85,15 +101,18 @@ def review_trial(base, attempt):
         result["business_passed"] = not result["invalid"] and not result["failures"]
         if result["business_passed"] != attempt["business_passed"]:
             errors.append("business_receipt_mismatch")
-        result["settings"] = effective_settings(work, summary, attempt)
+        result["settings"] = effective_settings(work, summary, attempt, experiment)
         result["business"] = {key: summary[key] for key in (
             "planned", "sent", "generator_omissions", "grant_tps", "confirmed_grants", "redemption_success",
             "entry_p99_ms", "redemption_p99_ms", "terminal_p99_ms", "drain_confirmed_upper_s",
             "application_violations", "pending_last_minus_first", "service_cpu_s_per_1000_grants")}
         result["business"]["service_cpu_pct"] = summary["cpu"]["service"]["average_pct"]
         result["window"] = analyze_window(work)
-        if name == "diagnosis":
+        if name == "diagnosis" or experiment == "009-2":
             result["diagnosis"] = review_diagnosis(work, result["window"])
+        if experiment == "009-2" and name == "diagnosis":
+            from chain_review import review_chain
+            result["chain"] = review_chain(work, result["window"], result["diagnosis"])
     except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
         errors.append(f"{type(error).__name__}: {error}")
     return result
@@ -121,10 +140,12 @@ def window_metrics(trial):
 COMPARISON_KEYS = ("logical_sha256", "common_configuration_sha256", "jar_sha256", "agent_sha256")
 
 
-def review_pair(pair_dir, pair_number):
+def review_pair(pair_dir, pair_number, *, experiment="009-1"):
     """按实际执行顺序读取一对；计量、业务性能和目标事件的证据分别保存。"""
     if not 1 <= pair_number <= 3:
-        raise ValueError("009-1 最多三对")
+        raise ValueError(f"{experiment} 最多三对")
+    if experiment not in ("009-1", "009-2"):
+        raise ValueError(f"未知实验 {experiment}")
     base = pair_dir / "report"
     batch = read(base / "batch-summary.json")
     expected = ["reference", "diagnosis"] if pair_number % 2 else ["diagnosis", "reference"]
@@ -141,7 +162,7 @@ def review_pair(pair_dir, pair_number):
     if order != expected:
         reasons.append("pair_order_or_count")
     for row in batch["attempts"]:
-        result = review_trial(base, row)
+        result = review_trial(base, row, experiment)
         name = row["template"]
         trials[name] = result
         if result["exit_status"] or result["invalid"]:
@@ -164,13 +185,24 @@ def review_pair(pair_dir, pair_number):
     details = diagnosis.get("diagnosis", {})
     if reasons:
         classification = "invalid"
+    elif experiment == "009-2":
+        chain = diagnosis["chain"]
+        classification = chain["decision"]
+        if classification not in ("sufficient", "insufficient", "blind_spot"):
+            raise ValueError(f"组提交分析返回未知判定 {classification}")
+        if classification == "sufficient" and not details["evidence_sufficient"]:
+            classification = "insufficient"
+            reasons.extend(details["reasons"])
+        elif classification != "sufficient":
+            reasons.append(chain["reason"])
     elif details.get("evidence_sufficient") is True:
         classification = "sufficient"
     else:
         classification = "insufficient"
         reasons.extend(details.get("reasons") or ["target_evidence_insufficient"])
+    success = "目标慢窗提交可逐笔拆分" if experiment == "009-1" else diagnosis.get("chain", {}).get("reason", "")
     return {"pair": pair_number, "order": order, "exit_status": code, "classification": classification, "reasons": reasons,
-            "reason": ", ".join(reasons) or "目标慢窗提交可逐笔拆分",
+            "reason": ", ".join(reasons) or success,
             "diagnosis_minus_reference": delta, "windows_by_arm": {name: window_metrics(trial)
                                                                   for name, trial in trials.items()}, "trials": trials}
 
@@ -201,6 +233,9 @@ def summarize(reviews, *, legacy=False):
     decision = "insufficient"
     if reasons:
         decision = "invalid"
+    elif reviews and reviews[-1]["classification"] == "blind_spot":
+        decision = "blind_spot"
+        reasons.extend(reviews[-1]["reasons"])
     elif qualified and (not legacy or replicated):
         decision = "sufficient"
     return {"decision": decision, "reasons": reasons, "max_pairs": limit, "reviewed_pairs": len(reviews),
@@ -219,7 +254,10 @@ def replay(archive):
     reviews = []
     schedule = read(archive / "schedule.json")
     job = read(archive / "pairs.json")
-    legacy = ("max_pairs" not in schedule and "max_pairs" not in job
+    experiment = schedule.get("experiment", "009-1")
+    if experiment not in ("009-1", "009-2") or experiment != job.get("experiment", "009-1"):
+        raise ValueError("任务与冻结计划的实验编号缺失或不一致")
+    legacy = (experiment == "009-1" and "max_pairs" not in schedule and "max_pairs" not in job
               and [row["pair"] for row in schedule["pairs"]] == [1, 2])
     limit = 2 if legacy else 3
     expected = list(range(1, limit + 1))
@@ -243,7 +281,7 @@ def replay(archive):
     classified = {row["pair"]: row["classification"] for row in job["pairs"] if "classification" in row}
     for number in numbers:
         try:
-            pair = review_pair(archive / f"pair-{number:02d}", number)
+            pair = review_pair(archive / f"pair-{number:02d}", number, experiment=experiment)
             reviews.append(pair)
             if number in classified and classified[number] != pair["classification"]:
                 errors.append(f"pair-{number:02d}:classification_mismatch")
@@ -257,6 +295,9 @@ def replay(archive):
     if job_exit is None:
         errors.append("missing_job_exit")
     if not legacy:
+        blind_stop = job_status == "stopped" and job.get("stop_reason") == "instrumentation_blind_spot"
+        if (decision == "blind_spot") != blind_stop:
+            errors.append("instrumentation_blind_spot_status_mismatch")
         if decision == "sufficient" and (job_status != "completed" or job.get("stop_reason") != "evidence_sufficient"):
             errors.append("sufficient_job_status_mismatch")
         if job_status == "exhausted" and (decision != "insufficient" or numbers != expected
@@ -270,12 +311,14 @@ def replay(archive):
         errors.append("failed_job_with_zero_exit")
     summary.update(policy="fixed_two_pairs" if legacy else "first_sufficient_pair", started_pairs=len(numbers),
                    job_status=job_status, job_exit_status=job_exit, review_errors=errors)
+    if experiment == "009-2":
+        summary["experiment"] = experiment
     return {"summary": summary, "pairs": reviews}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path, help="009-1 回收的任务目录")
+    parser.add_argument("archive", type=Path, help="009-1 或 009-2 回收的任务目录")
     parser.add_argument("--out", type=Path, required=True, help="写出重算的完整回执")
     args = parser.parse_args(argv)
     try:

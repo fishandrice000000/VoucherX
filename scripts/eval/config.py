@@ -464,6 +464,9 @@ def configure(cli, root, document_override=None):
         local_probes = definition.get("observation", {}).get("probes", {})
         require(measured or not (common_probes or local_probes), f"{name} 的探针配置需要公共 measurement")
         probes = probe_settings(common_probes, local_probes, environment, name) if measured else {}
+        if observation.get("group_commit_chain"):
+            require(probes.get("commit_details"), f"{name}.group_commit_chain 需要 commit_details")
+            require(measurement["steady_seconds"] >= 145, f"{name}.group_commit_chain 需要稳态覆盖第 145 秒")
         targets = target_settings(doc.get("targets", {}), definition.get("targets", {}), cpu, name) if measured else {}
         require(measured or "relative_tolerance" not in gates, f"{name} 的门槛容差需要公共 measurement")
         steady_limits = effective_performance_limits(gates, stages, scenario, targets) if measured else {}

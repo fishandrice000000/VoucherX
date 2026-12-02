@@ -6,6 +6,7 @@ from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from report import main, replay, review_pair, summarize
 
@@ -20,24 +21,27 @@ def write(path, obj):
     path.write_text(json.dumps(obj))
 
 
-def trial(pair, name, ordinal, origin, *, driver="8-9", seed=123):
+def trial(pair, name, ordinal, origin, *, driver="8-9", seed=123, experiment="009-1"):
     directory = f"attempts/{ordinal:03d}-fixed-{name}-configured"
     attempt = pair / "report" / directory
     work = attempt / "report" / name
     diagnosis = name == "diagnosis"
-    probes = {"grant": True, "pool_leases": True, "commit_details": diagnosis, "sql_details": False,
+    commit_details = diagnosis or experiment == "009-2"
+    probes = {"grant": True, "pool_leases": True, "commit_details": commit_details, "sql_details": False,
               "jvm_pauses": True}
     measurement = {"warmup_seconds": 90, "steady_seconds": 180, "warmup_low_rate_seconds": 45,
                    "warmup_claim_rate_ratio": .5, "pending_window_seconds": 30, "segment_seconds": 30}
     config = {"probes": probes, "load": {"claim_rate": 175, "redemption_rate": 10, "seed": seed},
               "measurement": measurement, "logical_sha256": "same-plan"}
+    if experiment == "009-2":
+        config["observation"] = {"group_commit_chain": True} if diagnosis else {}
     write(attempt / "input-plan.json", config)
     (attempt / "exit.status").write_text("0\n")
     write(work.parent / "environment.json", {"rounds": {name: config}, "jar_sha256": "jar",
           "agent_sha256": "agent", "cpu": {"driver": {"effective_cpus": driver}}})
     write(work.parent / "observed-services.json", {"cpu": {"containers": {
         f"vx06-test-{role}": {"effective_cpus": "4-7"} for role in ("mysql", "redis", "broker", "namesrv")}}})
-    write(work / "app-config.json", {**config, "app": {"voucherx.observation.pool-commit-details": diagnosis},
+    write(work / "app-config.json", {**config, "app": {"voucherx.observation.pool-commit-details": commit_details},
                                      "cpu": {"effective_cpus": "4-7"}})
     write(work.parent / "collector" / name / "runtime.json", {"effective_cpus": "10-11"})
     write(work / "observed-config.json", {"grant_consumer_concurrency": 18})
@@ -64,16 +68,18 @@ def trial(pair, name, ordinal, origin, *, driver="8-9", seed=123):
         row["endNs"] += delta
     lease["tails"] = {"0": [{"session": row["session"], "stage": row["stage"],
                              "commits": [[row["startNs"], row["endNs"]]]} for row in rows]}
-    if not diagnosis:
+    if not commit_details:
         del lease["commitDetails"]
     write(work / "pool-leases.json", lease)
     write(work / "pool-lease-clock.json", {"steadyStartNs": origin})
     for file in ("jvm-pauses.log", "grant-diagnostics.jsonl", "mysql-waits.jsonl"):
         (work / file).touch()
-    if diagnosis:
+    if commit_details:
         event = COMMIT["event"]
         events = COMMIT["records"](event(1, 8, 22, 178), event(1, 9, 62, 180))
         events[0].update(run=attempt.name, round=name, grant_sql=False, wait_detail_min_ps=10**9)
+        if experiment == "009-2" and diagnosis:
+            events[0]["group_commit_chain"] = True
         for marker in events[1:3]:
             marker["sent_ns"] += delta
             marker["received_ns"] += delta
@@ -85,13 +91,14 @@ def trial(pair, name, ordinal, origin, *, driver="8-9", seed=123):
             "configuration_sha256": config_hash, "observed_configuration_sha256": config_hash}
 
 
-def build_pair(root, number, origin, *, diagnosis_driver="8-9", diagnosis_seed=123, exit_code=0, reproduced=True):
+def build_pair(root, number, origin, *, diagnosis_driver="8-9", diagnosis_seed=123, exit_code=0, reproduced=True,
+               experiment="009-1"):
     folder = root / f"pair-{number:02d}"
     order = ("reference", "diagnosis") if number % 2 else ("diagnosis", "reference")
     attempts = []
     for idx, name in enumerate(order, 1):
         opts = {"driver": diagnosis_driver, "seed": diagnosis_seed} if name == "diagnosis" else {}
-        row = trial(folder, name, idx, origin if name == "diagnosis" else origin - SECOND, **opts)
+        row = trial(folder, name, idx, origin if name == "diagnosis" else origin - SECOND, experiment=experiment, **opts)
         attempts.append(row)
         if name == "diagnosis" and not reproduced:
             path = folder / "report" / row["directory"] / "report" / name / "pool-leases.json"
@@ -125,6 +132,48 @@ class PairReportTests(unittest.TestCase):
         result = summarize(pairs)
         self.assertEqual(result["decision"], "invalid")
         self.assertIn("duplicate_diagnostic_trial", result["reasons"])
+
+    def test_chain_decision_is_required_beyond_per_session_evidence(self):
+        folder = build_pair(self.root, 1, self.origin, experiment="009-2")
+        for decision in ("insufficient", "blind_spot", "sufficient"):
+            chain = {"decision": decision, "reason": "chain-fixture"}
+            with self.subTest(decision=decision), patch("chain_review.review_chain", return_value=chain) as review:
+                result = review_pair(folder, 1, experiment="009-2")
+                self.assertEqual(result["classification"], decision)
+                self.assertTrue(result["trials"]["reference"]["diagnosis"]["evidence_sufficient"])
+                self.assertEqual(result["trials"]["diagnosis"]["chain"], chain)
+                self.assertEqual(summarize([result])["decision"], decision)
+                review.assert_called_once()
+
+    def test_report_checks_actual_chain_capture_switch(self):
+        folder = build_pair(self.root, 1, self.origin, experiment="009-2")
+        capture = next(folder.glob("report/attempts/*/report/reference/mysql-commits.jsonl"))
+        records = capture.read_text().splitlines()
+        setup = json.loads(records[0])
+        setup["group_commit_chain"] = True
+        records[0] = json.dumps(setup)
+        capture.write_text("\n".join(records))
+        with patch("chain_review.review_chain", return_value={"decision": "sufficient", "reason": "chain-fixture"}):
+            result = review_pair(folder, 1, experiment="009-2")
+        self.assertEqual(result["classification"], "invalid")
+        self.assertIn("reference:group_commit_chain_capture_mismatch", result["reasons"])
+
+    def test_replay_retains_fixed_blind_spot_and_validates_experiment_id(self):
+        build_pair(self.root, 1, self.origin, experiment="009-2")
+        schedule = {"experiment": "009-2", "max_pairs": 3, "pairs": [{"pair": n} for n in (1, 2, 3)]}
+        job = {"experiment": "009-2", "max_pairs": 3, "started_pairs": 1, "status": "stopped",
+               "stop_reason": "instrumentation_blind_spot", "pairs": [{"pair": 1, "started_at": 1}]}
+        write(self.root / "schedule.json", schedule)
+        write(self.root / "pairs.json", job)
+        (self.root / "exit.status").write_text("1")
+        with patch("chain_review.review_chain", return_value={"decision": "blind_spot", "reason": "no_objects"}):
+            summary = replay(self.root)["summary"]
+        self.assertEqual(summary["decision"], "blind_spot")
+        self.assertIn("no_objects", summary["reasons"])
+        self.assertEqual(summary["review_errors"], [])
+        write(self.root / "pairs.json", {**job, "experiment": "009-1"})
+        with self.assertRaisesRegex(ValueError, "实验编号"):
+            replay(self.root)
 
     def test_cross_pair_plan_check_includes_insufficient_pairs(self):
         pairs = [review_pair(build_pair(self.root, n, self.origin + n * 400 * SECOND, reproduced=n == 2), n)

@@ -110,6 +110,31 @@ class BatchTests(unittest.TestCase):
         for pair in state["pairs"]:
             self.assertEqual(json.loads((self.root / pair["review"]).read_text())["classification"], "insufficient")
 
+    def test_0092_prepares_one_changed_observation_and_has_an_independent_budget(self):
+        runner.save(self.root / "previous" / "pairs.json", {"experiment": "009-1", "started_pairs": 1})
+        runner.check_prior_runs(self.root, "009-2")
+        preview = self.root / "preview"
+        runner.main(["--experiment", "009-2", "--prepare", str(preview)])
+        schedule = json.loads((preview / "schedule.json").read_text())
+        self.assertEqual((schedule["experiment"], schedule["max_pairs"]), ("009-2", 3))
+        for pair in schedule["pairs"]:
+            cfg = tomllib.loads((preview / pair["directory"] / "input.toml").read_text())
+            self.assertEqual(cfg["batch"]["sequence"], pair["order"])
+            reference, diagnosis = cfg["rounds"]
+            self.assertEqual(reference["observation"], {"probes": {"commit_details": True}})
+            self.assertEqual(diagnosis["observation"], {**reference["observation"], "group_commit_chain": True})
+        runner.save(self.root / "launched" / "pairs.json", {"experiment": "009-2", "started_pairs": 1})
+        with self.assertRaisesRegex(ValueError, "launched"):
+            runner.check_prior_runs(self.root, "009-2")
+
+    def test_0092_stops_at_fixed_blind_spot(self):
+        self.outcomes = ["insufficient", "blind_spot"]
+        self.assertEqual(runner.execute(self.root, self.review, self.summarize, "009-2"), 1)
+        state = self.state()
+        self.assertEqual((state["experiment"], state["started_pairs"]), ("009-2", 2))
+        self.assertEqual((state["status"], state["stop_reason"]), ("stopped", "instrumentation_blind_spot"))
+        self.assertFalse((self.root / "pair-03/report").exists())
+
     def test_new_job_cannot_reset_started_pair_budget(self):
         new_job = self.root / "second-job"
         old_receipt = self.root / "first-job" / "pairs.json"

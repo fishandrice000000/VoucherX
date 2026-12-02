@@ -131,7 +131,7 @@ HAVING JSON_TYPE(JSON_EXTRACT(payload,'$.op'))='STRING';
 """
 
 
-def event_query(previous, current, grant_sql=False):
+def event_query(previous, current, grant_sql=False, chain=None):
     """在相邻时间标记间读取事件，保留历史表起点以识别覆盖。"""
     selections = [grant_statements(previous, current)] if grant_sql else []
     for kind, table in HISTORY.items():
@@ -144,10 +144,17 @@ def event_query(previous, current, grant_sql=False):
         }
         # 有历史但连接已关闭时仍保留线程号，由已归档映射补齐会话。
         operation = "e.OPERATION" if kind == "waits" else "NULL"
+        extra = ""
+        if chain:
+            extra = ",'os_tid',t.THREAD_OS_ID"
+            if kind == "waits":
+                filters["waits"] = (f"({filters['waits']} OR "
+                                    f"(e.TIMER_WAIT >= {WAIT_DETAIL_MIN_PS} AND {chain['EXACT_WAITS']}))")
+                extra += ",'object_instance',e.OBJECT_INSTANCE_BEGIN,'object_name',e.OBJECT_NAME"
         selections.append(f"""
 SELECT JSON_OBJECT('type','event','kind','{kind}','thread',e.THREAD_ID,'event',e.EVENT_ID,
   'name',e.EVENT_NAME,'session',t.PROCESSLIST_ID,'thread_name',t.NAME,'parent_type',e.NESTING_EVENT_TYPE,
-  'parent_event',e.NESTING_EVENT_ID,'start_ps',e.TIMER_START,'end_ps',e.TIMER_END,'operation',{operation})
+  'parent_event',e.NESTING_EVENT_ID,'start_ps',e.TIMER_START,'end_ps',e.TIMER_END,'operation',{operation}{extra})
 FROM performance_schema.{table} e LEFT JOIN performance_schema.threads t USING (THREAD_ID)
 WHERE e.TIMER_END > {previous} AND e.TIMER_END <= {current} AND ({filters[kind]})
   AND (t.PROCESSLIST_USER='voucherx' OR t.PROCESSLIST_USER IS NULL);
@@ -166,6 +173,12 @@ def collect(app, stop, ready):
             def write(row):
                 output.write(json.dumps(row, separators=(",", ":")) + "\n")
 
+            chain = getattr(app, "group_commit_chain", None)
+            chain_rows = []
+            if chain:
+                # 在公共探针动态开启计时项前核对 mysqld 启动阶段注册的锁实例。
+                chain_rows = [json.loads(line) for line in client.query(chain["SETUP_SQL"])]
+                chain["validate_setup"](chain_rows)
             setup = SETUP
             if app.sql_probe:
                 setup += """UPDATE performance_schema.setup_instruments SET ENABLED='YES', TIMED='YES'
@@ -190,7 +203,8 @@ def collect(app, stop, ready):
                                and row["enabled"] == "YES" for row in rows)):
                 raise RuntimeError("MySQL 提交事件历史或计时未启用")
             write({"type": "setup", "grant_sql": app.sql_probe, "run": app.work.parent.parent.name,
-                   "round": app.work.name, "rows": rows, "interval_s": INTERVAL_S,
+                   "round": app.work.name, "rows": rows + chain_rows, "interval_s": INTERVAL_S,
+                   **({"group_commit_chain": True} if chain else {}),
                    "wait_detail_min_ps": WAIT_DETAIL_MIN_PS})
             previous = calibrate(client, 0)
             write({"type": "calibration", **previous})
@@ -205,7 +219,8 @@ def collect(app, stop, ready):
                 if current["end_ps"] <= previous["end_ps"]:
                     raise RuntimeError("MySQL 事件计时未向前推进")
                 write({"type": "calibration", **current})
-                batch = [json.loads(line) for line in client.query(event_query(previous["end_ps"], current["end_ps"], app.sql_probe))]
+                sql = event_query(previous["end_ps"], current["end_ps"], app.sql_probe, chain)
+                batch = [json.loads(line) for line in client.query(sql)]
                 write({"type": "batch", "from_ps": previous["end_ps"], "to_ps": current["end_ps"],
                        "started_ns": started, "finished_ns": time.time_ns(), "rows": batch})
                 previous = current

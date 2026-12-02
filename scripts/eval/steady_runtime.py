@@ -208,6 +208,9 @@ def configure_runtime(options, runner):
     capacity, diagnostic, _ = loaded
     base_services = runner.Services
     base_application = diagnostic["DiagnosticApplication"]
+    selected = next(iter(options.rounds.values())).options
+    chain = (run_path(str(EVAL / "009-commit-latency/chain_mysql.py"))
+             if selected.observation.get("group_commit_chain") else None)
 
     class MeasuredServices(base_services):
         """为本试次设置显式 MySQL 观测容量。"""
@@ -216,6 +219,8 @@ def configure_runtime(options, runner):
             if role == "mysql":
                 args += tuple(f"--performance-schema-{key.replace('_', '-')}={value}"
                               for key, value in options.mysql.items())
+                if chain:
+                    args += chain["startup_args"]()
             return super().container(role, *args, environment=environment)
 
     class MeasuredApplication(base_application):
@@ -227,6 +232,7 @@ def configure_runtime(options, runner):
             self.grant_probe = probes["grant"]
             self.pool_probe = probes["pool_leases"]
             self.commit_probe = probes["commit_details"]
+            self.group_commit_chain = chain
             self.sql_probe = probes["sql_details"]
             self.lease_experiment = self.pool_probe
             self.jvm_pauses = probes["jvm_pauses"]
@@ -294,7 +300,6 @@ def configure_runtime(options, runner):
     runner.run_load = diagnostic["observed_load"]
     runner.sample_admission = capacity.observe.observe
     runner.run_capacity = schedule
-    selected = next(iter(options.rounds.values())).options
     runner.write_json(options.out.parent / "measurement.json", {
         **selected.measurement, "half_claim_rate_seconds": selected.measurement["warmup_low_rate_seconds"],
         "steady_policy_version": capacity.observe.STEADY_POLICY_VERSION,

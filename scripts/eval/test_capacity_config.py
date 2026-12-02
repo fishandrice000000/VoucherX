@@ -130,6 +130,14 @@ class CapacityConfigurationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "commit_pairing_scope"):
             self.parse(self.document)
 
+    def test_group_commit_chain_requires_boolean_and_commit_details(self):
+        self.document["observation"]["group_commit_chain"] = "true"
+        with self.assertRaisesRegex(ValueError, "group_commit_chain 须为布尔"):
+            self.parse()
+        self.document["observation"]["group_commit_chain"] = True
+        with self.assertRaisesRegex(ValueError, "group_commit_chain 需要 commit_details"):
+            self.parse()
+
     def test_cpu_collector_masks_and_target_bounds(self):
         with (patch("experiment.os.sched_getaffinity", return_value=set(range(12))),
               patch("experiment.shutil.which", return_value="/usr/bin/taskset")):

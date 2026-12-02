@@ -138,6 +138,29 @@ class CapacityConfigurationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "group_commit_chain 需要 commit_details"):
             self.parse()
 
+    def test_redo_lsn_requires_chain_and_boolean(self):
+        self.document["observation"]["redo_lsn"] = 1
+        with self.assertRaisesRegex(ValueError, "redo_lsn 须为布尔"):
+            self.parse()
+        self.document["observation"]["redo_lsn"] = True
+        with self.assertRaisesRegex(ValueError, "redo_lsn 需要 group_commit_chain"):
+            self.parse()
+
+    def test_group_commit_window_checks_integer_dependency_and_steady_length(self):
+        keys = self.document["observation"]
+        for invalid in (False, 0.5, -1):
+            keys["group_commit_window_start_s"] = invalid
+            with self.assertRaisesRegex(ValueError, "group_commit_window_start_s 须为非负整数"):
+                self.parse()
+        keys["group_commit_window_start_s"] = 0
+        with self.assertRaisesRegex(ValueError, "group_commit_window_start_s 需要 group_commit_chain"):
+            self.parse()
+        keys["group_commit_window_start_s"] = 124
+        keys["group_commit_chain"] = True
+        with patch("config.probe_settings", return_value={"commit_details": True}):
+            with self.assertRaisesRegex(ValueError, "覆盖第 154 秒"):
+                self.parse()
+
     def test_cpu_collector_masks_and_target_bounds(self):
         with (patch("experiment.os.sched_getaffinity", return_value=set(range(12))),
               patch("experiment.shutil.which", return_value="/usr/bin/taskset")):

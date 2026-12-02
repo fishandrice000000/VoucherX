@@ -199,7 +199,7 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
             set_value("tracing_on", "0")
             clocks.append(bracket())
             if watcher:
-                # 覆盖两端的取证保护时间，归档的固定事件搜索边界仍是稳态第 115–145 秒。
+                # 监听覆盖两端的保护时间，事件搜索只使用本对预先冻结的 30 秒。
                 until = time.monotonic_ns() + int(guard_s * 1e9)
                 while time.monotonic_ns() < until:
                     watcher.poll()
@@ -261,7 +261,8 @@ def capture(folder, pid, anchor, start, duration, fixture=False):
         with (folder / f"mysql-redo-{kind}.jsonl").open("x") as stream:
             for row in rows:
                 stream.write(json.dumps(row, separators=(",", ":")) + "\n")
-    meta.update(run=folder.parent.parent.name, round=folder.name, steady_start_ns=anchor)
+    meta.update(run=folder.parent.parent.name, round=folder.name, steady_start_ns=anchor,
+                scheduled_start_epoch_ns=start, scheduled_duration_s=duration)
     (folder / "mysql-chain-os.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n")
 
 
@@ -277,7 +278,7 @@ def collect(app, stop):
                 stop.wait(0.1)
         else:
             raise RuntimeError("负载结束前未得到稳态锚点")
-        start = anchor + 115_000_000_000
+        start = anchor + getattr(app, "group_commit_window_start_s", 115) * 10**9
         if stop.wait(max(0, (start - time.time_ns()) / 1e9 - 5)):
             raise RuntimeError("负载在内核采集窗口前终止")
         pid = int(app.services.docker("inspect", "-f", "{{.State.Pid}}", app.services.name("mysql")).stdout)

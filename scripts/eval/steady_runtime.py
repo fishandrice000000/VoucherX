@@ -233,10 +233,14 @@ def configure_runtime(options, runner):
             self.pool_probe = probes["pool_leases"]
             self.commit_probe = probes["commit_details"]
             self.group_commit_chain = chain
+            self.group_commit_window_start_s = settings.observation.get("group_commit_window_start_s", 115)
             self.sql_probe = probes["sql_details"]
             self.lease_experiment = self.pool_probe
             self.jvm_pauses = probes["jvm_pauses"]
             self.warmup = settings.measurement["warmup_seconds"]
+            if settings.observation.get("redo_lsn"):
+                observer = run_path(str(EVAL / "009-commit-latency/redo_lsn.py"))["RedoLsnObserver"]
+                self.redo_lsn = observer(work, self.warmup, self.group_commit_window_start_s)
             self.driver_gc_disabled = settings.observation.get("driver_gc_disabled", True)
             self.application_interval_seconds = settings.observation.get("application_interval_ms", 250) / 1000
             self.lock_interval_seconds = settings.observation.get("lock_interval_ms", 1000) / 1000

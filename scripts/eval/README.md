@@ -15,6 +15,7 @@
 | [007 场景基线](../../eval/007-scenario-baselines/README.md) | 五类场景目录、175 既有基线与四个待探索候选 |
 | [009-1 目标窗提交诊断](../../eval/009-commit-latency/009-1.md) | 逐对配对 JDBC 与 MySQL 提交，证据充足即止，最多三对 |
 | [009-2 组提交探针](../../eval/009-commit-latency/chain_mysql.py) | 通过 `observation.group_commit_chain` 采集组提交等待、持锁会话与线程号，配置见[使用说明](usage.md) |
+| [009-3 redo 水位采集](../../eval/009-commit-latency/redo_lsn.py) | 通过 `observation.redo_lsn` 在已配置的组提交窗口跟踪 checkpoint、当前 LSN 和活跃文件边界 |
 | [容量指标手册](../../eval/metrics.md) | 计量有效性、业务验收和资源指标口径 |
 
 下面保留原有 SPEC 06 场景和不含 `[measurement]` 的容量配置说明。新稳态实验的完整操作以[使用说明](usage.md)为准。

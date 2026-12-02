@@ -1,4 +1,4 @@
-"""009-3 只改变预热低速段。核对单对额度、上游证据、两种预测与干预方向。"""
+"""以模拟试次核对 009-3 交叉顺序、固定输入、回收时间、续段配额及父链回放。"""
 
 from copy import deepcopy
 from pathlib import Path
@@ -87,6 +87,104 @@ class WarmupTest(unittest.TestCase):
         b["common_sha256"] = "changed"
         with self.assertRaisesRegex(ValueError, "除预热"):
             warmup.comparison({"half": a, "quarter": b}, sent, source)
+
+    def test_reverse_order_uses_quarter_sends_and_all_stages_share_one_budget(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "upstream").mkdir()
+            run = warmup.RUN
+            source = {"resumptions": [], "started_pairs": 2, "fingerprints": [["file"]],
+                      "reference_settings": {"hash": "common"}}
+            launches = []
+            gaps = set()
+
+            def batch(pair):
+                cfg = tomllib.loads((pair / "input.toml").read_text())
+                order = cfg["batch"]["sequence"]
+                launches.append(order)
+                rows = []
+                for i, arm in enumerate(order, 1):
+                    path = f"attempts/{i:03d}-{arm}"
+                    (pair / "report" / path).mkdir(parents=True)
+                    rows.append({"template": arm, "retry": 0, "directory": path})
+                run["save"](pair / "report/batch-summary.json", {"status": "completed", "stop_reason": None, "attempts": rows})
+                (pair / "exit.status").write_text("0")
+                return 0
+
+            def examine(pair, row, n):
+                name = row["template"]
+                sec = 130 if name == "half" else 140
+                test = {"reference_settings": source["reference_settings"], "common_sha256": "shared",
+                        "logical_sha256": name, "chain": {"decision": "sufficient"},
+                        "warmup_actual_claims": 1100 if name == "half" else 1000,
+                        "fingerprints": [] if n in gaps else [["file"]], "diagnosis_evidence_sufficient": True,
+                        "window": {"steady_start_ns": n, "target": {"cluster_start_ns": n + sec * 10**9,
+                                                                   "cumulative_sent": 100}},
+                        "redo_recycling_event": {"decision": "measured", "first_rename_steady_s": [sec, sec+.01],
+                                                 "cumulative_actual_claims": [100, 100]}}
+                start = 30 if name == "half" else 41
+                return test, [start + i for i in range(160)]
+
+            def finish_stage(name, previous=None, reason=None):
+                out = root / name
+                code = warmup.execute(out, "upstream" if not previous else None, previous, reason)
+                (out / "exit.status").write_text(str(code))
+                self.assertEqual(code, 0)
+                return out
+
+            with patch.object(warmup, "prerequisite", return_value=source), patch.object(warmup, "examine", side_effect=examine), \
+                    patch.object(warmup.time, "sleep"), patch.dict(run, run_batch=batch):
+                first = finish_stage("first")
+                # 首对既有归档在最初的单对配额下完成，不能改动它再续测。
+                schedule = warmup.read(first / "schedule.json")
+                schedule["max_pairs"] = 1
+                for key in ("order", "max_trials"):
+                    del schedule[key]
+                run["save"](first / "schedule.json", schedule)
+                state = warmup.read(first / "pairs.json")
+                state["max_pairs"] = 1
+                for key in ("max_trials", "started_trials", "reserved_trials"):
+                    del state[key]
+                run["save"](first / "pairs.json", state)
+                original = (first / "pairs.json").read_bytes()
+                second = finish_stage("second", "first")
+                indexed = warmup.read_series(second, source)
+                self.assertEqual(indexed["summary"]["started_trials"], 4)
+                self.assertEqual(indexed["summary"]["signals"]["business"]["by_pair"], ["supports_cumulative_count"]*2)
+                self.assertEqual(indexed["summary"]["signals"]["redo_recycling"]["by_pair"], ["supports_cumulative_count"]*2)
+                self.assertEqual(indexed["pairs"][0]["source_directory"], "parents/first/pair-01")
+                self.assertEqual(launches, [["half", "quarter"], ["quarter", "half"]])
+                with self.assertRaisesRegex(ValueError, "缺口"):
+                    warmup.execute(root / "third", previous_job="second", third_reason="仅投票")
+                with self.assertRaisesRegex(ValueError, "second"):
+                    warmup.execute(root / "fork", previous_job="first")
+                self.assertEqual((first / "pairs.json").read_bytes(), original)
+                self.assertEqual(len(launches), 2)
+                # 模拟真实第二对存在业务证据缺口，原始独立回收时间仍完整。
+                gaps.add(2)
+                changed = warmup.analyze(second, source, 2)
+                run["save"](second / "review.json", changed)
+                state = warmup.read(second / "pairs.json")
+                state["decision"] = "inconclusive"
+                run["save"](second / "pairs.json", state)
+                with self.assertRaisesRegex(ValueError, "具体证据"):
+                    warmup.execute(root / "third", previous_job="second")
+                third = finish_stage("third", "second", "补核另一独立窗口缺失的同类业务等待")
+                self.assertEqual(warmup.read_series(third, source)["summary"]["started_trials"], 6)
+                self.assertEqual(launches[-1], ["half", "quarter"])
+                with self.assertRaisesRegex(ValueError, "六轮已用完"):
+                    warmup.execute(root / "fourth", previous_job="third")
+                self.assertEqual(len(launches), 3)
+
+    def test_conflicting_or_neither_prediction_with_complete_measurements_is_not_another_trial(self):
+        complete = {"half": {"decision": "measured"}, "quarter": {"decision": "measured"}}
+        results = [{"pair_number": n, "comparison": {"decision": choice, "count_prediction_interval_s": [130, 131]},
+                    "independent_redo_recycling_comparison": {**complete, "decision": "inconclusive"}}
+                   for n, choice in enumerate(("supports_elapsed_time", "supports_cumulative_count"), 1)]
+        summary = warmup.series_summary(results)
+        self.assertTrue(summary["signals"]["business"]["conflict"])
+        self.assertFalse(summary["third_pair_available"])
+        self.assertEqual(summary["measurement_gaps"], [])
 
     def test_any_started_attempt_prevents_another_allocation(self):
         with TemporaryDirectory() as directory:

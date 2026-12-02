@@ -72,6 +72,11 @@ def read_current(work, window, instance, start, end):
             setup.get('instance'), setup.get('active_only')) != (
             'setup', window['run_id'], window['round'], window['probe_anchor_ns'], instance, True):
         raise ValueError('current 回执与目标试次或 MySQL 实例不符')
+    config = work / 'app-config.json'
+    if config.is_file():
+        from_s = json.loads(config.read_bytes()).get('observation', {}).get('group_commit_window_start_s', 115)
+        if (setup.get('from_s'), setup.get('to_s')) != (from_s, from_s + 30):
+            raise ValueError('current 采集窗口与本轮配置不符')
     snapshots = []
     last = setup
     count = 0

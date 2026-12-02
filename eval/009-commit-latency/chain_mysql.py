@@ -103,15 +103,17 @@ def collect_current(app, stop, client_factory):
     with path.open("w", buffering=1) as stream:
         try:
             anchor = steady_anchor(app, stop)
-            start = anchor + FROM_S * 10**9
-            end = anchor + TO_S * 10**9
+            from_s = getattr(app, "group_commit_window_start_s", FROM_S)
+            to_s = from_s + (TO_S - FROM_S)
+            start = anchor + from_s * 10**9
+            end = anchor + to_s * 10**9
             with (app.work / "mysql-chain-current-client.log").open("wb") as errors, client_factory(app.services, errors) as client:
                 identity = client.query("SELECT @@server_uuid;")
                 if len(identity) != 1:
                     raise ValueError("组提交短窗无法识别 MySQL 实例")
                 write(stream, {"type": "setup", "run": app.work.parent.parent.name, "round": app.work.name,
-                               "instance": identity[0].decode(), "steady_start_ns": anchor, "from_s": FROM_S,
-                               "to_s": TO_S, "interval_ms": INTERVAL_MS, "active_only": True})
+                               "instance": identity[0].decode(), "steady_start_ns": anchor, "from_s": from_s,
+                               "to_s": to_s, "interval_ms": INTERVAL_MS, "active_only": True})
                 if stop.wait(max(0, (start - time.time_ns()) / 1e9)):
                     raise RuntimeError("试次在组提交短窗前退出")
                 samples = 0

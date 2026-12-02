@@ -227,11 +227,14 @@ def collect(app, stop, ready):
                    "wait_detail_min_ps": WAIT_DETAIL_MIN_PS})
             previous = calibrate(client, 0, chain)
             write({"type": "calibration", **previous})
+            redo_lsn = getattr(app, "redo_lsn", None)
+            if redo_lsn:
+                redo_lsn.start(client, metadata)
             ready.set()
             index = 0
             done = False
             while not done:
-                done = stop.wait(INTERVAL_S)
+                done = (redo_lsn.wait_for_history(client, stop, INTERVAL_S) if redo_lsn else stop.wait(INTERVAL_S))
                 index += 1
                 started = time.time_ns()
                 current = calibrate(client, index, chain)
@@ -245,6 +248,8 @@ def collect(app, stop, ready):
                        **({"wait_from_ps": wait_bounds[0], "wait_to_ps": wait_bounds[1]} if chain else {}),
                        "started_ns": started, "finished_ns": time.time_ns(), "rows": batch})
                 previous = current
+            if redo_lsn:
+                redo_lsn.finish()
             write({"type": "complete"})
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         with (app.work / "mysql-commits.jsonl").open("a") as output:

@@ -1,4 +1,4 @@
-"""独立于 JDBC 目标窗，在预登记的稳态第 115–145 秒查找唯一一批真实 redo 文件回收。"""
+"""独立于 JDBC 目标窗，在每对预登记的 30 秒内查找唯一一批真实 redo 文件回收。"""
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -121,9 +121,10 @@ def unique_batch(events, left, right):
     return candidates[0]
 
 
-def measure(work, window, sent):
+def measure(work, window, sent, *, from_s=FROM_S):
     """独立数据库事件只读取目录观测、校准、业务锚点和实发序列。"""
-    result = {"decision": "unresolved", "search_steady_s": [FROM_S, TO_S], "minimum_distinct_inodes": 2,
+    to_s = from_s + TO_S - FROM_S
+    result = {"decision": "unresolved", "search_steady_s": [from_s, to_s], "minimum_distinct_inodes": 2,
               "maximum_batch_span_ns": BATCH_NS}
     try:
         meta = json.loads((work / "mysql-chain-os.json").read_bytes())
@@ -132,9 +133,12 @@ def measure(work, window, sent):
             raise ValueError("采集身份与稳态锚点不符")
         low, high = clock_offset(meta)
         anchor = meta["steady_start_ns"]
+        if "scheduled_start_epoch_ns" in meta or from_s != FROM_S:
+            if (meta.get("scheduled_start_epoch_ns"), meta.get("scheduled_duration_s")) != (anchor + from_s * NS, to_s - from_s):
+                raise ValueError("内核采集计划与本对预登记的窗口不符")
         # max/min 给出在所有偏移下都在固定窗内的区间；更宽外包络用于覆盖与截断检查。
-        outer = [anchor + FROM_S * NS - high, anchor + TO_S * NS - low]
-        inner = [anchor + FROM_S * NS - low, anchor + TO_S * NS - high]
+        outer = [anchor + from_s * NS - high, anchor + to_s * NS - low]
+        inner = [anchor + from_s * NS - low, anchor + to_s * NS - high]
         status = load_sidecars(work, meta)
         watch = meta.get("rename_observer")
         path = work / "mysql-redo-renames.jsonl"

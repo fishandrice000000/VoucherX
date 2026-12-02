@@ -1,4 +1,4 @@
-"""009-3 预热实发量对照。009-2 在两对以内取得证据后，可另起一次 A/B，无重试。"""
+"""009-3 预热实发量对照。009-2 在两对以内取得证据后，每次实测只启动一对，总计最多三对六轮，无重试。"""
 
 import argparse
 from bisect import bisect_left
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 from runpy import run_path
+import shutil
 import signal
 import time
 import tomllib
@@ -23,23 +24,33 @@ HERE = Path(__file__).resolve().parent
 RUN = run_path(str(HERE / "run.py"))
 ARMS = {"half": .5, "quarter": .25}
 TOLERANCE_S = 3
-PAIR_DIR = "pair-01"
+ORDERS = (("half", "quarter"), ("quarter", "half"), ("half", "quarter"))
 
 
-def prepare(out):
-    if any((out / name).exists() for name in ("schedule.json", "pairs.json", PAIR_DIR)):
+def pair_dir(number):
+    if number not in (1, 2, 3):
+        raise ValueError("009-3 最多三对六轮")
+    return f"pair-{number:02d}"
+
+
+def prepare(out, number=1):
+    directory = pair_dir(number)
+    if any((out / name).exists() for name in ("schedule.json", "pairs.json", "parents")) or list(out.glob("pair-*")):
         raise FileExistsError(f"009-3 目录已使用 {out}")
     source = tomllib.loads(RUN["BASELINE"].read_text())
     source["app"][RUN["CONCURRENCY"]] = 18
     source["observation"].update(commit_pairing_scope="target_window", group_commit_chain=True)
     source["observation"]["probes"]["commit_details"] = True
-    source["batch"].update(sequence=list(ARMS), repeat=1, retry_invalid_per_round=0, retry_invalid_total=0)
+    if number > 1:
+        source["observation"].update(redo_lsn=True, group_commit_window_start_s=124)
+    source["batch"].update(sequence=list(ORDERS[number - 1]), repeat=1, retry_invalid_per_round=0, retry_invalid_total=0)
     source["rounds"] = [{"name": arm, "measurement": {"warmup_claim_rate_ratio": ratio}} for arm, ratio in ARMS.items()]
-    folder = out / PAIR_DIR
+    folder = out / directory
     folder.mkdir(parents=True)
     path = folder / "input.toml"
     path.write_text(RUN["ARCHIVE"]["toml_text"](source))
-    schedule = {"experiment": "009-3", "max_pairs": 1, "pair": PAIR_DIR, "arms": ARMS,
+    schedule = {"experiment": "009-3", "max_pairs": 3, "max_trials": 6, "pair": directory,
+                "order": list(ORDERS[number - 1]), "arms": ARMS,
                 "input_sha256": RUN["digest"](path), "window_tolerance_s": TOLERANCE_S}
     RUN["save"](out / "schedule.json", schedule)
     return schedule
@@ -152,10 +163,10 @@ def prerequisite(archive):
                                    ("logical_sha256", "common_configuration_sha256", "jar_sha256", "agent_sha256")}}
 
 
-def examine(archive, row):
+def examine(pair, row, number):
     """从实际输入、进程、容器和逐次原始回执核对该组，再独立定位其终态慢窗。"""
     name = row["template"]
-    trial = archive / PAIR_DIR / "report" / row["directory"]
+    trial = pair / "report" / row["directory"]
     work = trial / "report" / name
     env = read(work.parent / "environment.json")
     plan = read(trial / "input-plan.json")
@@ -163,12 +174,20 @@ def examine(archive, row):
     app = read(work / "app-config.json")
     with (work / "mysql-commits.jsonl").open() as stream:
         setup = json.loads(stream.readline())
+    with (work / "mysql-chain-current.jsonl").open() as stream:
+        current_setup = json.loads(stream.readline())
+    from_s = plan["observation"].get("group_commit_window_start_s", 115)
+    if (from_s != (115 if number == 1 else 124) or (current_setup.get("type"), current_setup.get("round"),
+            current_setup.get("from_s"), current_setup.get("to_s"), current_setup.get("interval_ms"))
+            != ("setup", name, from_s, from_s + 30, 25)):
+        raise ValueError(f"{name} 生效的组提交观测窗口或密度与冻结值不符")
     measure, load = plan["measurement"], plan["load"]
     fields = (load["claim_rate"], load["redemption_rate"], measure["warmup_seconds"], measure["warmup_low_rate_seconds"],
               measure["steady_seconds"], measure["warmup_claim_rate_ratio"], summary["consumer"])
     if (fields != (175, 10, 90, 45, 180, ARMS[name], 18) or summary["round"] != name
             or summary["measurement"] != measure or summary["invalid"] or summary["failures"]
             or setup.get("group_commit_chain") is not True or setup.get("wait_clock") != "sleep_condition"
+            or plan["observation"].get("redo_lsn", False) is not (number > 1)
             or plan["observation"].get("group_commit_chain") is not True or plan["probes"]["commit_details"] is not True
             or plan["probes"] != summary["probes"] or env["rounds"][name] != plan
             or any(app.get(k) != v for k, v in plan.items())
@@ -185,7 +204,7 @@ def examine(archive, row):
     if masks != {**dict.fromkeys(("app", "redis", "mysql", "namesrv", "broker"), "4-7"),
                   "driver": "8-9", "collector": "10-11"}:
         raise ValueError(f"{name} 的实际 CPU 掩码不符")
-    reference = {**plan, "observation": {k: v for k, v in plan["observation"].items() if k != "group_commit_chain"}}
+    reference = {**plan, "observation": {k: v for k, v in plan["observation"].items() if k not in ("group_commit_chain", "redo_lsn", "group_commit_window_start_s")}}
     reference_settings = {"common_configuration_sha256": config_digest(reference), "logical_sha256": plan["logical_sha256"],
                           "jar_sha256": env["jar_sha256"], "agent_sha256": env["agent_sha256"]}
     common = deepcopy(plan)
@@ -196,7 +215,12 @@ def examine(archive, row):
     chain = review_chain(work, window, diag)
     sent = sorted(float(r["start_s"]) - measure["warmup_seconds"] for r in read(work / "responses.json")
                   if r["kind"] == "claim" and r["sent"])
-    return ({"redo_recycling_event": redo_timing.measure(work, window, sent),
+    auxiliary = {}
+    if number > 1:
+        from redo_lsn import review as review_lsn
+        auxiliary["redo_lsn"] = review_lsn(work, window["run_id"], name, window["lease_steady_start_ns"])
+    return ({**auxiliary, "redo_recycling_event": redo_timing.measure(work, window, sent, from_s=from_s),
+             "observed_group_commit_window_s": [from_s, from_s + 30],
              "reference_settings": reference_settings, "common_sha256": config_digest(common), "logical_sha256": plan["logical_sha256"],
              "warmup_actual_claims": bisect_left(sent, 0), "window": window, "chain": chain,
              "diagnosis_evidence_sufficient": diag["evidence_sufficient"],
@@ -245,28 +269,147 @@ def comparison(arms, quarter_sent, source):
                        "仅一项预测吻合" if count_ok != time_ok else "两项预测均吻合或均偏离")}
 
 
-def analyze(out, source):
+def checked_input(out, number):
+    """检查本段自身的冻结顺序与探针，并返回排除两项已批准差异后的完整 TOML。"""
+    directory = pair_dir(number)
+    order = list(ORDERS[number - 1])
     schedule = read(out / "schedule.json")
-    if (schedule["experiment"] != "009-3" or schedule["max_pairs"] != 1
-            or RUN["digest"](out / PAIR_DIR / "input.toml") != schedule["input_sha256"]):
+    input_file = out / directory / "input.toml"
+    legacy = number == 1 and schedule.get("max_pairs") == 1
+    if (schedule.get("experiment") != "009-3" or schedule.get("pair") != directory or schedule.get("arms") != ARMS
+            or schedule.get("window_tolerance_s") != TOLERANCE_S or RUN["digest"](input_file) != schedule["input_sha256"]
+            or not legacy and (schedule.get("max_pairs"), schedule.get("max_trials"), schedule.get("order")) != (3, 6, order)):
         raise ValueError("009-3 的冻结配置与调度表不符")
-    pair = out / PAIR_DIR
+    cfg = tomllib.loads(input_file.read_text())
+    batch = cfg["batch"]
+    if (batch.pop("sequence") != order or batch["repeat"] != 1 or batch["retry_invalid_total"] != 0
+            or batch["retry_invalid_per_round"] != 0 or batch["cooldown_seconds"] != 60
+            or cfg["observation"].pop("redo_lsn", False) is not (number > 1)
+            or cfg["observation"].pop("group_commit_window_start_s", 115) != (115 if number == 1 else 124)):
+        raise ValueError("顺序、静置间隔、重试额度或两臂的公共观测配置不符")
+    return cfg
+
+
+def analyze(out, source, number=1):
+    pair = out / pair_dir(number)
+    canonical = config_digest(checked_input(out, number))
     batch = read(pair / "report/batch-summary.json")
     rows = batch["attempts"]
+    directories = [r["directory"] for r in rows]
+    actual = sorted(str(p.relative_to(pair / "report")) for p in (pair / "report/attempts").iterdir() if p.is_dir())
     if (int((pair / "exit.status").read_text()) or batch["status"] != "completed" or batch["stop_reason"]
-            or [row["template"] for row in rows] != list(ARMS) or any(row["retry"] for row in rows)):
-        raise ValueError("009-3 未按冻结顺序完成一次双试次对照")
-    arms = {}
+            or [r["template"] for r in rows] != list(ORDERS[number - 1]) or any(r["retry"] for r in rows)
+            or len(set(directories)) != 2 or sorted(directories) != actual):
+        raise ValueError("009-3 未按冻结顺序完成一次双试次对照，或存在额外试次")
+    arms, sent = {}, {}
     for row in rows:
-        arms[row["template"]], sent = examine(out, row)
-    primary = comparison(arms, sent, source)
+        arm = row["template"]
+        arms[arm], sent[arm] = examine(pair, row, number)
+    primary = comparison(arms, sent["quarter"], source)
     secondary = redo_timing.compare(arms["half"]["redo_recycling_event"], arms["quarter"]["redo_recycling_event"],
-                                    sent, TOLERANCE_S)
-    return {"experiment": "009-3", "source": source, "comparison": primary,
+                                    sent["quarter"], TOLERANCE_S)
+    return {"experiment": "009-3", "pair_number": number, "order": list(ORDERS[number - 1]),
+            "common_input_sha256": canonical, "source": source, "comparison": primary,
             "independent_redo_recycling_comparison": secondary, "arms": arms}
 
 
-def execute(out, job):
+def series_summary(reviews):
+    """保留每一对的两个独立判读和完整反例。第三对只可能填补已有的测量缺口。"""
+    signals = {"business": "comparison", "redo_recycling": "independent_redo_recycling_comparison"}
+    consistent = {"supports_elapsed_time", "supports_cumulative_count"}
+    conclusions, gaps = {}, []
+    for name, field in signals.items():
+        outcomes = []
+        for r in reviews:
+            doc = r[field]
+            outcomes.append(doc["decision"])
+            if name == "business":
+                missing = "count_prediction_interval_s" not in doc
+                reason = doc.get("reason") or doc.get("reasons_by_arm")
+            else:
+                missing = any(doc[a]["decision"] != "measured" for a in ARMS)
+                reason = {a: doc[a].get("reason") for a in ARMS if doc[a]["decision"] != "measured"}
+            if missing:
+                gaps.append({"pair": r["pair_number"], "signal": name, "reason": reason})
+        conclusions[name] = {"by_pair": outcomes, "conflict": set(outcomes) >= consistent}
+    return {"started_pairs": len(reviews), "started_trials": 2 * len(reviews), "max_pairs": 3, "max_trials": 6,
+            "signals": conclusions, "measurement_gaps": gaps, "third_pair_available": len(reviews) == 2 and any(g["pair"] == 2 for g in gaps)}
+
+
+def stage_digest(out, number):
+    names = ("schedule.json", "pairs.json", "exit.status", "review.json",
+             f"{pair_dir(number)}/input.toml", f"{pair_dir(number)}/exit.status",
+             f"{pair_dir(number)}/report/batch-summary.json")
+    return config_digest({name: RUN["digest"](out / name) for name in names})
+
+
+def read_series(out, source, depth=0):
+    """依次从原始试次重算所有正式段；父段是上一任务的不可变本地快照。"""
+    if depth >= len(ORDERS):
+        raise ValueError("009-3 父任务链超出额度")
+    state = read(out / "pairs.json")
+    number = state["started_pairs"]
+    directory = pair_dir(number)
+    schedule = read(out / "schedule.json")
+    legacy = number == 1 and schedule.get("max_pairs") == 1
+    if (state.get("experiment") != "009-3" or state.get("prerequisite") != source or len(state["pairs"]) != 1
+            or state.get("max_pairs") != schedule.get("max_pairs")
+            or not legacy and (state.get("max_trials"), state.get("reserved_trials")) != (6, number * 2)
+            or [r["pair"] for r in state["pairs"] if "started_at" in r] != [number]):
+        raise ValueError("009-3 段回执中的来源或配对计数不符")
+    local = {p.name for p in out.glob("pair-*") if p.is_dir()}
+    if local != {directory}:
+        raise ValueError("段目录包含额外或缺失的配对")
+    reviews, history = [], []
+    if number == 1:
+        if state.get("resume_from") or (out / "parents").exists():
+            raise ValueError("首对不应继承其他配对")
+    else:
+        link = state["resume_from"]
+        parent = parent_directory(out / "parents", link["job"])
+        if set((out / "parents").iterdir()) != {parent}:
+            raise ValueError("父任务快照数量不符")
+        earlier = read_series(parent, source, depth + 1)
+        if (len(earlier["pairs"]) != number - 1 or link["after_pair"] != number - 1
+                or link["parent_sha256"] != stage_digest(parent, number - 1)
+                or state.get("source_job") != read(parent / "pairs.json")["source_job"]
+                or number == 3 and not (earlier["summary"]["third_pair_available"]
+                                        and isinstance(state.get("third_pair_reason"), str) and state["third_pair_reason"].strip())):
+            raise ValueError("子任务与上游真实收据、编号或第三对准入依据不一致")
+        reviews = earlier["pairs"]
+        for previous in reviews:
+            previous["source_directory"] = str(parent.relative_to(out) / previous["source_directory"])
+        history = [*earlier["lineage"], link]
+        if len({r["job"] for r in history}) != len(history):
+            raise ValueError("重复父任务")
+    result = analyze(out, source, number)
+    frozen = read(out / "review.json")
+    decision = result["comparison"]["decision"]
+    blind = decision == "instrumentation_blind_spot"
+    if (state["status"] != ("stopped" if blind else "completed") or int((out / "exit.status").read_text()) != int(blind)
+            or decision != state.get("decision") or frozen["comparison"]["decision"] != decision
+            or frozen["independent_redo_recycling_comparison"]["decision"] != result["independent_redo_recycling_comparison"]["decision"]
+            or state.get("started_trials", number * 2) != number * 2):
+        raise ValueError("009-3 原始退出、实际试次数或独立重算的两项判读不一致")
+    if reviews and (result["common_input_sha256"] != reviews[0]["common_input_sha256"]
+                    or any(result["arms"][arm]["logical_sha256"] != reviews[0]["arms"][arm]["logical_sha256"] for arm in ARMS)):
+        raise ValueError("跨对冻结配置或同名试次的业务请求计划改变")
+    result["source_directory"] = directory
+    reviews.append(result)
+    return {"experiment": "009-3", "summary": series_summary(reviews), "lineage": history, "pairs": reviews}
+
+
+def execute(out, job=None, previous_job=None, third_reason=None):
+    prior = parent_directory(out.parent, previous_job) if previous_job else None
+    if prior:
+        if not (prior / "exit.status").is_file():
+            raise ValueError("上一正式任务尚未结束")
+        prior_state = read(prior / "pairs.json")
+        if prior_state["experiment"] != "009-3" or prior_state["started_pairs"] >= len(ORDERS):
+            raise ValueError("上一任务非 009-3 或三对六轮已用完")
+        if job is not None and job != prior_state["source_job"]:
+            raise ValueError("禁止更换上一段的 009-2 来源")
+        job = prior_state["source_job"]
     parent = parent_directory(out.parent, job)
     source = prerequisite(parent)
     ancestors = set()
@@ -276,26 +419,62 @@ def execute(out, job):
             raise ValueError(f"原始任务 {original.name} 与上游恢复链不一致")
         ancestors.add(original.name)
     RUN["check_prior_runs"](out.parent, "009-2", ancestors | {job})
-    RUN["check_prior_runs"](out.parent, "009-3")
-    prepare(out)
-    state = {"experiment": "009-3", "source_job": job, "prerequisite": source, "max_pairs": 1,
-             "started_pairs": 1, "pairs": [{"pair": 1, "started_at": time.time()}], "status": "running"}
+    number = 1
+    allowed = set()
+    link = None
+    previous = []
+    if prior:
+        history = read_series(prior, source)
+        previous = history["pairs"]
+        number = len(previous) + 1
+        allowed.add(prior.name)
+        for old in history["lineage"]:
+            original = parent_directory(out.parent, old["job"])
+            if stage_digest(original, old["after_pair"]) != old["parent_sha256"]:
+                raise ValueError("旧任务回执与上游快照不一致")
+            allowed.add(original.name)
+        if number == 3 and not (history["summary"]["third_pair_available"] and (third_reason or "").strip()):
+            raise ValueError("第三对需要可补足的实测缺口和本次能获得的具体证据，完整冲突不再补跑")
+        link = {"job": prior.name, "after_pair": number - 1, "parent_sha256": stage_digest(prior, number - 1)}
+    if number != 3 and third_reason is not None:
+        raise ValueError("第三对原因仅用于从第二对接续")
+    RUN["check_prior_runs"](out.parent, "009-3", allowed)
+    prepare(out, number)
+    if prior:
+        if checked_input(out, number) != checked_input(prior, number - 1):
+            raise ValueError("续测除交叉顺序及规定的公共 LSN、观测窗口外还有配置变化")
+        shutil.copytree(prior, out / "parents" / prior.name, copy_function=os.link, symlinks=True)
+        cooldown = 60 - (time.time() - prior_state["finished_at"])
+        if cooldown > 0:
+            time.sleep(cooldown)
+    state = {"experiment": "009-3", "source_job": job, "prerequisite": source, "max_pairs": 3, "max_trials": 6,
+             "started_pairs": number, "reserved_trials": number * 2, "pairs": [{"pair": number, "started_at": time.time()}],
+             "status": "running"}
+    if link:
+        state["resume_from"] = link
+    if number == 3:
+        state["third_pair_reason"] = third_reason.strip()
     RUN["save"](out / "pairs.json", state)
+    pair = out / pair_dir(number)
     try:
-        code = RUN["run_batch"](out / PAIR_DIR)
+        code = RUN["run_batch"](pair)
         if code:
             raise ValueError(f"通用批次退出码 {code}")
-        result = analyze(out, source)
+        result = analyze(out, source, number)
+        if previous and any(result["arms"][arm]["logical_sha256"] != previous[0]["arms"][arm]["logical_sha256"] for arm in ARMS):
+            raise ValueError("跨对业务请求计划摘要不符")
         RUN["save"](out / "review.json", result)
         decision = result["comparison"]["decision"]
         blind = decision == "instrumentation_blind_spot"
-        state.update(status="stopped" if blind else "completed", decision=decision)
+        state.update(status="stopped" if blind else "completed", decision=decision,
+                     aggregate=series_summary([*previous, result]))
         return 1 if blind else 0
     except BaseException as error:
         state.update(status="stopped", reason=str(error))
         raise
     finally:
-        state["finished_at"] = time.time()
+        state.update(started_trials=2 * (number - 1) + sum(p.is_dir() for p in (pair / "report/attempts").glob("*")),
+                     finished_at=time.time())
         RUN["save"](out / "pairs.json", state)
 
 
@@ -308,28 +487,26 @@ def main(argv=None):
     parser.add_argument("--source-job", help="WSL results 下已完成的 009-2 正式任务名")
     parser.add_argument("--source-archive", type=Path, help="独立回收的 009-2 原始档")
     parser.add_argument("--out", type=Path, help="保存重算报告")
+    parser.add_argument("--resume-from", help="上一对完整退出的 009-3 WSL 任务名")
+    parser.add_argument("--third-pair-reason", help="第三对要补足的具体测量缺口和预期信息")
+    parser.add_argument("--pair-number", choices=(1, 2, 3), type=int, help="仅用于离线预览该对冻结输入")
     args = parser.parse_args(argv)
+    if args.pair_number and not args.prepare or (args.resume_from or args.third_pair_reason) and not args.run:
+        parser.error("轮次选择仅供预览，正式接续只接受上一任务名及必要的第三对依据")
     if args.prepare:
-        prepare(args.prepare)
+        prepare(args.prepare, args.pair_number or 1)
     elif args.run:
-        if not args.source_job or not os.environ.get("VOUCHERX_RESULT_DIR"):
-            parser.error("实测需要 start-job.sh 和 --source-job")
-        return execute(Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(), args.source_job)
+        if not (args.source_job or args.resume_from) or not os.environ.get("VOUCHERX_RESULT_DIR"):
+            parser.error("实测需要 start-job.sh 和 --source-job 或 --resume-from")
+        return execute(Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(), args.source_job, args.resume_from, args.third_pair_reason)
     else:
         if not args.source_archive or not args.out:
             parser.error("回放需要 --source-archive 和 --out")
-        state = read(args.replay / "pairs.json")
-        source = prerequisite(args.source_archive)
-        blind = state.get("decision") == "instrumentation_blind_spot"
-        if (state["prerequisite"] != source or state["started_pairs"] != 1
-                or state["status"] != ("stopped" if blind else "completed")
-                or int((args.replay / "exit.status").read_text()) != int(blind)):
-            raise ValueError("009-3 的上游依据、额度或终态与回执不符")
-        result = analyze(args.replay, source)
-        if result["comparison"]["decision"] != state["decision"]:
-            raise ValueError("重算与原始比较结论不一致")
-        RUN["save"](args.out, result)
-        return int(blind)
+        result = read_series(args.replay, prerequisite(args.source_archive))
+        # 保留单对归档既有回放字段，汇总与逐段来源另外可读。
+        last = result["pairs"][-1]
+        RUN["save"](args.out, {**last, **result})
+        return int(last["comparison"]["decision"] == "instrumentation_blind_spot")
     return 0
 
 

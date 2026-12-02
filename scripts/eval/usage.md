@@ -415,7 +415,9 @@ bsp_schedule_delay_ms = 200
 | `lock_interval_ms` | 1000 | MySQL 锁和等待计数采样间隔，正整数毫秒 |
 | `broker_interval_ms` | 1000 | Broker 位点采样目标间隔，正整数毫秒 |
 | `commit_pairing_scope` | `whole_round` | 开启提交明细时，默认核对整轮所有预期写类均有配对。`target_window` 保留整轮缺失写类的回执，由批次工具判断目标窗内的配对是否足够。采集损坏仍计为无效 |
-| `group_commit_chain` | `false` | 009-2 组提交诊断。依赖 `commit_details`，要求稳态至少 145 秒。启动 MySQL 时开启组提交锁计时，逐轮核对实例，并在稳态第 115–145 秒采集活动等待、持锁线程和 OS 证据 |
+| `group_commit_chain` | `false` | 009-2 组提交诊断。依赖 `commit_details`。启动 MySQL 时开启组提交锁计时，逐轮核对实例，在预定的 30 秒窗口采集活动等待、持锁线程和 OS 证据 |
+| `group_commit_window_start_s` | 115 | 从稳态开始计时，指定组提交窗口起点，取非负整数。需启用 `group_commit_chain` 且稳态覆盖该起点后 30 秒 |
+| `redo_lsn` | `false` | 需启用 `group_commit_chain`。复用提交诊断连接，预热前记录基线，随后每 5 秒、组提交窗口内每 500 ms 读取 redo 水位与活跃文件 LSN。实际查询边界保存在 `mysql-redo-lsn.jsonl` |
 | `driver_gc_disabled` | `true` | 负载期间关闭发生器 Python 循环 GC，退出后恢复原状态 |
 
 006 的基础采样间隔显式固定为 1000 ms。探针采集、依赖及完整性要求随有效配置记录。

@@ -44,12 +44,12 @@ class RedoTimingTest(unittest.TestCase):
                 self.watch.append({"type": "event", "wd": 1, "mask": mask, "cookie": self.cookie, "name": name,
                                    "prior_poll_mono_ns": lo, "read_mono_ns": lo + 10**6})
 
-    def run_measure(self):
+    def run_measure(self, from_s=115):
         (self.work / "mysql-chain-os.json").write_text(json.dumps(self.meta))
-        renames = [*self.watch, {"type": "complete", "mono_ns": 146*NS}]
+        renames = [*self.watch, {"type": "complete", "mono_ns": max(146, from_s + 31)*NS}]
         for name, rows in (("directories", self.dirs), ("renames", renames)):
             (self.work / f"mysql-redo-{name}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
-        return measure(self.work, self.window, [n / 5 for n in range(-50, 800)])
+        return measure(self.work, self.window, [n / 5 for n in range(-50, 800)], from_s=from_s)
 
     def test_first_rename_is_measured_independently_with_error_bounds(self):
         self.recycle(130, 20)
@@ -61,6 +61,18 @@ class RedoTimingTest(unittest.TestCase):
         self.assertEqual(doc["batch"][1]["cookies"], [3, 4])
         self.dirs[-1]["directories"]["/var/lib/mysql/#innodb_redo"]["ino"] = 99
         self.assertEqual(self.run_measure()["decision"], "unresolved")
+
+    def test_second_pair_searches_the_same_later_window_for_both_arms(self):
+        self.recycle(149, 20)
+        self.recycle(149.3, 21)
+        self.assertEqual(self.run_measure()["decision"], "unresolved")
+        self.assertEqual(self.run_measure(124)["decision"], "unresolved")
+        for r in (self.dirs[-1], self.meta["redo_samples"][-1]):
+            r.update(started_mono_ns=155*NS, finished_mono_ns=155*NS + 10)
+        self.meta["clock"][-1] = {"mono_ns": 154*NS, "wall_before_ns": 154*NS-100, "wall_after_ns": 154*NS+100}
+        self.meta.update(scheduled_start_epoch_ns=124*NS, scheduled_duration_s=30)
+        doc = self.run_measure(124)
+        self.assertEqual((doc["decision"], doc["search_steady_s"]), ("measured", [124, 154]))
 
     def test_distinct_cohorts_and_partial_or_overwritten_evidence_never_pick_a_peak(self):
         self.recycle(126, 20)

@@ -218,7 +218,8 @@ def validate_otel(otel, source):
 def observe_settings(common, per_round, load, source):
     """保存记录采样和重启恢复的时间上限，单位与配置名一致。"""
     allowed = set(OBSERVATION) | {"probes", "driver_gc_disabled", "application_interval_ms",
-                                  "lock_interval_ms", "broker_interval_ms", "commit_pairing_scope", "group_commit_chain"}
+                                  "lock_interval_ms", "broker_interval_ms", "commit_pairing_scope", "group_commit_chain",
+                                  "group_commit_window_start_s", "redo_lsn"}
     common = fields(common, allowed, "observation")
     per_round = fields(per_round, allowed, source + ".observation")
     result = {**OBSERVATION, **{key: value for key, value in common.items() if key != "probes"},
@@ -227,6 +228,11 @@ def observe_settings(common, per_round, load, source):
         raise ValueError(f"{source}.observation.driver_gc_disabled 须为布尔值")
     if "group_commit_chain" in result and type(result["group_commit_chain"]) is not bool:
         raise ValueError(f"{source}.observation.group_commit_chain 须为布尔值")
+    if "redo_lsn" in result and type(result["redo_lsn"]) is not bool:
+        raise ValueError(f"{source}.observation.redo_lsn 须为布尔值")
+    start = result.get("group_commit_window_start_s", 115)
+    if type(start) is not int or start < 0:
+        raise ValueError(f"{source}.observation.group_commit_window_start_s 须为非负整数")
     if result.get("commit_pairing_scope", "whole_round") not in ("whole_round", "target_window"):
         raise ValueError(f"{source}.observation.commit_pairing_scope 须为 whole_round 或 target_window")
     for key in ("application_interval_ms", "lock_interval_ms", "broker_interval_ms"):

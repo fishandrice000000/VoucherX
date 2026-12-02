@@ -10,7 +10,7 @@
 | [002](002-otel-impact/README.md) | OTel 开关及追踪链路 | 75 档关闭 3/3、全采样开启 2/3。抢券、发券和核销 trace 已核实 |
 | [003](003-hardware-baseline/README.md) | 四个服务 vCPU 的容量基线 | [003-1](003-hardware-baseline/003-1.md) 保留首次测试，[003-2](003-hardware-baseline/003-2.md) 采用 260+10，三轮长窗全部业务通过 |
 | [004](004-otel-capacity/README.md) | 四个服务 vCPU 下的 OTel 容量对照 | [004-1](004-otel-capacity/004-1.md) 保留原始结果。[004-2](004-otel-capacity/004-2.md) 的 240+10 对照中，全采样少发 15.5%–16.1%，10% 少发 3.2%–3.7%。[004-3](004-otel-capacity/004-3.md) 的低采样档均未守住 240+10。[004-4](004-otel-capacity/004-4.md) 采用 003-2 的 260+10，5% 三轮均通过，2% 与 1% 各通过 1/3 |
-| [005](005-grant-latency/README.md) | 260+10 的发券消费等待与普通池占用 | [005-1](005-grant-latency/005-1.md) 定位客户端积压和普通池等待。[005-2](005-grant-latency/005-2.md) 补测后共 3 轮有效参照、5 轮有效实验，使用消费并发 16 和池分配 32+4 |
+| [005](005-grant-latency/README.md) | 260+10 的发券消费等待、提交延时与轮间静置 | [005-1](005-grant-latency/005-1.md) 定位客户端积压和普通池等待。[005-2](005-grant-latency/005-2.md) 测量连接持有时间。[005-3](005-grant-latency/005-3.md) 配对 JDBC 与 MySQL 提交。[005-4](005-grant-latency/005-4.md) 完成 24 次轮间静置对照，积压改善尚未稳定复现 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

@@ -17,43 +17,50 @@ def json_rows(path):
             yield json.loads(line)
 
 
-def bounds(event_ps, offset):
-    """计时器换算向外取整，避免用一个中点制造先后关系。"""
-    return [event_ps // 1000 + offset[0], -(-event_ps // 1000) + offset[1]]
-
-
 def overlap(a, b):
     return max(0, min(a[1], b[1]) - max(a[0], b[0]))
 
 
-def read_history(work, start, end):
-    """只保留目标附近批次的 wait，以该事件所在批次两次标记校准。"""
+def read_history(work, start, end, parent_events):
+    """旧数据按父事件保留目标 wait；绝对时间定位只接受 WAIT 自己的标记。"""
     setup = {}
-    clocks = {}
+    markers, ends = [], []
     waits = {}
     for row in json_rows(work / 'mysql-commits.jsonl'):
         if row['type'] == 'setup':
             setup = row
-        elif row['type'] == 'calibration':
-            clocks[row['end_ps']] = row
-        elif row['type'] == 'batch':
-            left, right = clocks[row['from_ps']], clocks[row['to_ps']]
-            if left['sent_ns'] > end or right['received_ns'] < start:
+        if row['type'] == 'calibration' and setup.get('wait_clock') == 'sleep_condition':
+            marker = row['wait']
+            if ends and marker['end_ps'] <= ends[-1]:
+                raise ValueError('WAIT 时间标记没有向前推进')
+            markers.append(marker)
+            ends.append(marker['end_ps'])
+        if row['type'] != 'batch':
+            continue
+        marked = setup.get('wait_clock') == 'sleep_condition'
+        if marked and [row['wait_from_ps'], row['wait_to_ps']] != ends[-2:]:
+            raise ValueError('WAIT history 缺少同层的相邻批次边界')
+        near = marked and markers[-2]['sent_ns'] <= end and markers[-1]['received_ns'] >= start
+        for item in row['rows']:
+            if item['type'] != 'event' or item['kind'] != 'waits':
                 continue
-            offset = PAIR['align'](left, right)
-            if offset is None:
+            if not item.get('os_tid') or not item.get('object_instance'):
                 continue
-            for item in row['rows']:
-                if item['type'] != 'event' or item['kind'] != 'waits':
-                    continue
-                if not item.get('os_tid') or not item.get('object_instance'):
-                    continue
-                began, finished = bounds(item['start_ps'], offset), bounds(item['end_ps'], offset)
-                if finished[1] < start or began[0] > end:
-                    continue
-                waits[item['thread'], item['event']] = {
-                    **item, 'start_bounds_ns': began, 'end_bounds_ns': finished, 'source': 'history',
-                }
+            parent = (item['thread'], item['parent_type'], item['parent_event'])
+            target_parent = parent in parent_events
+            if not target_parent and not near:
+                continue
+            if marked:
+                if not row['wait_from_ps'] < item['end_ps'] <= row['wait_to_ps']:
+                    raise ValueError('历史等待结束时刻不在该 WAIT 批次内')
+                began, finished = (PAIR['wait_epoch_bounds'](markers, ends, item[key]) for key in ('start_ps', 'end_ps'))
+                if began and finished and all(0 <= r[1] - r[0] <= PAIR['MAX_OFFSET_WIDTH_NS'] for r in (began, finished)):
+                    if target_parent or (began[0] <= end and finished[1] >= start):
+                        waits[item['thread'], item['event']] = {**item, 'source':'history',
+                                                               'start_bounds_ns': began, 'end_bounds_ns': finished}
+                        continue
+            if target_parent:
+                waits[item['thread'], item['event']] = item
     return setup, waits
 
 
@@ -119,26 +126,31 @@ def target_waits(samples, history, snapshots):
                 continue
             if not nested(row, sample) and not (row['parent_type'] == 'STAGE' and active_stage in stages):
                 continue
-            server = sample['server']
-            if row['start_ps'] < server['start_ps'] or row['start_ps'] >= server['end_ps']:
-                continue
-            offset = sample['clock_offset_bounds_ns']
-            began = bounds(row['start_ps'], offset)
-            if any(any(view.get(k) != row.get(k) for k in ('start_ps', 'name', 'object_instance', 'os_tid'))
+            if any(any(view.get(k) != row.get(k) for k in (
+                    'start_ps', 'name', 'session', 'parent_type', 'parent_event', 'object_instance', 'os_tid'))
                    for _, _, view in sightings):
                 continue
-            if key in history:
-                if row['end_ps'] > server['end_ps']:
-                    continue
-                finished = bounds(row['end_ps'], offset)
-                source = 'history+current' if sightings else 'history'
-            else:
-                # 查询中确实看到同一条仍活跃的等待。其完成上界是父语句的结束时刻。
-                finished = [sightings[-1][0], sample['server_end_epoch_bounds_ns'][1]]
-                source = 'current'
+            # WAIT 可以使用 CYCLE，STATEMENT/STAGE 可以使用 NANOSECOND。父子关系用事件号，
+            # active-only 查询看到等待的确切瞬间在请求/回执之间，完全不需要跨类 TIMER_START。
+            server_start = sample['server_start_epoch_bounds_ns']
+            server_end = sample['server_end_epoch_bounds_ns']
+            began = [server_start[0], server_end[1]]
+            finished = [server_start[0], server_end[1]]
+            calibrated = 'start_bounds_ns' in row and 'end_bounds_ns' in row
+            if calibrated:
+                began = [max(began[0], row['start_bounds_ns'][0]), min(began[1], row['start_bounds_ns'][1])]
+                finished = [max(finished[0], row['end_bounds_ns'][0]), min(finished[1], row['end_bounds_ns'][1])]
+            if sightings:
+                began[1] = min(began[1], sightings[0][1])
+                finished[0] = max(finished[0], sightings[-1][0])
+            if began[0] > began[1] or finished[0] > finished[1] or began[0] > finished[1]:
+                continue
+            source = 'history+current' if key in history and sightings else ('history' if key in history else 'current')
+            lower = max(0, finished[0] - began[1])
             result = {**row, 'start_bounds_ns': began, 'end_bounds_ns': finished, 'source': source,
+                      'wait_clock_calibrated': calibrated, 'duration_bounds_ns': [lower, finished[1] - began[0]],
                       'observed_current_ns': [[a, b] for a, b, _ in sightings],
-                      'statement_event': server['event'], 'jdbc_ns': sample['jdbc_ns'],
+                      'statement_event': sample['server']['event'], 'jdbc_ns': sample['jdbc_ns'],
                       'session': sample['client']['session']}
             found.append(result)
     return found
@@ -156,7 +168,7 @@ def file_operation(wait):
 def public_wait(wait):
     fields = ('session', 'thread', 'os_tid', 'statement_event', 'event', 'parent_event', 'parent_type',
               'name', 'operation', 'object_name', 'object_instance', 'source', 'start_ps', 'end_ps',
-              'start_bounds_ns', 'end_bounds_ns', 'observed_current_ns', 'jdbc_ns')
+              'start_bounds_ns', 'end_bounds_ns', 'observed_current_ns', 'jdbc_ns', 'wait_clock_calibrated', 'duration_bounds_ns')
     return {key: wait[key] for key in fields if key in wait}
 
 
@@ -310,13 +322,12 @@ def follower_wakes(wait, wakes):
         if wake.get('ambiguous_wake'):
             continue
         out, signal, resumed = (wake[k] for k in ('switched_out_ns', 'wake_ns', 'resumed_ns'))
-        if not (wait['start_bounds_ns'][1] <= out[0] and out[1] < signal[0]
-                and signal[1] <= wait['end_bounds_ns'][1] and resumed[0] >= signal[0]):
+        if not (out[1] < signal[0] and signal[1] <= wait['end_bounds_ns'][1] and resumed[0] >= signal[0]):
             continue
-        if wait['source'] == 'current':
-            if not any(out[1] <= a and b <= signal[0] for a, b in wait['observed_current_ns']):
-                continue
-        elif out[1] >= wait['end_bounds_ns'][0]:
+        seen_asleep = any(out[1] <= a and b <= signal[0] for a, b in wait['observed_current_ns'])
+        asleep_in_timed_wait = (wait.get('wait_clock_calibrated', False)
+                                and wait['start_bounds_ns'][1] <= out[0] < out[1] < wait['end_bounds_ns'][0])
+        if not seen_asleep and not asleep_in_timed_wait:
             continue
         # 避开中途虚假唤醒或同一等待随后长时间重新阻塞。
         if wait['end_bounds_ns'][1] - signal[0] <= 10 * MS and resumed[1] <= wait['end_bounds_ns'][1] + MS:
@@ -366,7 +377,9 @@ def review_chain(work, window, diagnosis):
         if abs(probe_anchor - window['steady_start_ns']) > PAIR['MAX_OFFSET_WIDTH_NS']:
             raise ValueError('连接时钟与业务锚点不符')
         window = {**window, 'probe_anchor_ns': probe_anchor}
-        setup, history = read_history(work, start - 20 * MS, end + 20 * MS)
+        parents = {(s['server']['thread'], 'STATEMENT', s['server']['event']) for s in samples}
+        parents.update((e['thread'], 'STAGE', e['event']) for s in samples for e in s['nested'] if e['kind'] == 'stages')
+        setup, history = read_history(work, start - 20 * MS, end + 20 * MS, parents)
         if (setup.get('group_commit_chain'), setup.get('run'), setup.get('round')) != (True, window['run_id'], window['round']):
             raise ValueError('增强 history 未启用')
         validate_setup(setup['rows'])
@@ -387,13 +400,18 @@ def review_chain(work, window, diagnosis):
         result['os'] = clock
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         result['os_error'] = str(exc)
+        if target and diagnosis.get('evidence_sufficient') and isinstance(exc, ValueError) and 'OS 轨迹丢失事件' in str(exc):
+            from redo_chain import review_redo
+            result['redo'] = review_redo(work, window, diagnosis, snaps, allow_partial=True)
         return {**result, 'decision': 'blind_spot', 'reason': f'OS 证据无法复核：{exc}', 'partial_mysql_chains': proven}
     if not target or not diagnosis.get('evidence_sufficient'):
         return {**result, 'reason': '目标未复现或缺少两个同时在提交的严格配对会话'}
     if not clock['target_inside_capture']:
         return {**result, 'reason': '本轮目标簇不在正常完成的 OS 采集短窗内', 'partial_mysql_chains': proven}
+    from redo_chain import review_redo
+    result['redo'] = review_redo(work, window, diagnosis, snaps, allow_partial=False)
     for resource in history.values():
-        if file_operation(resource) and resource['os_tid'] in stable:
+        if file_operation(resource) and 'end_bounds_ns' in resource and resource['os_tid'] in stable:
             resources.append({'kind': 'mysql_file_operation', **public_wait(resource)})
     result['os_target_wakes'] = {tid: v for tid, v in wakes.items() if any(w['os_tid'] == tid for w in waits)}
     result['leader_resource_candidates'] = [r for r in resources if stable_span(r)[1] - stable_span(r)[0] >= MS
@@ -405,6 +423,8 @@ def review_chain(work, window, diagnosis):
         chain['owner_observations'] = [m for m in result['observed_mutex_owners']
                                        if m['object_instance'] == chain['object_instance'] and m['name'] == chain['name']]
     proven.extend(shared)
+    if result['redo'].get('evidence_sufficient') is True and result['redo'].get('decision') == 'sufficient':
+        proven.append({'kind': 'redo_governor_resource_chain', 'evidence_field': 'redo'})
     if proven:
         return {**result, 'decision': 'sufficient', 'reason': '目标窗内多会话的主要耗时已获直接资源或实际唤醒链证明', 'chains': proven}
     if not snaps:

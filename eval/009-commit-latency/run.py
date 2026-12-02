@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from runpy import run_path
+import shutil
 import signal
 import subprocess
 import sys
@@ -94,33 +95,85 @@ def job_receipt(path):
     return value if isinstance(value, dict) else {}
 
 
-def check_prior_runs(results, experiment="009-1"):
-    """正式任务持有 WSL 源码锁时核对旧回执，防止换任务目录后重新分配三对额度。"""
-    for receipt in sorted(results.glob("*/pairs.json")):
+def check_prior_runs(results, experiment="009-1", lineage=()):
+    """在 WSL 源码锁下，只有经过复核的父链可以占用之前的配对额度。"""
+    for folder in sorted(results.iterdir()):
+        if not folder.is_dir():
+            continue
+        receipt = folder / "pairs.json"
         prior = job_receipt(receipt)
-        if not prior and job_receipt(receipt.with_name("schedule.json")).get("experiment") == experiment:
-            raise ValueError(f"{experiment} 原任务回执无法读取，请核对 {receipt}")
-        if prior.get("experiment") == experiment and (
-                prior.get("started_pairs", 0) or any("started_at" in pair for pair in prior["pairs"])):
-            raise ValueError(f"{experiment} 已启动过正式试次，请接回原任务 {receipt.parent.name} 并查看 {receipt}")
+        scheduled = job_receipt(folder / "schedule.json")
+        if prior.get("experiment") != experiment and scheduled.get("experiment") != experiment:
+            continue
+        raw_started = any((pair / name).exists() for pair in folder.glob("pair-*")
+                          for name in ("report", "exit.status", "review.json"))
+        if (receipt.exists() or raw_started) and prior.get("experiment") != experiment:
+            raise ValueError(f"{experiment} 原任务回执无法核对，请查看 {receipt}")
+        inherited = prior.get("resume_from", {}).get("after_pair", 0)
+        local_started = any("started_at" in pair for pair in prior.get("pairs", []))
+        if folder.name not in lineage and (prior.get("started_pairs", 0) > inherited or local_started or raw_started):
+            raise ValueError(f"{experiment} 已启动过正式试次，请接回原任务 {folder.name} 并查看 {receipt}")
 
 
-def execute(out, review_pair, summarize, experiment="009-1"):
+def verify_resume(out, job, repair_note):
+    """核对父链中的每份原始任务回执、未使用的全批额度和已实施的修复说明。"""
+    from report import parent_directory, parent_receipt, receipt_digest, replay
+    parent = parent_directory(out.parent, job)
+    if parent == out or not (parent / "exit.status").is_file():
+        raise ValueError(f"父任务尚未退出或与新任务相同 {job}")
+    state = job_receipt(parent / "pairs.json")
+    if (state.get("experiment"), state.get("stop_reason")) != ("009-2", "instrumentation_blind_spot"):
+        raise ValueError(f"父任务 {job} 未因 009-2 的采集盲区停止")
+    if not 0 < state.get("started_pairs", 0) < len(ORDERS):
+        raise ValueError(f"父任务 {job} 没有可用的后续额度")
+    prior = replay(parent)
+    receipt = parent_receipt(parent, repair_note, prior)
+    lineage = {job}
+    snapshot = parent
+    for previous in reversed(prior["summary"].get("resumptions", [])):
+        name = previous["job"]
+        snapshot = parent_directory(snapshot / "parents", name)
+        original = parent_directory(out.parent, name)
+        if name in lineage or receipt_digest(original) != receipt_digest(snapshot):
+            raise ValueError(f"原任务 {name} 与父链快照不一致")
+        lineage.add(name)
+    check_prior_runs(out.parent, "009-2", lineage)
+    return {"parent": parent, "resume_from": receipt, "prior": prior}
+
+
+def execute(out, review_pair, summarize, experiment="009-1", resume=None):
     """逐对保留原始回执、核对制品和逻辑计划，再根据目标窗口证据决定下一对。"""
     schedule = prepare(out, experiment)
     state = {"experiment": experiment, "max_pairs": schedule["max_pairs"], "status": "running", "started_at": time.time(),
              "started_pairs": 0, "pairs": []}
     receipt = out / "pairs.json"
-    save(receipt, state)
     reviews = []
+    resumed_after = []
     last_exit = None
     current = None
     plan = None
+    if resume:
+        historical = resume["resume_from"]
+        reviews.extend(resume["prior"]["pairs"])
+        resumed_after = [r["after_pair"] for r in resume["prior"]["summary"].get("resumptions", [])]
+        resumed_after.append(historical["after_pair"])
+        plan = reviews[-1]["trials"]["diagnosis"]["settings"]["logical_sha256"]
+        state.update(resume_from=historical, started_pairs=historical["after_pair"])
+    save(receipt, state)
     try:
         config = tomllib.loads((out / "pair-01/input.toml").read_text())
         inputs = {path: digest(path) for path in (config["jar"], config["environment"]["otel"]["agent"])}
         save(out / "artifacts.json", inputs)
-        for pair in schedule["pairs"]:
+        if resume:
+            parent = resume["parent"]
+            if schedule != job_receipt(parent / "schedule.json") or inputs != job_receipt(parent / "artifacts.json"):
+                raise ValueError("续测与父任务的冻结输入或制品不一致")
+            # 已退出的任务只读，快照内的文件永不重新作为新一轮输出。
+            shutil.copytree(parent, out / "parents" / parent.name, copy_function=os.link, symlinks=True)
+            # 跨工作进程使用实际墙钟间隔，并限制最少静置时长。
+            elapsed = time.time() - job_receipt(parent / "pairs.json")["finished_at"]
+            last_exit = time.monotonic() - max(0, elapsed)
+        for pair in schedule["pairs"][state["started_pairs"]:]:
             folder = out / pair["directory"]
             current = dict(pair, status="waiting", cooldown_seconds=None)
             state["pairs"].append(current)
@@ -150,7 +203,7 @@ def execute(out, review_pair, summarize, experiment="009-1"):
             review = review_pair(folder, pair["pair"])
             save(folder / "review.json", review)
             reviews.append(review)
-            state["summary"] = summarize(reviews)
+            state["summary"] = summarize(reviews, resumed_after=resumed_after) if resume else summarize(reviews)
             current.update(review=f"{folder.name}/review.json", classification=review["classification"],
                            reason=review["reason"])
             if code or batch["status"] != "completed" or batch["stop_reason"] or any(
@@ -200,16 +253,25 @@ def main(argv=None):
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--prepare", type=Path, metavar="DIR", help="仅生成最多三对的配置和调度表")
     action.add_argument("--run", action="store_true", help="在 WSL start-job.sh 分配的结果目录执行")
+    parser.add_argument("--resume-from", metavar="JOB", help="从已归因于采集盲区的终结任务接续 009-2 剩余额度")
+    parser.add_argument("--repair-note", help="针对上一次盲区已经实施的设施修复")
     args = parser.parse_args(argv)
+    if (args.resume_from is not None or args.repair_note is not None) and not (
+            args.run and args.experiment == "009-2" and args.resume_from and (args.repair_note or "").strip()):
+        parser.error("恢复须同时提供 --experiment 009-2 --run --resume-from JOB 和 --repair-note 修复说明")
     if args.prepare:
         prepare(args.prepare, args.experiment)
         return
     if not os.environ.get("VOUCHERX_RESULT_DIR"):
         parser.error("--run 需要 start-job.sh 提供 VOUCHERX_RESULT_DIR")
     out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve()
-    check_prior_runs(out.parent, args.experiment)
+    resume = None
+    if args.resume_from:
+        resume = verify_resume(out, args.resume_from, args.repair_note)
+    else:
+        check_prior_runs(out.parent, args.experiment)
     from report import review_pair, summarize
-    return execute(out, partial(review_pair, experiment=args.experiment), summarize, args.experiment)
+    return execute(out, partial(review_pair, experiment=args.experiment), summarize, args.experiment, resume)
 
 
 def interrupted(signum, _frame):

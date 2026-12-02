@@ -12,6 +12,7 @@ MUTEX = tuple("wait/synch/mutex/sql/MYSQL_BIN_LOG::" + name for name in (
 COND = tuple("wait/synch/cond/sql/MYSQL_BIN_LOG::" + name for name in (
     "COND_done", "COND_flush_queue", "COND_wait_for_group_turn",
 ))
+WAIT_CLOCK = "wait/synch/cond/sql/Item_func_sleep::cond"
 FILES = ("wait/io/file/sql/binlog", "wait/io/file/innodb/innodb_log_file")
 
 
@@ -21,15 +22,21 @@ def in_list(names):
 
 def startup_args():
     """在 mysqld 初始化组提交实例前打开这些专用 mutex 与 cond 的计时。"""
-    return tuple(f"--performance-schema-instrument={name}=ON" for name in MUTEX + COND)
+    return tuple(f"--performance-schema-instrument={name}=ON" for name in (*MUTEX, *COND, WAIT_CLOCK))
 
 
 SETUP_SQL = f"""
 SELECT JSON_OBJECT('type','chain_settings','binlog_order_commits',@@binlog_order_commits,
   'binlog_group_commit_sync_delay',@@binlog_group_commit_sync_delay,
   'binlog_group_commit_sync_no_delay_count',@@binlog_group_commit_sync_no_delay_count);
+SELECT JSON_OBJECT('type','redo_setting','name',VARIABLE_NAME,'value',VARIABLE_VALUE)
+FROM performance_schema.global_variables WHERE VARIABLE_NAME IN
+  ('innodb_redo_log_capacity','innodb_flush_log_at_trx_commit','innodb_fsync_threshold',
+   'innodb_flush_method','innodb_log_write_ahead_size','innodb_page_size','sync_binlog');
 SELECT JSON_OBJECT('type','chain_instrument','name',NAME,'enabled',ENABLED,'timed',TIMED)
 FROM performance_schema.setup_instruments WHERE NAME IN {in_list(MUTEX + COND)};
+SELECT JSON_OBJECT('type','wait_clock_instrument','name',NAME,'enabled',ENABLED,'timed',TIMED)
+FROM performance_schema.setup_instruments WHERE NAME='{WAIT_CLOCK}';
 SELECT JSON_OBJECT('type','chain_instance','name',NAME,'object_instance',OBJECT_INSTANCE_BEGIN,
   'owner_thread',LOCKED_BY_THREAD_ID) FROM performance_schema.mutex_instances WHERE NAME IN {in_list(MUTEX)};
 SELECT JSON_OBJECT('type','chain_instance','name',NAME,'object_instance',OBJECT_INSTANCE_BEGIN,

@@ -30,6 +30,50 @@ def align(previous, current):
     return None
 
 
+def wait_epoch_bounds(markers, ends, event_ps):
+    """按相邻 WAIT 标记结束时刻作分段线性换算，只在实际括住的区间内向外取整。"""
+    i = bisect_left(ends, event_ps)
+    if i == len(ends):
+        return None
+    right = markers[i]
+    if ends[i] == event_ps:
+        return [right["sent_ns"], right["received_ns"]]
+    if i == 0:
+        return None
+    left = markers[i - 1]
+    length = ends[i] - ends[i - 1]
+    distance = event_ps - ends[i - 1]
+    if length <= 0 or left["received_ns"] > right["sent_ns"]:
+        return None
+    low = left["sent_ns"] * length + (right["sent_ns"] - left["sent_ns"]) * distance
+    high = left["received_ns"] * length + (right["received_ns"] - left["received_ns"]) * distance
+    return [low // length, -(-high // length)]
+
+
+def wait_markers(records):
+    """新采集口径需要每个标记都有来自同一会话的独立 WAIT。原归档可继续读取。"""
+    rows = [row for row in records if row["type"] == "calibration"]
+    if "wait_clock" not in records[0]:
+        if any("wait" in row for row in rows):
+            raise ValueError("WAIT 时钟未登记在启动回执中")
+        return []
+    if records[0]["wait_clock"] != "sleep_condition":
+        raise ValueError("不支持的 WAIT 时钟标记")
+    markers = []
+    for row in rows:
+        mark = row.get("wait") or {}
+        if not (mark.get("name") == "wait/synch/cond/sql/Item_func_sleep::cond"
+                and mark["thread"] == row["thread"] and mark["event"] > row["event"]
+                and (mark["sent_ns"], mark["received_ns"]) == (row["sent_ns"], row["received_ns"])
+                and mark["sent_ns"] < mark["received_ns"] and 0 < mark["start_ps"] < mark["end_ps"]):
+            raise ValueError("WAIT 时钟标记与外层校准语句不一致")
+        if markers and not (markers[-1]["end_ps"] < mark["start_ps"] and markers[-1]["thread"] == mark["thread"]
+                            and markers[-1]["event"] < mark["event"] and markers[-1]["received_ns"] <= mark["sent_ns"]):
+            raise ValueError("WAIT 时钟标记未向前推进")
+        markers.append(mark)
+    return markers
+
+
 def archive(records):
     """校验采集终态，展开事件，同时保留有覆盖风险的采集区间。"""
     if not records or records[-1]["type"] != "complete":
@@ -40,9 +84,15 @@ def archive(records):
     bounds = sorted(calibrations)
     if len(bounds) < 2 or [(row["from_ps"], row["to_ps"]) for row in batches] != list(zip(bounds, bounds[1:])):
         raise ValueError("提交采集的批次边界不连续")
+    waits = wait_markers(records)
     events, gaps = [], []
-    for row in batches:
+    for index, row in enumerate(batches):
         lo, hi = row["from_ps"], row["to_ps"]
+        wait_lo = wait_hi = None
+        if waits:
+            wait_lo, wait_hi = waits[index]["end_ps"], waits[index + 1]["end_ps"]
+            if (row.get("wait_from_ps"), row.get("wait_to_ps")) != (wait_lo, wait_hi):
+                raise ValueError("WAIT 批次水位与独立时钟标记不符")
         offsets = align(calibrations[lo], calibrations[hi])
         if offsets is None:
             gaps.append({"from_ps": lo, "to_ps": hi, "kind": "clock"})
@@ -52,10 +102,16 @@ def archive(records):
         for item in row["rows"]:
             kind = item["kind"]
             if item["type"] == "coverage":
-                if item["rows"] >= capacities[kind] and item["oldest_ps"] > lo:
-                    gaps.append({"from_ps": lo, "to_ps": hi, "kind": kind,
-                                 "oldest_ps": item["oldest_ps"]})
+                watermark = wait_lo if kind == "waits" else lo
+                if item["rows"] >= capacities[kind] and (watermark is None or item["oldest_ps"] > watermark):
+                    gap = {"from_ps": lo, "to_ps": hi, "kind": kind, "oldest_ps": item["oldest_ps"]}
+                    if kind == "waits":
+                        gap.update(wait_from_ps=wait_lo, wait_to_ps=wait_hi,
+                                   reason="history_overwritten" if waits else "legacy_wait_watermark_unverified")
+                    gaps.append(gap)
             else:
+                if waits and kind == "waits" and not wait_lo < item["end_ps"] <= wait_hi:
+                    raise ValueError("WAIT 事件不在其原生批次水位内")
                 events.append(item)
     if not any(row["kind"] == "statements" for row in events):
         raise ValueError("MySQL 服务端未记录到业务提交事件")
@@ -109,7 +165,16 @@ def review(lease, records):
     meta, clocks, bounds, events, gaps = archive(records)
     statements = [row for row in events if row["kind"] == "statements"]
     children, background = evidence(statements, events)
-    background_starts = [row["start_ps"] for row in background]
+    markers = [clocks[b]["wait"] for b in bounds if "wait" in clocks[b]]
+    wait_ends = [row["end_ps"] for row in markers]
+    calibrated_background = []
+    for event in background:
+        start = wait_epoch_bounds(markers, wait_ends, event["start_ps"])
+        end = wait_epoch_bounds(markers, wait_ends, event["end_ps"])
+        if start and end and max(start[1] - start[0], end[1] - end[0]) <= MAX_OFFSET_WIDTH_NS:
+            calibrated_background.append({**event, "start_bounds_ns": start, "end_bounds_ns": end})
+    calibrated_background.sort(key=lambda item: item["start_bounds_ns"][1])
+    background_starts = [row["start_bounds_ns"][1] for row in calibrated_background]
     by_session = defaultdict(list)
     for row in statements:
         i = bisect_left(bounds, row["end_ps"])
@@ -138,11 +203,13 @@ def review(lease, records):
                 server_ps = statement["end_ps"] - statement["start_ps"]
                 server_ns = server_ps / 1000
                 # 后台同步仅是时间重叠，不能按语句的子事件解释。
-                limit = bisect_left(background_starts, statement["end_ps"])
+                # 只保留在各自时钟的误差范围内仍确定重叠的候选。旧 WAIT 没有墙钟标记。
+                limit = bisect_left(background_starts, statement["end_ps"] // 1000 + lower)
                 result.update(server=statement, server_ns=server_ns,
                               clock_offset_bounds_ns=[lower, upper], nested=nested,
-                              overlapping_background_sync=[event for event in background[:limit]
-                                                           if event["end_ps"] > statement["start_ps"]])
+                              overlapping_background_sync=[event for event in calibrated_background[:limit]
+                                                           if event["end_bounds_ns"][0] >
+                                                           -(-statement["start_ps"] // 1000) + upper])
                 if fits(client, statement, (lower, upper)):
                     result.update(status="paired", outside_statement_ns=result["jdbc_ns"] - server_ns)
                 else:
@@ -164,6 +231,7 @@ def review(lease, records):
                  for group, slow in (("slow", True), ("normal", False))}
     paired_by_stage = dict(Counter(row["client"]["stage"] for row in results if row["status"] == "paired"))
     return {"mysql": meta, "calibration_count": len(bounds), "coverage_gaps": gaps,
+            "background_sync_timebase": "calibrated_wait" if markers else "legacy_wait_clock_unavailable",
             "jdbc_counts": dict(counts), "pair_counts": by_status, "paired_by_stage": paired_by_stage,
             "slow_threshold_ns": source["slowThresholdNs"], "samples": results}
 

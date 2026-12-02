@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 from statistics import median
 
@@ -207,14 +208,15 @@ def review_pair(pair_dir, pair_number, *, experiment="009-1"):
                                                                   for name, trial in trials.items()}, "trials": trials}
 
 
-def summarize(reviews, *, legacy=False):
+def summarize(reviews, *, legacy=False, resumed_after=()):
     """比较所有已测对的配置和试次来源，在首个有完整证据的有效对结束。"""
     numbers = [row["pair"] for row in reviews]
     reasons = []
     limit = 2 if legacy else 3
     if len(numbers) > limit or numbers != list(range(1, len(numbers) + 1)):
         reasons.append("pair_sequence_or_limit")
-    if not legacy and any(row["classification"] != "insufficient" for row in reviews[:-1]):
+    if not legacy and any(row["classification"] != "insufficient" and not (
+            row["classification"] == "blind_spot" and row["pair"] in resumed_after) for row in reviews[:-1]):
         reasons.append("pair_started_after_stop")
     measured = [row for row in reviews if row["classification"] != "invalid"]
     settings = [row["trials"]["diagnosis"]["settings"] for row in measured]
@@ -248,7 +250,45 @@ def summarize(reviews, *, legacy=False):
                                           for trial in row["trials"].values())}
 
 
-def replay(archive):
+def receipt_digest(archive):
+    """将父任务原始冻结计划、制品摘要、执行回执和实际退出绑定在一起。"""
+    return config_digest({name: hashlib.sha256((archive / name).read_bytes()).hexdigest()
+                          for name in ("schedule.json", "pairs.json", "artifacts.json", "exit.status")})
+
+
+def parent_receipt(archive, repair_note, result):
+    """只给已完成且因采集盲区停下、尚有剩余额度的 009-2 任务签发续测依据。"""
+    if not isinstance(repair_note, str) or not repair_note.strip():
+        raise ValueError("恢复需要说明对原采集盲区实施的具体修复")
+    summary = result["summary"]
+    job = read(archive / "pairs.json")
+    last = job["pairs"][-1] if job.get("pairs") else {}
+    if not (summary.get("experiment") == "009-2" and summary["decision"] == "blind_spot"
+            and summary["job_status"] == "stopped" and summary["job_exit_status"] == 1
+            and job["stop_reason"] == "instrumentation_blind_spot" and not summary["review_errors"]
+            and 0 < summary["started_pairs"] < 3 and last.get("classification") == "blind_spot"
+            and last.get("status") == "reviewed" and last.get("pair") == summary["started_pairs"]
+            and job.get("summary", {}).get("decision") == "blind_spot"):
+        raise ValueError("父任务未满足已退出、固定采集盲区、回放有效及剩余配额条件")
+    original = read(archive / f"pair-{last['pair']:02d}" / "review.json")
+    if (original.get("classification") != "blind_spot" or not original.get("reason")
+            or original["reason"] != last.get("reason")):
+        raise ValueError("父任务原始评审与任务记录的盲区原因不一致")
+    return {"job": archive.name, "after_pair": summary["started_pairs"], "original_reason": original["reason"],
+            "repair_note": repair_note.strip(), "parent_receipts_sha256": receipt_digest(archive)}
+
+
+def parent_directory(archive, job):
+    """路径必须是指定任务根下一个真实的结果目录。"""
+    if not isinstance(job, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", job):
+        raise ValueError("父任务名称无效")
+    parent = archive / job
+    if not parent.is_dir() or parent.is_symlink() or archive.is_symlink():
+        raise ValueError(f"找不到可信的父任务目录 {parent}")
+    return parent
+
+
+def replay(archive, *, depth=0):
     """根据实测目录和任务索引重建已开始的配对。仅预建 input.toml 的目录不计入工作量。"""
     errors = []
     reviews = []
@@ -265,6 +305,29 @@ def replay(archive):
         errors.append("missing_or_inconsistent_pair_budget")
     if [row["pair"] for row in schedule["pairs"]] != expected:
         errors.append("invalid_schedule")
+    resume = job.get("resume_from")
+    previous = 0
+    resumptions = []
+    if resume is not None:
+        if experiment != "009-2" or depth >= limit - 1:
+            raise ValueError("实验或恢复链长度无效")
+        parent = parent_directory(archive / "parents", resume["job"])
+        if set((archive / "parents").iterdir()) != {parent}:
+            raise ValueError("存在额外的父任务快照")
+        prior = replay(parent, depth=depth + 1)
+        if resume != parent_receipt(parent, resume["repair_note"], prior):
+            raise ValueError("父任务回执摘要、原始盲区或已用额度不一致")
+        if schedule != read(parent / "schedule.json") or read(archive / "artifacts.json") != read(parent / "artifacts.json"):
+            raise ValueError("续测与父任务的冻结输入或制品不一致")
+        previous = resume["after_pair"]
+        reviews.extend({**pair, "source_directory": str(parent.relative_to(archive) /
+                                                        pair.get("source_directory", f"pair-{pair['pair']:02d}"))}
+                       for pair in prior["pairs"])
+        resumptions = [*prior["summary"].get("resumptions", []), resume]
+        if len({r["job"] for r in resumptions}) != len(resumptions):
+            raise ValueError("父任务在恢复链中重复")
+    elif (archive / "parents").exists():
+        errors.append("unindexed_parent_snapshot")
     indexed = [row["pair"] for row in job["pairs"] if "started_at" in row]
     actual = set(indexed)
     for folder in archive.glob("pair-*"):
@@ -274,20 +337,25 @@ def replay(archive):
             if folder.name[5:].isdecimal():
                 actual.add(int(folder.name[5:]))
     numbers = sorted(actual)
-    if indexed != numbers or numbers != expected[:len(numbers)]:
+    if indexed != numbers or numbers != expected[previous:previous + len(numbers)]:
         errors.append("started_pair_sequence_mismatch")
-    if not legacy and job.get("started_pairs") != len(numbers):
+    if not legacy and job.get("started_pairs") != previous + len(numbers):
         errors.append("started_pair_count_mismatch")
     classified = {row["pair"]: row["classification"] for row in job["pairs"] if "classification" in row}
     for number in numbers:
         try:
             pair = review_pair(archive / f"pair-{number:02d}", number, experiment=experiment)
+            if resumptions:
+                pair["source_directory"] = f"pair-{number:02d}"
             reviews.append(pair)
             if number in classified and classified[number] != pair["classification"]:
                 errors.append(f"pair-{number:02d}:classification_mismatch")
         except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
             errors.append(f"pair-{number:02d}: {error}")
-    summary = summarize(reviews, legacy=legacy)
+    numbers = [*expected[:previous], *numbers]
+    summary = summarize(reviews, legacy=legacy, resumed_after=[item["after_pair"] for item in resumptions])
+    if resumptions:
+        summary["resumptions"] = resumptions
     decision = summary["decision"]
     status = archive / "exit.status"
     job_exit = int(status.read_text()) if status.is_file() else None

@@ -11,4 +11,5 @@
 - [windows.py](windows.py) 从逐笔业务、连接池与采样归档定位三秒窗、重叠提交及两侧参照窗。
 - [diagnosis.py](diagnosis.py) 按物理会话配对 JDBC 与 MySQL 提交，比较同一批会话在两端的结束时刻。
 - [report.py](report.py) 对齐生效配置、开销和证据覆盖，按实际执行的对数回放，核对停止原因。
+- [组提交采集](chain_mysql.py)、[内核短窗](chain_os.py)和[redo 唤醒链复核](redo_chain.py)用于 009-2。009-1 中跨 WAIT 和 STATEMENT 原始时钟的历史结论已在[正式结果](009-1.md#时间花在哪里)更正。
 - 离线回归覆盖[编排](test_run.py)、[窗口](test_windows.py)、[逐笔配对](test_diagnosis.py)及[跨试次验收](test_report.py)。正式任务的原始产物回收至 `raw/009-1/`。

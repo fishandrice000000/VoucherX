@@ -55,6 +55,24 @@ def descriptors(proc):
     return result
 
 
+def redo_sample(proc, directory):
+    """在同一轮单调时钟括界内登记 redo 目录项和 mysqld 的打开文件。"""
+    started = time.monotonic_ns()
+    files, fds = {}, {}
+    for item in directory.iterdir():
+        with contextlib.suppress(FileNotFoundError):
+            stat = item.stat()
+            files[item.name] = dict(dev=stat.st_dev, ino=stat.st_ino, size=stat.st_size)
+    for item in (proc / "fd").iterdir():
+        with contextlib.suppress(FileNotFoundError):
+            path = os.readlink(item)
+            if "/#innodb_redo/" in path:
+                stat = item.stat()
+                if os.readlink(item) == path:
+                    fds[item.name] = dict(path=path, dev=stat.st_dev, ino=stat.st_ino, size=stat.st_size)
+    return dict(started_mono_ns=started, finished_mono_ns=time.monotonic_ns(), files=files, fds=fds)
+
+
 def tid_filter(field, tids):
     """用小区间容纳窗口内新建的相邻连接线程，归属另按前后两次真实 TID 映射核实。"""
     ranges = []
@@ -102,7 +120,8 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
     try:
         set_value("tracing_on", "0")
         set_value("trace_clock", "mono")
-        set_value("buffer_size_kb", 256)
+        # 首对 30 秒生成 284 万条事件。非服务核也会提交块请求或唤醒服务线程。
+        set_value("buffer_size_kb", 256 if fixture else 16384)
         cpus = next(s.split(":", 1)[1].strip() for s in (proc/"status").read_text().splitlines()
                     if s.startswith("Cpus_allowed_list:"))
         numbers = set()
@@ -110,7 +129,7 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
             bounds = list(map(int, part.split("-")))
             numbers.update(range(bounds[0], bounds[-1] + 1))
         for cpu in numbers:
-            set_value(f"per_cpu/cpu{cpu}/buffer_size_kb", 1024 if fixture else 32768)
+            set_value(f"per_cpu/cpu{cpu}/buffer_size_kb", 1024 if fixture else 98304)
         local_rows = mappings(proc)
         # perf 的命名空间 TID 与原始 sched_switch.prev_pid 来自同一条事件。
         resolve = run_path(str(HERE.with_name("chain_tids.py")))["resolve_tids"]
@@ -141,6 +160,11 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
             raise ValueError(f"MySQL 数据目录的设备 {major}:{minor} 无对应 WSL 块设备")
         for event in ("block_rq_issue", "block_rq_complete"):
             enable("block/" + event, f"dev=={major << 20 | minor}")
+        for event in ("ext4_sync_file_enter", "ext4_sync_file_exit"):
+            enable("ext4/" + event, f"dev=={major << 20 | minor}" + " && (" + tid_filter("common_pid", tids) + ")")
+        directory = vol / "#innodb_redo"
+        if not fixture and not directory.is_dir():
+            raise ValueError("没有找到本次 MySQL 数据卷的 redo 目录")
         fd_before = descriptors(proc)
         missing = [row for row in local_rows if row["host_tid"] not in vm_ids]
         workers = ThreadPoolExecutor(max_workers=1)
@@ -150,18 +174,27 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
         set_value("tracing_on", "1")
         start = time.monotonic_ns()
         deadline = start + round(duration_s * 1e9)
+        samples = []
+        next_sample, next_clock = start, start + 10**9
         while time.monotonic_ns() < deadline:
-            time.sleep(min(1, max(0, (deadline - time.monotonic_ns()) / 1e9)))
-            clocks.append(bracket())
+            now = time.monotonic_ns()
+            if now >= next_sample:
+                if not fixture:
+                    samples.append(redo_sample(proc, directory))
+                next_sample = now + 20_000_000
+            if now >= next_clock:
+                clocks.append(bracket())
+                next_clock = now + 10**9
+            time.sleep(max(0, (min(deadline, next_sample, next_clock) - time.monotonic_ns()) / 1e9))
         end = time.monotonic_ns()
         set_value("tracing_on", "0")
         clocks.append(bracket())
+        cpu_stats = {}
         lost = 0
         for path in (instance / "per_cpu").glob("cpu*/stats"):
-            for line in path.read_text().splitlines():
-                field, _, value = line.partition(":")
-                if field in ("overrun", "commit overrun", "dropped events"):
-                    lost += int(value.strip())
+            counters = dict(line.split(":", 1) for line in path.read_text().splitlines() if ":" in line)
+            cpu_stats[path.parent.name] = {key: value.strip() for key, value in counters.items()}
+            lost += sum(int(counters[key]) for key in ("overrun", "commit overrun", "dropped events"))
         try:
             for distro, vm in late.result().items():
                 if vm in tids:
@@ -174,7 +207,8 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
         meta = dict(status="complete", clock=clocks, start_mono_ns=start, end_mono_ns=end,
                     map_before=before, map_after=translated(mappings(proc)), unmapped_container_tids=[
                         r["container_tid"] for r in local_rows if r["host_tid"] not in vm_ids], fd_before=fd_before, fd_after=descriptors(proc),
-                    lost=lost, device=f"{major}:{minor}", process_pid=pid, boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                    lost=lost, per_cpu=cpu_stats, redo_samples=samples, device=f"{major}:{minor}", process_pid=pid,
+                    boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
         # 外层评测进程以普通用户身份创建并持有两个输出文件。
         with (instance / "trace").open("rb") as stream:
             shutil.copyfileobj(stream, sys.stdout.buffer)
@@ -250,6 +284,13 @@ def trace_events(work):
                 pair = re.search(r"prev_pid=(\d+).*?prev_state=(\S+).*?next_pid=(\d+)", detail)
                 if pair:
                     row.update(prev_tid=int(pair[1]), state=pair[2], next_tid=int(pair[3]))
+            elif event in ("ext4_sync_file_enter", "ext4_sync_file_exit"):
+                target = re.search(r"\bdev (\d+),(\d+) ino (\d+)", detail)
+                if target:
+                    row.update(dev=f"{target[1]}:{target[2]}", ino=int(target[3]))
+                    result = re.search(r"\bret (-?\d+)", detail)
+                    if result:
+                        row["ret"] = int(result[1])
             elif event.startswith("sys_enter_"):
                 fd = re.search(r"\bfd:\s*(?:0x)?([0-9a-f]+)", detail, re.I)
                 if fd:
@@ -270,7 +311,7 @@ def verify(folder):
     os.sched_setaffinity(0, {4, 5})
     stop = threading.Event()
     def exercise():
-        with tempfile.TemporaryFile() as file:
+        with tempfile.TemporaryFile(dir=folder) as file:
             while not stop.wait(0.04):
                 file.write(b"verify\n")
                 file.flush()
@@ -281,7 +322,7 @@ def verify(folder):
         start = time.time_ns() + 2_000_000_000
         capture(folder, os.getpid(), start, start, 1, True)
         observed = {row["event"] for row in trace_events(folder)}
-        required = {"sched_waking", "sched_switch", "sys_enter_fsync", "sys_exit_fsync"}
+        required = {"sched_waking", "sched_switch", "sys_enter_fsync", "sys_exit_fsync", "ext4_sync_file_enter", "ext4_sync_file_exit"}
         if required - observed or json.loads((folder / "mysql-chain-os.json").read_bytes())["lost"]:
             raise RuntimeError(f"tracefs 预检缺失或丢事件 {required-observed}")
         print("tracefs fixture verified:", sorted(observed))

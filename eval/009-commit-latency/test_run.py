@@ -135,6 +135,75 @@ class BatchTests(unittest.TestCase):
         self.assertEqual((state["status"], state["stop_reason"]), ("stopped", "instrumentation_blind_spot"))
         self.assertFalse((self.root / "pair-03/report").exists())
 
+    def test_resume_verifies_closed_parent_and_replays_all_pairs_without_new_budget(self):
+        from report import replay
+        from test_report import build_pair, COMMIT, SECOND
+
+        decisions = {1: "blind_spot", 2: "blind_spot", 3: "sufficient"}
+        jobs = [self.root / name for name in ("first", "second", "third")]
+        note = "修复采集缓冲区的溢出"
+
+        def capture(folder):
+            n = int(folder.name[-2:])
+            build_pair(folder.parent, n, COMMIT["OFFSET"] + n * 400 * SECOND, experiment="009-2")
+            self.calls.append(n)
+            return 0
+
+        def decide(work, window, diagnosis):
+            n = next(int(path.name[-2:]) for path in work.parents if path.name.startswith("pair-"))
+            return {"decision": decisions[n], "reason": f"evidence-{n}"}
+
+        self.launch.side_effect = capture
+        with patch("chain_review.review_chain", side_effect=decide):
+            for index, job in enumerate(jobs):
+                command = ["--experiment", "009-2", "--run"]
+                if index:
+                    command += ["--resume-from", jobs[index - 1].name, "--repair-note", note]
+                with patch.dict(runner.os.environ, VOUCHERX_RESULT_DIR=str(job)):
+                    self.assertEqual(runner.main(command), 0 if index == 2 else 1)
+                if index == 0:
+                    with self.assertRaisesRegex(ValueError, "尚未退出"):
+                        runner.verify_resume(jobs[1], job.name, note)
+                (job / "exit.status").write_text("0" if index == 2 else "1")
+                if index == 1:
+                    with self.assertRaisesRegex(ValueError, "second"):
+                        runner.verify_resume(jobs[2], jobs[0].name, note)
+            self.assertEqual(self.calls, [1, 2, 3])
+            last = json.loads((jobs[2] / "pairs.json").read_bytes())
+            self.assertEqual((last["started_pairs"], [r["pair"] for r in last["pairs"]]), (3, [3]))
+            original = json.loads((jobs[0] / "pairs.json").read_bytes())
+            self.assertEqual((original["started_pairs"], original["status"]), (1, "stopped"))
+            result = replay(jobs[2])
+            summary = result["summary"]
+            self.assertEqual((summary["decision"], summary["started_pairs"], summary["review_errors"]),
+                             ("sufficient", 3, []))
+            self.assertEqual([r["original_reason"] for r in summary["resumptions"]], ["evidence-1", "evidence-2"])
+            self.assertEqual([p["source_directory"] for p in result["pairs"]],
+                             ["parents/second/parents/first/pair-01", "parents/second/pair-02", "pair-03"])
+            with self.assertRaisesRegex(ValueError, "未因"):
+                runner.verify_resume(self.root / "fourth", jobs[2].name, note)
+            with self.assertRaisesRegex(ValueError, "third"):
+                runner.verify_resume(self.root / "fork", jobs[1].name, note)
+            bad = {**last, "resume_from": {**last["resume_from"], "after_pair": 1}}
+            runner.save(jobs[2] / "pairs.json", bad)
+            with self.assertRaisesRegex(ValueError, "父任务回执"):
+                replay(jobs[2])
+            self.assertEqual(self.launch.call_count, 3)
+
+    def test_no_resume_for_empty_note_or_unrelated_termination_or_spent_budget(self):
+        results = self.root / "closed"
+        results.mkdir()
+        (results / "exit.status").write_text("1")
+        for reason, count, message in (("pair_limit_reached", 3, "未因"),
+                                       ("invalid_trial", 1, "未因"),
+                                       ("instrumentation_blind_spot", 3, "没有可用")):
+            runner.save(results / "pairs.json", {"experiment": "009-2", "stop_reason": reason, "started_pairs": count})
+            with self.assertRaisesRegex(ValueError, message):
+                runner.verify_resume(self.root / "new", "closed", "设施修复")
+        with self.assertRaises(SystemExit):
+            runner.main(["--run", "--experiment", "009-2", "--resume-from", "closed", "--repair-note", " "])
+        self.launch.assert_not_called()
+
     def test_new_job_cannot_reset_started_pair_budget(self):
         new_job = self.root / "second-job"
         old_receipt = self.root / "first-job" / "pairs.json"

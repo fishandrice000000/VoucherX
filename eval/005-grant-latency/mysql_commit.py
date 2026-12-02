@@ -90,22 +90,38 @@ class MysqlClient:
         raise TimeoutError("读取 MySQL 提交事件超时")
 
 
-def calibrate(client, index):
-    """用可识别的语句事件约束 P_S 计时器到墙钟的偏移。"""
+def calibrate(client, index, chain=None):
+    """用同一请求括住语句时钟和可选的 WAIT 时钟。按会话和事件号确认唯一标记。"""
     token = f"vx0053-clock-{index}"
+    select = "SELECT SLEEP(0.001), " if chain else "SELECT "
     start = time.time_ns()
-    reply = client.query(f"SELECT '{token}';")
+    reply = client.query(f"{select}'{token}';")
     end = time.time_ns()
-    if reply != [token.encode()]:
+    expected = ("0\t" if chain else "") + token
+    if reply != [expected.encode()]:
         raise RuntimeError("MySQL 时钟标记回执不匹配")
+    extra = join = ""
+    if chain:
+        # 两类 Performance Schema 事件可以来自不同计时器。用事件号区间绑定父语句。
+        extra = """,'wait',JSON_OBJECT('thread',w.THREAD_ID,'event',w.EVENT_ID,'name',w.EVENT_NAME,
+            'start_ps',w.TIMER_START,'end_ps',w.TIMER_END)"""
+        join = f"""JOIN performance_schema.events_waits_history_long w
+            ON w.THREAD_ID=s.THREAD_ID AND w.EVENT_ID > s.EVENT_ID AND w.EVENT_ID <= s.END_EVENT_ID
+            AND w.EVENT_NAME='{chain["WAIT_CLOCK"]}'"""
     matches = client.query(f"""
-SELECT JSON_OBJECT('thread',THREAD_ID,'event',EVENT_ID,'start_ps',TIMER_START,'end_ps',TIMER_END)
-FROM performance_schema.events_statements_history_long
-WHERE THREAD_ID=PS_CURRENT_THREAD_ID() AND SQL_TEXT=CONCAT('SELECT ',QUOTE('{token}'));
+SELECT JSON_OBJECT('thread',s.THREAD_ID,'event',s.EVENT_ID,'start_ps',s.TIMER_START,'end_ps',s.TIMER_END{extra})
+FROM performance_schema.events_statements_history_long s {join}
+WHERE s.THREAD_ID=PS_CURRENT_THREAD_ID() AND s.SQL_TEXT=CONCAT('{select}',QUOTE('{token}'));
 """)
     if len(matches) != 1:
         raise RuntimeError("MySQL 时钟标记缺失或不唯一")
     event = json.loads(matches[0])
+    if chain:
+        wait = event["wait"]
+        if not (wait["thread"] == event["thread"] and wait["event"] > event["event"]
+                and wait["name"] == chain["WAIT_CLOCK"] and 0 < wait["start_ps"] < wait["end_ps"]):
+            raise RuntimeError("MySQL WAIT 时钟标记身份或计时无效")
+        wait.update(sent_ns=start, received_ns=end)
     return {**event, "sent_ns": start, "received_ns": end}
 
 
@@ -131,10 +147,13 @@ HAVING JSON_TYPE(JSON_EXTRACT(payload,'$.op'))='STRING';
 """
 
 
-def event_query(previous, current, grant_sql=False, chain=None):
+def event_query(previous, current, grant_sql=False, chain=None, wait_bounds=None):
     """在相邻时间标记间读取事件，保留历史表起点以识别覆盖。"""
     selections = [grant_statements(previous, current)] if grant_sql else []
+    if chain and (wait_bounds is None or not 0 < wait_bounds[0] < wait_bounds[1]):
+        raise ValueError("增强采集需要连续的 WAIT 自身时钟水位")
     for kind, table in HISTORY.items():
+        lo, hi = wait_bounds if chain and kind == "waits" else (previous, current)
         filters = {
             "statements": "e.EVENT_NAME='statement/sql/commit'",
             "stages": "LOWER(e.EVENT_NAME) REGEXP 'commit|sync'",
@@ -156,7 +175,7 @@ SELECT JSON_OBJECT('type','event','kind','{kind}','thread',e.THREAD_ID,'event',e
   'name',e.EVENT_NAME,'session',t.PROCESSLIST_ID,'thread_name',t.NAME,'parent_type',e.NESTING_EVENT_TYPE,
   'parent_event',e.NESTING_EVENT_ID,'start_ps',e.TIMER_START,'end_ps',e.TIMER_END,'operation',{operation}{extra})
 FROM performance_schema.{table} e LEFT JOIN performance_schema.threads t USING (THREAD_ID)
-WHERE e.TIMER_END > {previous} AND e.TIMER_END <= {current} AND ({filters[kind]})
+WHERE e.TIMER_END > {lo} AND e.TIMER_END <= {hi} AND ({filters[kind]})
   AND (t.PROCESSLIST_USER='voucherx' OR t.PROCESSLIST_USER IS NULL);
 SELECT JSON_OBJECT('type','coverage','kind','{kind}','oldest_ps',MIN(TIMER_END),'rows',COUNT(*))
 FROM performance_schema.{table};
@@ -204,9 +223,9 @@ def collect(app, stop, ready):
                 raise RuntimeError("MySQL 提交事件历史或计时未启用")
             write({"type": "setup", "grant_sql": app.sql_probe, "run": app.work.parent.parent.name,
                    "round": app.work.name, "rows": rows + chain_rows, "interval_s": INTERVAL_S,
-                   **({"group_commit_chain": True} if chain else {}),
+                   **({"group_commit_chain": True, "wait_clock": "sleep_condition"} if chain else {}),
                    "wait_detail_min_ps": WAIT_DETAIL_MIN_PS})
-            previous = calibrate(client, 0)
+            previous = calibrate(client, 0, chain)
             write({"type": "calibration", **previous})
             ready.set()
             index = 0
@@ -215,13 +234,15 @@ def collect(app, stop, ready):
                 done = stop.wait(INTERVAL_S)
                 index += 1
                 started = time.time_ns()
-                current = calibrate(client, index)
+                current = calibrate(client, index, chain)
                 if current["end_ps"] <= previous["end_ps"]:
                     raise RuntimeError("MySQL 事件计时未向前推进")
                 write({"type": "calibration", **current})
-                sql = event_query(previous["end_ps"], current["end_ps"], app.sql_probe, chain)
+                wait_bounds = (previous["wait"]["end_ps"], current["wait"]["end_ps"]) if chain else None
+                sql = event_query(previous["end_ps"], current["end_ps"], app.sql_probe, chain, wait_bounds)
                 batch = [json.loads(line) for line in client.query(sql)]
                 write({"type": "batch", "from_ps": previous["end_ps"], "to_ps": current["end_ps"],
+                       **({"wait_from_ps": wait_bounds[0], "wait_to_ps": wait_bounds[1]} if chain else {}),
                        "started_ns": started, "finished_ns": time.time_ns(), "rows": batch})
                 previous = current
             write({"type": "complete"})

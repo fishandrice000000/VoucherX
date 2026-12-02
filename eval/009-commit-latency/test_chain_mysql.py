@@ -18,7 +18,8 @@ class ChainMysqlTest(unittest.TestCase):
     def test_startup_needs_timed_classes_and_physical_instances(self):
         names = CHAIN["MUTEX"] + CHAIN["COND"]
         args = CHAIN["startup_args"]()
-        self.assertEqual(len(set(args)), len(names))
+        self.assertEqual(len(set(args)), len(names) + 1)
+        self.assertIn(f"--performance-schema-instrument={CHAIN['WAIT_CLOCK']}=ON", args)
         timers = [{"type": "chain_instrument", "name": name, "enabled": "YES", "timed": "YES"} for name in names]
         instances = [{"type": "chain_instance", "name": name, "object_instance": i} for i, name in enumerate(names, 1)]
         CHAIN["validate_setup"](timers + instances)
@@ -30,7 +31,11 @@ class ChainMysqlTest(unittest.TestCase):
 
     def test_history_enrichment_is_conditional_and_current_is_active_only(self):
         baseline = HISTORY["event_query"](1, 2)
-        enriched = HISTORY["event_query"](1, 2, chain=CHAIN)
+        with self.assertRaisesRegex(ValueError, "WAIT 自身时钟水位"):
+            HISTORY["event_query"](1, 2, chain=CHAIN)
+        enriched = HISTORY["event_query"](1, 2, chain=CHAIN, wait_bounds=(901, 902))
+        self.assertEqual(enriched.count("e.TIMER_END > 1 AND e.TIMER_END <= 2"), 2)
+        self.assertIn("e.TIMER_END > 901 AND e.TIMER_END <= 902", enriched)
         self.assertNotIn("MYSQL_BIN_LOG::COND_done", baseline)
         self.assertIn(CHAIN["EXACT_WAITS"], enriched)
         self.assertIn("e.OBJECT_INSTANCE_BEGIN", enriched)
@@ -40,6 +45,22 @@ class ChainMysqlTest(unittest.TestCase):
         self.assertIn("s.END_EVENT_ID IS NULL", CHAIN["CURRENT_SQL"])
         self.assertIn("g.END_EVENT_ID IS NULL", CHAIN["CURRENT_SQL"])
         self.assertNotIn("history_long", CHAIN["CURRENT_SQL"])
+
+    def test_calibration_uses_unique_nested_wait_in_same_connection(self):
+        client = Mock()
+        wait = {"thread": 41, "event": 10, "name": CHAIN["WAIT_CLOCK"], "start_ps": 9001, "end_ps": 9050}
+        event = {"thread": 41, "event": 9, "start_ps": 101, "end_ps": 160, "wait": wait}
+        client.query.side_effect = [[b"0\tvx0053-clock-1"], [json.dumps(event).encode()]]
+        marker = HISTORY["calibrate"](client, 1, CHAIN)
+        self.assertEqual((marker["wait"]["sent_ns"], marker["wait"]["received_ns"]),
+                         (marker["sent_ns"], marker["received_ns"]))
+        lookup = client.query.call_args.args[0]
+        self.assertIn("w.THREAD_ID=s.THREAD_ID", lookup)
+        self.assertIn("w.EVENT_ID > s.EVENT_ID AND w.EVENT_ID <= s.END_EVENT_ID", lookup)
+        for candidates in ([], [b"{}", b"{}"]):
+            client.query.side_effect = [[b"0\tvx0053-clock-1"], candidates]
+            with self.assertRaisesRegex(RuntimeError, "缺失或不唯一"):
+                HISTORY["calibrate"](client, 1, CHAIN)
 
     def test_current_sampler_records_bounded_queries_and_failure(self):
         with TemporaryDirectory() as scratch:

@@ -72,6 +72,35 @@ class CommitReviewTest(unittest.TestCase):
             marker["received_ns"] += 4 * MS
         self.assertEqual(review(sample, event_rows)["samples"][0]["status"], "clock_gap")
 
+    def test_wait_clock_uses_its_own_origin_for_coverage_and_background_overlap(self):
+        lag = 870 * MS * 1000
+        sync = event(5, 2, 900, 990, kind="waits", operation="sync")
+        sync.update(session=None, thread_name="thread/innodb/log_writer_thread")
+        capture = records(event(1, 8, 22, 148), sync)
+        legacy = review(lease((8, 20, 150)), capture)
+        self.assertEqual(legacy["background_sync_timebase"], "legacy_wait_clock_unavailable")
+        self.assertEqual(legacy["samples"][0]["overlapping_background_sync"], [])
+        capture[0]["wait_clock"] = "sleep_condition"
+        for i, marker in enumerate(capture[1:3], 1):
+            end_ps = marker["end_ps"] + lag
+            marker.update(thread=70, event=i * 10,
+                          wait={"name": "wait/synch/cond/sql/Item_func_sleep::cond", "thread": 70,
+                                "event": i * 10 + 1, "start_ps": end_ps - 1000, "end_ps": end_ps,
+                                "sent_ns": marker["sent_ns"], "received_ns": marker["received_ns"]})
+        capture[3].update(wait_from_ps=lag, wait_to_ps=lag + 500 * MS * 1000)
+        waits_coverage = next(r for r in capture[3]["rows"] if r["type"] == "coverage" and r["kind"] == "waits")
+        waits_coverage.update(rows=100, oldest_ps=lag - 1)
+        fixed = review(lease((8, 20, 150)), capture)
+        self.assertEqual(fixed["coverage_gaps"], [])
+        self.assertEqual(fixed["background_sync_timebase"], "calibrated_wait")
+        overlap, = fixed["samples"][0]["overlapping_background_sync"]
+        self.assertEqual(overlap["start_bounds_ns"], [OFFSET + 30 * MS - 200_000, OFFSET + 30 * MS + 200_000])
+        waits_coverage["oldest_ps"] = lag + 1
+        self.assertEqual(review(lease((8, 20, 150)), capture)["coverage_gaps"][0]["wait_from_ps"], lag)
+        capture[3]["wait_from_ps"] = capture[3]["from_ps"]
+        with self.assertRaisesRegex(ValueError, "WAIT 批次水位"):
+            review(lease((8, 20, 150)), capture)
+
     def test_incomplete_capture_rejected(self):
         with self.assertRaisesRegex(ValueError, "未完成"):
             review(lease((8, 20, 150)), records(event(1, 8, 22, 148))[:-1])

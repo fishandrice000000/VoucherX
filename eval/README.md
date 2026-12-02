@@ -14,7 +14,7 @@
 | [006](006-cpu-operating-range/README.md) | 当前配置下的 CPU 50%–70% 运行区间 | [006-1](006-cpu-operating-range/006-1.md) 已收工，采用 175+10 基线；共 12 轮整窗通过，175 档六个长窗 CPU 均值 65.47%–66.10%，偶发短时波动经用户接受并保留记录 |
 | [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
 | [008-1](008-consumer-concurrency/README.md) | 245+10 反复突发下的发券消费并发对照 | [五对实测](008-consumer-concurrency/008-1.md)中，并发 16 合格 5/5，并发 18 合格 4/5，终态 P99 配对降幅中位数为 3.47%，保留 16 |
-| [008-2](008-2-consumer-concurrency/README.md) | 发券消费并发 16、18、20 的三档对照 | 每档三轮，复核慢提交、消费排队与高峰终态 P99 |
+| [008-2](008-2-consumer-concurrency/README.md) | 发券消费并发 16、18、20 的三档对照 | [九轮结果](008-2-consumer-concurrency/008-2.md)中，18 和 20 各合格 3/3，相对 16 的高峰终态 P99 配对降幅中位数分别为 18.87% 和 12.37%，优先复验 18 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

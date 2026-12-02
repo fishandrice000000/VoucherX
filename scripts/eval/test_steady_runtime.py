@@ -8,7 +8,7 @@ from runpy import run_path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from steady_runtime import components, cpu_target, evaluate_trial, recount, report_results, score_sql_review, validate_tracing
 
@@ -34,6 +34,26 @@ def cpu_records(folder):
 
 
 class SteadyRuntimeTest(unittest.TestCase):
+    def test_missing_commit_write_class_can_be_scored_in_target_window(self):
+        options = SimpleNamespace(measurement={"warmup_seconds": 90}, observation={}, workload=None,
+                                  probes={"pool_leases": True, "commit_details": True, "sql_details": False},
+                                  targets={}, effective_app={"voucherx.redemption.database.maximum-pool-size": 4})
+        trial = SimpleNamespace(name="diagnosis", kind="mixed", tracing=False, options=options)
+        measure = lambda *args: {"invalid": [], "service_cpu_segments_pct": [60]}
+        review = Mock(return_value={"paired_by_stage": {"CLAIM_WRITE": 2, "GRANT_WRITE": 3},
+                                    "pair_counts": {}, "coverage_gaps": []})
+        loaded = (SimpleNamespace(measure=measure), {"review_commits": review, "score_probe": Mock()}, {})
+        legacy = evaluate_trial(Path("."), trial, {}, loaded)
+        self.assertEqual(["commit_details"], legacy["invalid"])
+        options.observation["commit_pairing_scope"] = "target_window"
+        result = evaluate_trial(Path("."), trial, {}, loaded)
+        self.assertEqual([], result["invalid"])
+        self.assertEqual(["REDEMPTION"], result["commit_diagnostics"]["missing_write_stages"])
+        review.side_effect = ValueError("提交采集未完成")
+        damaged = evaluate_trial(Path("."), trial, {}, loaded)
+        self.assertEqual(["commit_details"], damaged["invalid"])
+        self.assertEqual("提交采集未完成", damaged["commit_diagnostics"]["error"])
+
     def test_legacy_report_uses_original_aggregator_without_new_qualification(self):
         rows = [{"round": "old", "invalid": [], "failures": []}]
         called = []

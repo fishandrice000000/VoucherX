@@ -184,10 +184,6 @@ def review_diagnosis(folder, window):
     if (window["run_id"], window["round"], window["steady_start_ns"]) != (run_id, name, anchor) or report["round"] != name:
         raise ValueError("诊断窗口与本轮运行标识、轮次或稳态起点不一致")
     result = {"run_id": run_id, "round": name, "steady_start_ns": anchor, "evidence_sufficient": False}
-    target = window["target"]
-    if target is None:
-        return {**result, "reasons": ["target_not_reproduced"]}
-
     lease = read(folder / "pool-leases.json")
     lease_anchor = lease["steadyStartNs"]
     if (lease_anchor != read(folder / "pool-lease-clock.json")["steadyStartNs"]
@@ -209,6 +205,10 @@ def review_diagnosis(folder, window):
                           (("type", "setup"), ("run", run_id), ("round", name), ("grant_sql", False))):
         raise ValueError("MySQL 提交采集缺少本轮运行、轮次或探针标识")
     review = PAIR["review"](lease, records)
+    # 采集来源和完整性通过后，缺少目标事件才属于可在下一对重试的证据不足。
+    target = window["target"]
+    if target is None:
+        return {**result, "reasons": ["target_not_reproduced"], "whole_round_jdbc_counts": review["jdbc_counts"]}
     setup = records[0]
     clocks = {row["end_ps"]: row for row in records if row["type"] == "calibration"}
     batches = collection_intervals(records, clocks, target["start_ns"], target["end_ns"])

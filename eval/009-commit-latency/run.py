@@ -1,4 +1,4 @@
-"""生成 009-1 冻结输入，在 WSL 内按参照、诊断的交叉顺序执行两对试次。"""
+"""生成 009-1 冻结输入，在 WSL 逐对核实慢提交证据，最多执行三对。"""
 
 import argparse
 from copy import deepcopy
@@ -18,7 +18,7 @@ ROOT = HERE.parents[1]
 BASELINE = HERE.parent / "008-consumer-concurrency/008-3-steady.toml"
 ENTRY = ROOT / "scripts/eval/run.py"
 CONCURRENCY = "voucherx.claim.delivery.consumer-concurrency"
-ORDERS = (("reference", "diagnosis"), ("diagnosis", "reference"))
+ORDERS = (("reference", "diagnosis"), ("diagnosis", "reference"), ("reference", "diagnosis"))
 # 复用评测归档的 TOML 序列化、摘要和原子 JSON 回执。
 ARCHIVE = run_path(str(HERE.parent / "007-scenario-baselines/execute.py"))
 save = ARCHIVE["save"]
@@ -26,9 +26,10 @@ digest = ARCHIVE["digest"]
 
 
 def prepare(out):
-    """从同一份 008-3 输入派生两对，只改变轮序、消费并发和诊断组探针。"""
+    """从同一份 008-3 输入派生三对可用配置，冻结轮序、消费并发和诊断组探针。"""
     source = tomllib.loads(BASELINE.read_text())
     source["app"][CONCURRENCY] = 18
+    source["observation"]["commit_pairing_scope"] = "target_window"
     template, = source["rounds"]
     source["rounds"] = [
         dict(deepcopy(template), name=name, observation={"probes": {"commit_details": name == "diagnosis"}})
@@ -37,7 +38,7 @@ def prepare(out):
     out.mkdir(parents=True, exist_ok=True)
     pairs = []
     # 任务或预览使用新目录，已有回执和配置保留供复核。
-    for entry in ("schedule.json", "pairs.json", "pair-01", "pair-02"):
+    for entry in ("schedule.json", "pairs.json", "pair-01", "pair-02", "pair-03"):
         if (out / entry).exists():
             raise FileExistsError(out / entry)
     for number, order in enumerate(ORDERS, 1):
@@ -48,7 +49,7 @@ def prepare(out):
         path.write_text(ARCHIVE["toml_text"](source))
         pairs.append({"pair": number, "directory": folder.name, "order": list(order),
                       "config_sha256": digest(path)})
-    schedule = {"experiment": "009-1", "baseline": str(BASELINE.relative_to(ROOT)),
+    schedule = {"experiment": "009-1", "max_pairs": len(pairs), "baseline": str(BASELINE.relative_to(ROOT)),
                 "baseline_sha256": digest(BASELINE), "cooldown_seconds": source["batch"]["cooldown_seconds"],
                 "pairs": pairs}
     save(out / "schedule.json", schedule)
@@ -78,10 +79,31 @@ def run_batch(folder):
     return code
 
 
+def job_receipt(path):
+    """从共用结果根读取任务标识，兼容其他批次的数组格式。"""
+    try:
+        value = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def check_prior_runs(results):
+    """正式任务持有 WSL 源码锁时核对旧回执，防止换任务目录后重新分配三对额度。"""
+    for receipt in sorted(results.glob("*/pairs.json")):
+        prior = job_receipt(receipt)
+        if not prior and job_receipt(receipt.with_name("schedule.json")).get("experiment") == "009-1":
+            raise ValueError(f"009-1 原任务回执无法读取，请核对 {receipt}")
+        if prior.get("experiment") == "009-1" and (
+                prior.get("started_pairs", 0) or any("started_at" in pair for pair in prior["pairs"])):
+            raise ValueError(f"009-1 已启动过正式试次，请接回原任务 {receipt.parent.name} 并查看 {receipt}")
+
+
 def execute(out, review_pair, summarize):
     """逐对保留原始回执、核对制品和逻辑计划，再根据目标窗口证据决定下一对。"""
     schedule = prepare(out)
-    state = {"experiment": "009-1", "status": "running", "started_at": time.time(), "pairs": []}
+    state = {"experiment": "009-1", "max_pairs": schedule["max_pairs"], "status": "running", "started_at": time.time(),
+             "started_pairs": 0, "pairs": []}
     receipt = out / "pairs.json"
     save(receipt, state)
     reviews = []
@@ -104,6 +126,7 @@ def execute(out, review_pair, summarize):
                 if digest(path) != expected:
                     raise ValueError(f"冻结文件发生变化 {path}")
             current.update(status="running", started_at=time.time())
+            state["started_pairs"] += 1
             save(receipt, state)
             print(f"开始第 {pair['pair']} 对，顺序 {' → '.join(pair['order'])}", flush=True)
             code = run_batch(folder)
@@ -122,7 +145,8 @@ def execute(out, review_pair, summarize):
             save(folder / "review.json", review)
             reviews.append(review)
             state["summary"] = summarize(reviews)
-            current["review"] = f"{folder.name}/review.json"
+            current.update(review=f"{folder.name}/review.json", classification=review["classification"],
+                           reason=review["reason"])
             if code or batch["status"] != "completed" or batch["stop_reason"] or any(
                     row["invalid"] or row["exit_status"] != 0 for row in attempts):
                 raise ValueError(f"第 {pair['pair']} 对通用批次未通过计量或退出核验，见 batch-summary.json")
@@ -131,13 +155,21 @@ def execute(out, review_pair, summarize):
                 raise ValueError("试次逻辑请求计划摘要不一致")
             plan = hashes[0]
             current["logical_sha256"] = plan
-            if review["can_continue"] is not True:
-                raise ValueError(f"第 {pair['pair']} 对停止，{review['reason']}")
+            decision = state["summary"]["decision"]
+            if decision not in ("sufficient", "insufficient"):
+                reason = ", ".join(state["summary"].get("reasons", [])) or review["reason"]
+                raise ValueError(f"第 {pair['pair']} 对停止，{reason}")
             current["status"] = "reviewed"
             save(receipt, state)
             print(f"第 {pair['pair']} 对完成，{review['reason']}", flush=True)
-        if state["summary"]["evidence_replicated"] is not True:
-            raise ValueError("两个独立诊断试次的慢窗证据未通过复核")
+            if decision == "sufficient":
+                state.update(status="completed", stop_reason="evidence_sufficient", finished_at=time.time())
+                save(receipt, state)
+                return 0
+        state.update(status="exhausted", stop_reason="pair_limit_reached", finished_at=time.time())
+        save(receipt, state)
+        print("三对均已复核，证据仍不足，详见逐对回执。", flush=True)
+        return 1
     except BaseException as error:
         reason = f"{type(error).__name__}: {error}"
         if current is not None:
@@ -148,14 +180,12 @@ def execute(out, review_pair, summarize):
         state.update(status="stopped", stop_reason=reason, finished_at=time.time())
         save(receipt, state)
         raise
-    state.update(status="completed", finished_at=time.time())
-    save(receipt, state)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--prepare", type=Path, metavar="DIR", help="仅生成两对配置和调度表")
+    action.add_argument("--prepare", type=Path, metavar="DIR", help="仅生成最多三对的配置和调度表")
     action.add_argument("--run", action="store_true", help="在 WSL start-job.sh 分配的结果目录执行")
     args = parser.parse_args(argv)
     if args.prepare:
@@ -163,8 +193,10 @@ def main(argv=None):
         return
     if not os.environ.get("VOUCHERX_RESULT_DIR"):
         parser.error("--run 需要 start-job.sh 提供 VOUCHERX_RESULT_DIR")
+    out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve()
+    check_prior_runs(out.parent)
     from report import review_pair, summarize
-    execute(Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(), review_pair, summarize)
+    return execute(out, review_pair, summarize)
 
 
 def interrupted(signum, _frame):
@@ -174,4 +206,4 @@ def interrupted(signum, _frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
-    main()
+    raise SystemExit(main())

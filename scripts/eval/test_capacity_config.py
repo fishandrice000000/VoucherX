@@ -120,6 +120,16 @@ class CapacityConfigurationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OTel"):
             self.parse(document)
 
+    def test_commit_pairing_scope_inheritance_and_invalid_value(self):
+        self.document["observation"]["commit_pairing_scope"] = "target_window"
+        self.document["rounds"][1]["observation"] = {"commit_pairing_scope": "whole_round"}
+        rounds = self.parse(self.document).rounds
+        self.assertEqual("target_window", rounds["a"].options.observation["commit_pairing_scope"])
+        self.assertEqual("whole_round", rounds["b"].options.observation["commit_pairing_scope"])
+        self.document["observation"]["commit_pairing_scope"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "commit_pairing_scope"):
+            self.parse(self.document)
+
     def test_cpu_collector_masks_and_target_bounds(self):
         with (patch("experiment.os.sched_getaffinity", return_value=set(range(12))),
               patch("experiment.shutil.which", return_value="/usr/bin/taskset")):

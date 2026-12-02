@@ -20,11 +20,10 @@ class BatchTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.calls = []
-        self.plan = ["same", "same"]
-        self.accept = [True, True]
+        self.plan = ["same"] * 3
+        self.outcomes = ["insufficient", "insufficient", "sufficient"]
         self.clock = 0
-        self.replication = True
-        # 只模拟外部制品的摘要，实际核对两份派生 TOML。
+        # 只模拟外部制品的摘要，实际核对三份派生 TOML。
         real_digest = runner.digest
         fake_digest = lambda path: real_digest(path) if isinstance(path, Path) else "binary-sha"
         self.addCleanup(patch.stopall)
@@ -50,10 +49,10 @@ class BatchTests(unittest.TestCase):
     def review(self, folder, number):
         self.assertEqual(self.root / f"pair-{number:02d}", folder)
         self.clock += 4
-        return {"can_continue": self.accept[number - 1], "reason": "quality-fixture"}
+        return {"classification": self.outcomes[number - 1], "reason": f"fixture-{number}"}
 
     def summarize(self, reviews):
-        return {"evidence_replicated": len(reviews) == 2 and self.replication}
+        return {"decision": reviews[-1]["classification"]}
 
     def state(self):
         return json.loads((self.root / "pairs.json").read_text())
@@ -61,10 +60,14 @@ class BatchTests(unittest.TestCase):
     def test_prepare_effective_inputs_and_exclusive_output(self):
         source = tomllib.loads(runner.BASELINE.read_text())
         runner.main(["--prepare", str(self.root)])
+        self.assertEqual(json.loads((self.root / "schedule.json").read_text())["max_pairs"], 3)
+        self.assertEqual(runner.ORDERS, (("reference", "diagnosis"), ("diagnosis", "reference"),
+                                         ("reference", "diagnosis")))
         for number, order in enumerate(runner.ORDERS, 1):
             derived = tomllib.loads((self.root / f"pair-{number:02d}/input.toml").read_text())
             self.assertEqual(derived["batch"].pop("sequence"), list(order))
             self.assertEqual(derived["app"][runner.CONCURRENCY], 18)
+            self.assertEqual(derived["observation"].pop("commit_pairing_scope"), "target_window")
             self.assertEqual(list(derived["rounds"]), [
                 {"name": name, "observation": {"probes": {"commit_details": name == "diagnosis"}}}
                 for name in ("reference", "diagnosis")])
@@ -77,38 +80,72 @@ class BatchTests(unittest.TestCase):
         self.launch.assert_not_called()
         self.assertFalse((self.root / "pairs.json").exists())
 
-    def test_both_pairs_and_cooldown_from_child_exit(self):
-        runner.execute(self.root, self.review, self.summarize)
-        self.assertEqual(self.calls, [list(order) for order in runner.ORDERS])
-        self.sleep.assert_called_once_with(56)
-        state = self.state()
-        self.assertEqual(state["status"], "completed")
-        self.assertTrue(state["summary"]["evidence_replicated"])
-        self.assertEqual(state["pairs"][1]["cooldown_seconds"], 60)
-        self.assertEqual([pair["exit_status"] for pair in state["pairs"]], [0, 0])
-
-    def test_first_pair_gap_stops_before_reversed_pair(self):
-        self.accept[0] = False
-        with self.assertRaisesRegex(ValueError, "quality-fixture"):
-            runner.execute(self.root, self.review, self.summarize)
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.state()["status"], "stopped")
-        self.assertFalse(json.loads((self.root / "pair-01/review.json").read_text())["can_continue"])
-        self.assertFalse((self.root / "pair-02/report").exists())
-
-    def test_distinct_pair_plan_or_replication_failure_is_archived(self):
-        for label in ("plan", "replication"):
-            with self.subTest(label=label):
-                previous = self.root
-                self.root = previous / label
+    def test_stops_at_first_sufficient_pair(self):
+        root = self.root
+        for first_sufficient in (1, 2, 3):
+            with self.subTest(first_sufficient=first_sufficient):
+                self.root = root / str(first_sufficient)
                 self.calls.clear()
-                self.plan[1] = "changed" if label == "plan" else "same"
-                self.replication = label != "replication"
-                with self.assertRaises(ValueError):
-                    runner.execute(self.root, self.review, self.summarize)
-                self.assertEqual(self.state()["status"], "stopped")
-                self.assertEqual(len(self.state()["pairs"]), 2)
-                self.root = previous
+                self.sleep.reset_mock()
+                self.outcomes = ["insufficient"] * (first_sufficient - 1) + ["sufficient"]
+                self.assertEqual(runner.execute(self.root, self.review, self.summarize), 0)
+                self.assertEqual(self.calls, [list(order) for order in runner.ORDERS[:first_sufficient]])
+                self.assertEqual([call.args for call in self.sleep.call_args_list], [(56,)] * (first_sufficient - 1))
+                state = self.state()
+                self.assertEqual((state["status"], state["stop_reason"]), ("completed", "evidence_sufficient"))
+                self.assertEqual(state["started_pairs"], first_sufficient)
+                self.assertEqual([p["exit_status"] for p in state["pairs"]], [0] * first_sufficient)
+                self.assertEqual([p["classification"] for p in state["pairs"]], self.outcomes)
+                self.assertEqual([p["cooldown_seconds"] for p in state["pairs"][1:]], [60] * (first_sufficient - 1))
+                self.assertFalse((self.root / f"pair-{first_sufficient + 1:02d}/report").exists())
+
+    def test_third_insufficient_pair_exhausts_budget(self):
+        self.outcomes = ["insufficient"] * 3
+        self.assertEqual(runner.execute(self.root, self.review, self.summarize), 1)
+        state = self.state()
+        self.assertEqual(self.calls, [list(order) for order in runner.ORDERS])
+        self.assertEqual((state["status"], state["stop_reason"]), ("exhausted", "pair_limit_reached"))
+        self.assertEqual(state["started_pairs"], 3)
+        self.assertEqual(len(state["pairs"]), 3)
+        for pair in state["pairs"]:
+            self.assertEqual(json.loads((self.root / pair["review"]).read_text())["classification"], "insufficient")
+
+    def test_new_job_cannot_reset_started_pair_budget(self):
+        new_job = self.root / "second-job"
+        old_receipt = self.root / "first-job" / "pairs.json"
+        for state in ({"started_pairs": 1, "pairs": []}, {"pairs": [{"started_at": 1.0}]}):
+            with self.subTest(state=state):
+                runner.save(old_receipt, {"experiment": "009-1", **state})
+                with patch.dict(runner.os.environ, VOUCHERX_RESULT_DIR=str(new_job)):
+                    with self.assertRaisesRegex(ValueError, "first-job"):
+                        runner.main(["--run"])
+                self.launch.assert_not_called()
+                self.assertFalse(new_job.exists())
+
+    def test_zero_started_preview_and_other_experiments_preserve_budget(self):
+        runner.prepare(self.root / "preview")
+        runner.save(self.root / "preflight" / "pairs.json",
+                    {"experiment": "009-1", "started_pairs": 0, "pairs": [{"status": "stopped"}]})
+        runner.save(self.root / "other" / "pairs.json", {"experiment": "008-3", "started_pairs": 6})
+        new_job = self.root / "formal"
+        with patch.dict(runner.os.environ, VOUCHERX_RESULT_DIR=str(new_job)):
+            with patch.object(runner, "execute", return_value=0) as execute:
+                self.assertEqual(runner.main(["--run"]), 0)
+                self.assertEqual(execute.call_args.args[0], new_job)
+
+    def test_invalid_pair_is_not_retried(self):
+        self.outcomes[0] = "invalid"
+        with self.assertRaisesRegex(ValueError, "fixture-1"):
+            runner.execute(self.root, self.review, self.summarize)
+        self.assertEqual(self.state()["status"], "stopped")
+        self.assertEqual(self.state()["started_pairs"], 1)
+
+    def test_plan_mismatch_stops_before_third_pair(self):
+        self.plan[1] = "changed"
+        with self.assertRaisesRegex(ValueError, "计划摘要不一致"):
+            runner.execute(self.root, self.review, self.summarize)
+        self.assertEqual(self.state()["status"], "stopped")
+        self.assertEqual(self.state()["started_pairs"], 2)
 
     def test_incomplete_batch_records_measurement_and_exit(self):
         def interrupted_batch(folder):

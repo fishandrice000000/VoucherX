@@ -13,6 +13,7 @@
 | [WSL 容量任务](../remote-test/run-capacity.sh) | 一次构建、tmux、源码锁及校时管理 |
 | [006 CPU 区间探索](../../eval/006-cpu-operating-range/README.md) | 50%–70% CPU 目标、本轮配置与结果入口 |
 | [007 场景基线](../../eval/007-scenario-baselines/README.md) | 五类场景目录、175 既有基线与四个待探索候选 |
+| [009-1 目标窗提交诊断](../../eval/009-commit-latency/009-1.md) | 逐对配对 JDBC 与 MySQL 提交，证据充足即止，最多三对 |
 | [容量指标手册](../../eval/metrics.md) | 计量有效性、业务验收和资源指标口径 |
 
 下面保留原有 SPEC 06 场景和不含 `[measurement]` 的容量配置说明。新稳态实验的完整操作以[使用说明](usage.md)为准。

@@ -140,9 +140,15 @@ class DiagnosisTest(unittest.TestCase):
 
     def test_no_target_does_not_substitute_another_commit(self):
         self.window["target"] = None
-        result = review(self.folder, self.window)
+        result = self.diagnose()
         self.assertFalse(result["evidence_sufficient"])
         self.assertEqual(result["reasons"], ["target_not_reproduced"])
+
+    def test_missing_target_does_not_hide_incomplete_capture(self):
+        self.window["target"] = None
+        self.events.pop()
+        with self.assertRaisesRegex(ValueError, "采集未完成"):
+            self.diagnose()
 
 
 if __name__ == "__main__":

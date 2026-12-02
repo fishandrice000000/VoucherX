@@ -14,7 +14,7 @@
 | [006](006-cpu-operating-range/README.md) | 当前配置下的 CPU 50%–70% 运行区间 | [006-1](006-cpu-operating-range/006-1.md) 已收工，采用 175+10 基线；共 12 轮整窗通过，175 档六个长窗 CPU 均值 65.47%–66.10%，偶发短时波动经用户接受并保留记录 |
 | [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
 | [008](008-consumer-concurrency/README.md) | 发券消费并发 16、18、20 对照 | [008-1](008-consumer-concurrency/008-1.md) 和 [008-2](008-consumer-concurrency/008-2.md) 比较反复突发，[008-3](008-consumer-concurrency/008-3.md) 比较持续负载。依据 008-2 和 008-3，默认并发选定为 18 |
-| [009](009-commit-latency/README.md) | 多连接慢提交来源 | [009-1](009-commit-latency/009-1.md) 已归档方案和设施，175+10、并发 18，比较 JDBC 与 MySQL 的提交及结束时刻。正式试次待执行 |
+| [009](009-commit-latency/README.md) | 多连接慢提交来源 | [009-1](009-commit-latency/009-1.md) 固定 175+10、并发 18，每对后复核证据，足够即止，最多三对。正式试次待执行 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

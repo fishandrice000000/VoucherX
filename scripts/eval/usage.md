@@ -414,6 +414,7 @@ bsp_schedule_delay_ms = 200
 | `application_interval_ms` | 250 | 消费诊断应用采样间隔，正整数毫秒 |
 | `lock_interval_ms` | 1000 | MySQL 锁和等待计数采样间隔，正整数毫秒 |
 | `broker_interval_ms` | 1000 | Broker 位点采样目标间隔，正整数毫秒 |
+| `commit_pairing_scope` | `whole_round` | 开启提交明细时，默认核对整轮所有预期写类均有配对。`target_window` 保留整轮缺失写类的回执，由批次工具判断目标窗内的配对是否足够。采集损坏仍计为无效 |
 | `driver_gc_disabled` | `true` | 负载期间关闭发生器 Python 循环 GC，退出后恢复原状态 |
 
 006 的基础采样间隔显式固定为 1000 ms。探针采集、依赖及完整性要求随有效配置记录。

@@ -1,4 +1,4 @@
-"""通过小型双配对原始归档，复核 009-1 从请求时间线到跨轮验收的入口。"""
+"""通过合成原始归档，复核 009-1 的证据、按需配对与执行回执。"""
 
 import hashlib
 import json
@@ -7,7 +7,7 @@ from runpy import run_path
 from tempfile import TemporaryDirectory
 import unittest
 
-from report import review_pair, summarize
+from report import main, replay, review_pair, summarize
 
 
 HERE = Path(__file__).resolve().parent
@@ -85,13 +85,19 @@ def trial(pair, name, ordinal, origin, *, driver="8-9", seed=123):
             "configuration_sha256": config_hash, "observed_configuration_sha256": config_hash}
 
 
-def build_pair(root, number, origin, *, diagnosis_driver="8-9", diagnosis_seed=123, exit_code=0):
+def build_pair(root, number, origin, *, diagnosis_driver="8-9", diagnosis_seed=123, exit_code=0, reproduced=True):
     folder = root / f"pair-{number:02d}"
-    order = ("reference", "diagnosis") if number == 1 else ("diagnosis", "reference")
+    order = ("reference", "diagnosis") if number % 2 else ("diagnosis", "reference")
     attempts = []
     for idx, name in enumerate(order, 1):
         opts = {"driver": diagnosis_driver, "seed": diagnosis_seed} if name == "diagnosis" else {}
-        attempts.append(trial(folder, name, idx, origin if name == "diagnosis" else origin - SECOND, **opts))
+        row = trial(folder, name, idx, origin if name == "diagnosis" else origin - SECOND, **opts)
+        attempts.append(row)
+        if name == "diagnosis" and not reproduced:
+            path = folder / "report" / row["directory"] / "report" / name / "pool-leases.json"
+            leases = json.loads(path.read_bytes())
+            leases["tails"] = {}
+            write(path, leases)
     write(folder / "report/batch-summary.json", {"status": "completed", "stop_reason": None, "attempts": attempts})
     (folder / "exit.status").write_text(f"{exit_code}\n")
     return folder
@@ -104,32 +110,102 @@ class PairReportTests(unittest.TestCase):
         self.root = Path(workspace.name)
         self.origin = COMMIT["OFFSET"]
 
-    def test_four_raw_trials_replicate_two_independent_windows(self):
-        pairs = [review_pair(build_pair(self.root, n, self.origin + n * 400 * SECOND), n) for n in (1, 2)]
-        for pair in pairs:
-            self.assertTrue(pair["can_continue"], pair)
-            evidence = pair["trials"]["diagnosis"]["diagnosis"]
-            self.assertEqual(evidence["cluster_counts"]["eligible_paired_sessions"], [8, 9])
-        result = summarize(pairs)
-        self.assertTrue(result["evidence_replicated"])
-        self.assertEqual(result["business_passed_trials"], 4)
-
-    def test_distinct_order_does_not_turn_same_origin_into_replication(self):
-        pairs = [review_pair(build_pair(self.root, n, self.origin), n) for n in (1, 2)]
-        result = summarize(pairs)
-        self.assertEqual(result["quality_pairs"], 2)
-        self.assertEqual(result["distinct_diagnostic_trials"], 1)
+    def test_one_valid_pair_supplies_evidence(self):
+        pair = review_pair(build_pair(self.root, 1, self.origin), 1)
+        self.assertEqual(pair["classification"], "sufficient")
+        evidence = pair["trials"]["diagnosis"]["diagnosis"]
+        self.assertEqual(evidence["cluster_counts"]["eligible_paired_sessions"], [8, 9])
+        result = summarize([pair])
+        self.assertEqual((result["decision"], result["first_sufficient_pair"], result["business_passed_trials"]),
+                         ("sufficient", 1, 2))
         self.assertFalse(result["evidence_replicated"])
+
+    def test_distinct_order_does_not_turn_same_origin_into_an_independent_trial(self):
+        pairs = [review_pair(build_pair(self.root, n, self.origin, reproduced=n == 2), n) for n in (1, 2)]
+        result = summarize(pairs)
+        self.assertEqual(result["decision"], "invalid")
+        self.assertIn("duplicate_diagnostic_trial", result["reasons"])
+
+    def test_cross_pair_plan_check_includes_insufficient_pairs(self):
+        pairs = [review_pair(build_pair(self.root, n, self.origin + n * 400 * SECOND, reproduced=n == 2), n)
+                 for n in (1, 2)]
+        # 模拟两对共同输入漂移，每一对内部的参照与诊断仍一致。
+        for arm in pairs[0]["trials"].values():
+            arm["settings"]["jar_sha256"] = "older"
+        result = summarize(pairs)
+        self.assertEqual(result["decision"], "invalid")
+        self.assertIn("cross_pair_mismatch:jar_sha256", result["reasons"])
+
+    def archive(self, outcomes, *, legacy=False):
+        limit = 2 if legacy else 3
+        schedule = {"pairs": [{"pair": n} for n in range(1, limit + 1)]}
+        entries = []
+        for n, found in enumerate(outcomes, 1):
+            build_pair(self.root, n, self.origin + n * 400 * SECOND, reproduced=found)
+            entries.append({"pair": n, "started_at": n})
+        status = "completed" if any(outcomes) else "exhausted"
+        job = {"status": status, "pairs": entries}
+        if not legacy:
+            job.update(max_pairs=limit, started_pairs=len(outcomes),
+                       stop_reason="evidence_sufficient" if any(outcomes) else "pair_limit_reached")
+            schedule["max_pairs"] = limit
+        write(self.root / "pairs.json", job)
+        write(self.root / "schedule.json", schedule)
+        (self.root / "exit.status").write_text("0" if any(outcomes) else "1")
+
+    def test_early_success_ignores_unused_inputs(self):
+        self.archive([True])
+        for number in (2, 3):
+            write(self.root / f"pair-{number:02d}/input.toml", "")
+        doc = replay(self.root)
+        self.assertEqual(doc["summary"]["started_pairs"], 1)
+        self.assertEqual(doc["summary"]["review_errors"], [])
+        self.assertEqual(main([str(self.root), "--out", str(self.root / "replay.json")]), 0)
+
+    def test_second_then_third_decisions_and_exhaustion(self):
+        for outcomes, decision in (([False, True], "sufficient"), ([False, False, True], "sufficient"),
+                                   ([False, False, False], "insufficient")):
+            with self.subTest(outcomes=outcomes), TemporaryDirectory() as directory:
+                self.root = Path(directory)
+                self.archive(outcomes)
+                doc = replay(self.root)
+                self.assertEqual(doc["summary"]["decision"], decision)
+                self.assertEqual(doc["summary"]["review_errors"], [])
+                self.assertEqual(doc["summary"]["reviewed_trials"], len(outcomes) * 2)
+                self.assertIn("target_not_reproduced", doc["pairs"][0]["reasons"])
+                self.assertEqual(main([str(self.root), "--out", str(self.root / "replay.json")]),
+                                 0 if any(outcomes) else 1)
+
+    def test_run_after_sufficient_pair_is_flagged(self):
+        self.archive([True, True])
+        data = replay(self.root)["summary"]
+        self.assertEqual(data["decision"], "invalid")
+        self.assertIn("pair_started_after_stop", data["reasons"])
+
+    def test_abnormal_extra_started_pair_is_detected_without_batch_receipt(self):
+        self.archive([True])
+        (self.root / "pair-04/report").mkdir(parents=True)
+        data = replay(self.root)["summary"]
+        self.assertIn("unexpected_pair:pair-04", data["review_errors"])
+        self.assertEqual(main([str(self.root), "--out", str(self.root / "replay.json")]), 1)
+
+    def test_legacy_two_pair_archive_keeps_original_replication_result(self):
+        self.archive([True, True], legacy=True)
+        data = replay(self.root)["summary"]
+        self.assertEqual(data["policy"], "fixed_two_pairs")
+        self.assertEqual(data["decision"], "sufficient")
+        self.assertTrue(data["evidence_replicated"])
+        self.assertEqual(data["review_errors"], [])
 
     def test_different_effective_driver_or_shared_setting_blocks_pair(self):
         for name, opts in [("driver", {"diagnosis_driver": "8"}), ("seed", {"diagnosis_seed": 124})]:
             with self.subTest(name=name):
                 pair = review_pair(build_pair(self.root / name, 1, self.origin, **opts), 1)
-                self.assertFalse(pair["can_continue"])
+                self.assertEqual(pair["classification"], "invalid")
 
     def test_batch_summary_cannot_override_real_exit(self):
         folder = build_pair(self.root, 1, self.origin, exit_code=143)
-        self.assertFalse(review_pair(folder, 1)["can_continue"])
+        self.assertEqual(review_pair(folder, 1)["classification"], "invalid")
 
     def test_worker_exit_and_frozen_input_are_independently_checked(self):
         folder = build_pair(self.root, 1, self.origin)
@@ -137,7 +213,7 @@ class PairReportTests(unittest.TestCase):
         (attempts[0] / "exit.status").write_text("143\n")
         write(attempts[1] / "input-plan.json", {})
         pair = review_pair(folder, 1)
-        self.assertFalse(pair["can_continue"])
+        self.assertEqual(pair["classification"], "invalid")
         self.assertIn("worker_exit_mismatch", pair["trials"]["reference"]["review_errors"])
         self.assertIn("input_plan_mismatch", pair["trials"]["diagnosis"]["settings"]["invalid"])
 

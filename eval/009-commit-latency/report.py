@@ -1,4 +1,4 @@
-"""从 009-1 原始轮次复核生效配置、两组开销与两个独立诊断窗。"""
+"""从 009-1 原始轮次复核生效配置、两组开销及逐对证据决策。"""
 
 import argparse
 import hashlib
@@ -118,13 +118,16 @@ def window_metrics(trial):
     return result
 
 
+COMPARISON_KEYS = ("logical_sha256", "common_configuration_sha256", "jar_sha256", "agent_sha256")
+
+
 def review_pair(pair_dir, pair_number):
     """按实际执行顺序读取一对；计量、业务性能和目标事件的证据分别保存。"""
-    if pair_number not in (1, 2):
-        raise ValueError("009-1 包含第 1、2 对")
+    if not 1 <= pair_number <= 3:
+        raise ValueError("009-1 最多三对")
     base = pair_dir / "report"
     batch = read(base / "batch-summary.json")
-    expected = ["reference", "diagnosis"] if pair_number == 1 else ["diagnosis", "reference"]
+    expected = ["reference", "diagnosis"] if pair_number % 2 else ["diagnosis", "reference"]
     order = [row["template"] for row in batch["attempts"]]
     reasons = []
     trials = {}
@@ -150,7 +153,7 @@ def review_pair(pair_dir, pair_number):
         reasons.extend(f"{name}:{issue}" for issue in result.get("settings", {}).get("invalid", []))
     reference, diagnosis = trials.get("reference", {}), trials.get("diagnosis", {})
     if "settings" in reference and "settings" in diagnosis:
-        for key in ("logical_sha256", "common_configuration_sha256", "jar_sha256", "agent_sha256"):
+        for key in COMPARISON_KEYS:
             if reference["settings"][key] != diagnosis["settings"][key]:
                 reasons.append(f"pair_mismatch:{key}")
     if "business" in reference and "business" in diagnosis:
@@ -158,52 +161,132 @@ def review_pair(pair_dir, pair_number):
             a, b = reference["business"][key], diagnosis["business"][key]
             if a is not None and b is not None:
                 delta[key] = b - a
-    if diagnosis.get("diagnosis", {}).get("evidence_sufficient") is not True:
-        reasons.append("diagnosis:target_evidence_insufficient")
-    return {"pair": pair_number, "order": order, "exit_status": code, "can_continue": not reasons, "reasons": reasons,
+    details = diagnosis.get("diagnosis", {})
+    if reasons:
+        classification = "invalid"
+    elif details.get("evidence_sufficient") is True:
+        classification = "sufficient"
+    else:
+        classification = "insufficient"
+        reasons.extend(details.get("reasons") or ["target_evidence_insufficient"])
+    return {"pair": pair_number, "order": order, "exit_status": code, "classification": classification, "reasons": reasons,
             "reason": ", ".join(reasons) or "目标慢窗提交可逐笔拆分",
             "diagnosis_minus_reference": delta, "windows_by_arm": {name: window_metrics(trial)
                                                                   for name, trial in trials.items()}, "trials": trials}
 
 
-def summarize(reviews):
-    """同一个试次被重复提交时，只计入一个诊断窗。"""
-    valid = [row for row in reviews if row["can_continue"]]
-    origins = {row["trials"]["diagnosis"]["window"]["steady_start_ns"] for row in valid}
-    settings = [row["trials"]["diagnosis"]["settings"] for row in valid]
-    comparable = all(len({arm[key] for arm in settings}) == 1 for key in
-                     ("logical_sha256", "common_configuration_sha256", "jar_sha256", "agent_sha256"))
-    return {"reviewed_pairs": len(reviews), "quality_pairs": len(valid), "distinct_diagnostic_trials": len(origins),
-            "evidence_replicated": len(origins) == 2 and [row["pair"] for row in valid] == [1, 2] and comparable,
+def summarize(reviews, *, legacy=False):
+    """比较所有已测对的配置和试次来源，在首个有完整证据的有效对结束。"""
+    numbers = [row["pair"] for row in reviews]
+    reasons = []
+    limit = 2 if legacy else 3
+    if len(numbers) > limit or numbers != list(range(1, len(numbers) + 1)):
+        reasons.append("pair_sequence_or_limit")
+    if not legacy and any(row["classification"] != "insufficient" for row in reviews[:-1]):
+        reasons.append("pair_started_after_stop")
+    measured = [row for row in reviews if row["classification"] != "invalid"]
+    settings = [row["trials"]["diagnosis"]["settings"] for row in measured]
+    for key in COMPARISON_KEYS:
+        if len({item[key] for item in settings}) > 1:
+            reasons.append(f"cross_pair_mismatch:{key}")
+    qualified = [row for row in measured if row["classification"] == "sufficient"]
+    origins = [row["trials"]["diagnosis"]["window"]["steady_start_ns"] for row in measured]
+    good_origins = {row["trials"]["diagnosis"]["window"]["steady_start_ns"] for row in qualified}
+    if len(origins) != len(set(origins)):
+        reasons.append("duplicate_diagnostic_trial")
+    for row in reviews:
+        if row["classification"] == "invalid":
+            reasons.append(f"pair-{row['pair']:02d}:{row['reason']}")
+    replicated = len(good_origins) >= 2 and not any(reason.startswith("cross_pair_mismatch:") for reason in reasons)
+    decision = "insufficient"
+    if reasons:
+        decision = "invalid"
+    elif qualified and (not legacy or replicated):
+        decision = "sufficient"
+    return {"decision": decision, "reasons": reasons, "max_pairs": limit, "reviewed_pairs": len(reviews),
+            "reviewed_trials": sum(len(row["trials"]) for row in reviews), "quality_pairs": len(qualified),
+            "first_sufficient_pair": qualified[0]["pair"] if qualified else None,
+            "distinct_diagnostic_trials": len(set(origins)), "evidence_replicated": replicated,
             "reproduced_windows_by_arm": {arm: sum(row["windows_by_arm"].get(arm, {}).get("reproduced") is True
                                                    for row in reviews) for arm in ("reference", "diagnosis")},
             "business_passed_trials": sum(trial["business_passed"] is True for row in reviews
                                           for trial in row["trials"].values())}
 
 
-def main():
+def replay(archive):
+    """根据实测目录和任务索引重建已开始的配对。仅预建 input.toml 的目录不计入工作量。"""
+    errors = []
+    reviews = []
+    schedule = read(archive / "schedule.json")
+    job = read(archive / "pairs.json")
+    legacy = ("max_pairs" not in schedule and "max_pairs" not in job
+              and [row["pair"] for row in schedule["pairs"]] == [1, 2])
+    limit = 2 if legacy else 3
+    expected = list(range(1, limit + 1))
+    if not legacy and (schedule.get("max_pairs") != limit or job.get("max_pairs") != limit):
+        errors.append("missing_or_inconsistent_pair_budget")
+    if [row["pair"] for row in schedule["pairs"]] != expected:
+        errors.append("invalid_schedule")
+    indexed = [row["pair"] for row in job["pairs"] if "started_at" in row]
+    actual = set(indexed)
+    for folder in archive.glob("pair-*"):
+        if folder.is_dir() and any((folder / name).exists() for name in ("report", "exit.status", "review.json")):
+            if folder.name not in {f"pair-{n:02d}" for n in expected}:
+                errors.append(f"unexpected_pair:{folder.name}")
+            if folder.name[5:].isdecimal():
+                actual.add(int(folder.name[5:]))
+    numbers = sorted(actual)
+    if indexed != numbers or numbers != expected[:len(numbers)]:
+        errors.append("started_pair_sequence_mismatch")
+    if not legacy and job.get("started_pairs") != len(numbers):
+        errors.append("started_pair_count_mismatch")
+    classified = {row["pair"]: row["classification"] for row in job["pairs"] if "classification" in row}
+    for number in numbers:
+        try:
+            pair = review_pair(archive / f"pair-{number:02d}", number)
+            reviews.append(pair)
+            if number in classified and classified[number] != pair["classification"]:
+                errors.append(f"pair-{number:02d}:classification_mismatch")
+        except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
+            errors.append(f"pair-{number:02d}: {error}")
+    summary = summarize(reviews, legacy=legacy)
+    decision = summary["decision"]
+    status = archive / "exit.status"
+    job_exit = int(status.read_text()) if status.is_file() else None
+    job_status = job["status"]
+    if job_exit is None:
+        errors.append("missing_job_exit")
+    if not legacy:
+        if decision == "sufficient" and (job_status != "completed" or job.get("stop_reason") != "evidence_sufficient"):
+            errors.append("sufficient_job_status_mismatch")
+        if job_status == "exhausted" and (decision != "insufficient" or numbers != expected
+                                          or job.get("stop_reason") != "pair_limit_reached"):
+            errors.append("exhausted_job_status_mismatch")
+        if decision == "insufficient" and numbers == expected and job_status != "exhausted":
+            errors.append("missing_exhausted_status")
+    if job_status == "completed" and (decision != "sufficient" or job_exit != 0):
+        errors.append("completed_job_receipt_mismatch")
+    if job_status != "completed" and job_exit == 0:
+        errors.append("failed_job_with_zero_exit")
+    summary.update(policy="fixed_two_pairs" if legacy else "first_sufficient_pair", started_pairs=len(numbers),
+                   job_status=job_status, job_exit_status=job_exit, review_errors=errors)
+    return {"summary": summary, "pairs": reviews}
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="009-1 回收的任务目录")
     parser.add_argument("--out", type=Path, required=True, help="写出重算的完整回执")
-    args = parser.parse_args()
-    reviews = []
-    errors = []
-    for number in (1, 2):
-        pair = args.archive / f"pair-{number:02d}"
-        if (pair / "report/batch-summary.json").is_file():
-            try:
-                reviews.append(review_pair(pair, number))
-            except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
-                errors.append(f"pair-{number:02d}: {error}")
-    summary = summarize(reviews)
-    status = args.archive / "exit.status"
-    job = args.archive / "pairs.json"
-    job_status = read(job)["status"] if job.is_file() else None
-    job_exit = int(status.read_text()) if status.is_file() else None
-    summary.update(job_status=job_status, job_exit_status=job_exit, review_errors=errors)
-    args.out.write_text(json.dumps({"summary": summary, "pairs": reviews}, ensure_ascii=False, indent=2) + "\n")
+    args = parser.parse_args(argv)
+    try:
+        result = replay(args.archive)
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
+        result = {"summary": {"decision": "invalid", "review_errors": [str(error)]}, "pairs": []}
+    summary = result["summary"]
+    args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(summary, ensure_ascii=False))
-    return 0 if summary["evidence_replicated"] and job_status == "completed" and job_exit == 0 and not errors else 1
+    success = summary["decision"] == "sufficient" and summary.get("job_status") == "completed"
+    return 0 if success and not summary["review_errors"] else 1
 
 
 if __name__ == "__main__":

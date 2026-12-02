@@ -188,7 +188,8 @@ def evaluate_trial(report, trial, whole, loaded=None, *, include_sql=True):
                 "paired_by_stage": review["paired_by_stage"], "pair_counts": review["pair_counts"],
                 "coverage_gaps": len(review["coverage_gaps"]), "missing_write_stages": missing,
             }
-            if missing:
+            # 目标窗实验在采集完整后逐窗核查并发写会话，整轮缺哪类样本仍记入回执。
+            if missing and options.observation.get("commit_pairing_scope", "whole_round") == "whole_round":
                 result["invalid"].append("commit_details")
         except (OSError, ValueError, KeyError, TypeError) as error:
             result["commit_diagnostics"] = {"error": str(error)}

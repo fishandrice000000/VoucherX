@@ -1,0 +1,20 @@
+# 010 热门活动库存桶数
+
+- [010-1](010-1.md) 记录 245+10 反复突发场景的执行条件与结果回执。
+- [run.py](run.py) 从 007-3 冻结场景生成配对配置并逐对执行。
+- [evidence_010.py](evidence_010.py) 校验归档请求计划、主库库存与逐笔回执，复算逐峰和配对指标。
+
+在 WSL 源码目录使用已有 JAR 和 Agent。预览使用新目录。
+
+```bash
+python3 -B eval/010-stock-buckets/run.py --prepare /tmp/voucherx-010-preview
+scripts/remote-test/start-job.sh vx010-1 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/010-stock-buckets/run.py
+```
+
+在 thinkpad-server 的仓库根目录回收任务并生成指标回执。
+
+```bash
+scripts/remote-test/collect.sh "$JOB" 010-stock-buckets 010-1
+python3 -B eval/010-stock-buckets/evidence_010.py eval/010-stock-buckets/raw/010-1 \
+  --out eval/010-stock-buckets/raw/010-1/results.json
+```

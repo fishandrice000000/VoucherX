@@ -37,8 +37,27 @@ def trial_paths(folder, row):
     return report, report / row["template"]
 
 
-def execute(out, inputs, artifacts, *, calibration_only=False):
-    order = (64,) if calibration_only else ORDER
+def require_calibration(folder, inputs, artifacts):
+    """复用同一配置及制品下通过的 64 桶单轮回执。"""
+    progress = read(folder / "progress.json")
+    attempt, = progress["attempts"]
+    row, = attempt["trials"]
+    p99 = attempt.get("terminal_p99_ms")
+    source = folder / attempt["directory"]
+    if (int((folder / "exit.status").read_text()) != 0 or progress["stop_reason"]
+            or progress["valid_64"] != 1 or attempt["buckets"] != 64 or row["invalid"]
+            or not attempt.get("business_passed") or p99 is None
+            or not CALIBRATION_P99_MS[0] <= p99 <= CALIBRATION_P99_MS[1]
+            or read(folder / "artifacts.json") != artifacts
+            or (source / "input.toml").read_text() != inputs[64]):
+        raise RuntimeError(f"{folder} 未提供通过且配置一致的 64 桶校准")
+    _, work = trial_paths(source, row)
+    check_inputs(work, 64)
+    return {"job": folder.name, "terminal_p99_ms": p99}
+
+
+def execute(out, inputs, artifacts, *, calibration_only=False, calibrated_from=None):
+    order = (64,) if calibration_only else (ORDER[1:] if calibrated_from else ORDER)
     replacements_max = 0 if calibration_only else 1
     progress = {"attempts": [], "valid_64": 0, "valid_128": 0, "replacements": 0, "stop_reason": None}
     save(out / "progress.json", progress)
@@ -49,6 +68,9 @@ def execute(out, inputs, artifacts, *, calibration_only=False):
     try:
         verify_artifacts(artifacts)
         save(out / "artifacts.json", artifacts)
+        if calibrated_from:
+            progress["calibration"] = require_calibration(calibrated_from, inputs, artifacts)
+            save(out / "progress.json", progress)
         save(out / "clock-preflight.json", {"max_step_ms": clock_preflight()})
         for count in order:
             while True:
@@ -111,7 +133,9 @@ def execute(out, inputs, artifacts, *, calibration_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare", type=Path, help="仅在新目录生成选定档位的配置")
-    parser.add_argument("--calibration-only", action="store_true", help="只尝试一次 64 桶校准")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--calibration-only", action="store_true", help="只尝试一次 64 桶校准")
+    mode.add_argument("--calibrated-from", type=Path, help="使用已通过的校准任务目录，继续三轮 128 桶")
     args = parser.parse_args()
     source = tomllib.loads(BASELINE.read_text())
     buckets = (64,) if args.calibration_only else (64, 128)
@@ -120,9 +144,12 @@ def main():
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=False)
         for count, config in inputs.items():
+            if count == 64 and args.calibrated_from:
+                continue
             (args.prepare / f"buckets-{count}.toml").write_text(config)
     else:
-        execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), inputs, artifacts, calibration_only=args.calibration_only)
+        execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), inputs, artifacts,
+                calibration_only=args.calibration_only, calibrated_from=args.calibrated_from)
 
 
 if __name__ == "__main__":

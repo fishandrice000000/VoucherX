@@ -68,17 +68,7 @@ def aggregate(trials):
             "outside_window_mean_ms": mean(outside) if outside else None, "trials": trials}
 
 
-def compare(current, history):
-    progress = read(current / "progress.json")
-    baseline = []
-    for name in HISTORY_PAIRS:
-        folder = history / name
-        trial, = (row for row in read(folder / "report/batch-summary.json")["attempts"]
-                  if row["template"] == "concurrency-18")
-        if trial["invalid"] or not trial["business_passed"]:
-            raise ValueError(f"{folder} 历史参照无效")
-        baseline.append(measure(*trial_paths(folder, trial), 64))
-
+def saved_trials(current, progress):
     today = {64: [], 128: []}
     for receipt in progress["attempts"]:
         for trial in receipt["trials"]:
@@ -91,6 +81,29 @@ def compare(current, history):
     for count, rows in today.items():
         if len(rows) != progress[f"valid_{count}"]:
             raise ValueError(f"{count} 桶离线有效轮数与批次回执不符")
+    return today
+
+
+def compare(current, history, calibration=None):
+    progress = read(current / "progress.json")
+    baseline = []
+    for name in HISTORY_PAIRS:
+        folder = history / name
+        trial, = (row for row in read(folder / "report/batch-summary.json")["attempts"]
+                  if row["template"] == "concurrency-18")
+        if trial["invalid"] or not trial["business_passed"]:
+            raise ValueError(f"{folder} 历史参照无效")
+        baseline.append(measure(*trial_paths(folder, trial), 64))
+
+    today = saved_trials(current, progress)
+    if calibration is not None:
+        calibrated, = saved_trials(calibration, read(calibration / "progress.json"))[64]
+        if (not calibrated["business_passed"] or not progress.get("calibration")
+                or calibrated["p99_ms"] != progress["calibration"]["terminal_p99_ms"]
+                or read(current / "artifacts.json") != read(calibration / "artifacts.json")
+                or int((calibration / "exit.status").read_text()) != 0):
+            raise ValueError("续跑任务的 64 桶校准回执与指定归档不符")
+        today[64].append(calibrated)
     return {"exit_status": int((current / "exit.status").read_text()),
             "slow_window_steady_seconds": SLOW_WINDOW, "history_64": aggregate(baseline),
             "today_64": aggregate(today[64]) if today[64] else None,
@@ -101,6 +114,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path, help="回收的 010-5 目录")
     parser.add_argument("history", type=Path, help="回收的 008-3 目录")
+    parser.add_argument("--calibration", type=Path, help="本次续跑所引用的 64 桶校准归档")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    save(args.out, compare(args.current, args.history))
+    save(args.out, compare(args.current, args.history, args.calibration))

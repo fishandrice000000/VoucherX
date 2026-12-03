@@ -52,6 +52,60 @@ def standalone_configuration(source):
     return config
 
 
+def run_32_comparison(out, source, artifacts):
+    """先取得本次 64 桶的首个通过轮，再收齐五个有效的 32 桶试次。"""
+    inputs = {count: toml_text(configuration(source, (count,))) for count in (64, 32)}
+    save(out / "schedule.json", {"experiment": "010-4", "order": [64, 32], "valid_32_required": 5,
+                                 "cooldown_seconds": COOLDOWN, "baseline_sha256": digest(BASELINE)})
+    progress = {"attempts": [], "passed_64": None, "valid_32": 0, "stop_reason": None}
+    save(out / "progress.json", progress)
+    try:
+        save(out / "clock-preflight.json", {"max_step_ms": clock_preflight()})
+        while progress["valid_32"] < 5:
+            if progress["attempts"]:
+                time.sleep(COOLDOWN)
+            count = 64 if progress["passed_64"] is None else 32
+            ordinal = len(progress["attempts"]) + 1
+            verify_artifacts(artifacts)
+            folder = out / f"trial-{ordinal:02d}-buckets-{count}"
+            folder.mkdir()
+            config = folder / "input.toml"
+            config.write_text(inputs[count])
+            print(f"开始第 {ordinal} 次试次，{count} 桶", flush=True)
+            code = run_batch(folder)
+            report = folder / "report"
+            batch = read(report / "batch-summary.json")
+            row, = batch["attempts"]
+            receipt = {"directory": folder.name, "buckets": count, "configuration_sha256": digest(config),
+                       "batch_exit_status": code, "stop_reason": batch["stop_reason"], "trial": row}
+            progress["attempts"].append(receipt)
+            save(out / "progress.json", progress)
+            if batch["stop_reason"] == "business_correctness":
+                raise RuntimeError("business_correctness")
+            if (row["template"] != f"buckets-{count}" or row["frozen_input_error"]
+                    or INPUT_FAILURES.intersection(row["invalid"])):
+                raise ValueError(f"{folder} 启动或冻结输入核验失败 {row['invalid']}")
+            if row["invalid"]:
+                print(f"第 {ordinal} 次计量无效，补同一档 {row['invalid']}", flush=True)
+                if "wall_clock" in row["invalid"]:
+                    save(folder / "retry-clock-preflight.json", {"max_step_ms": clock_preflight()})
+                continue
+            if code or row["exit_status"] or batch["status"] != "completed":
+                raise RuntimeError(f"{folder} 未正常完成，exit={code}")
+            check_trial_input(report / row["directory"] / "report" / row["template"], count)
+            if count == 32:
+                progress["valid_32"] += 1
+            elif row["business_passed"] and row["scenario_match"]:
+                progress["passed_64"] = ordinal
+            save(out / "progress.json", progress)
+            print(f"完成第 {ordinal} 次试次，业务通过={row['business_passed']}，"
+                  f"64 桶通过轮={progress['passed_64']}，32 桶有效轮={progress['valid_32']}/5", flush=True)
+    except (Exception, KeyboardInterrupt) as error:
+        progress["stop_reason"] = str(error) or type(error).__name__
+        save(out / "progress.json", progress)
+        raise
+
+
 def clock_preflight():
     """用单调时钟核对 WSL 墙钟，覆盖完整校时周期后再启动。"""
     def offset_ns():
@@ -108,7 +162,7 @@ def resume(out, job, artifacts, schedule):
     return {"completed_pairs": 2, "replacements": 1, "stop_reason": None, "resumed_from": job}
 
 
-def execute(out, source, parent_job=None, *, additional=False, standalone=False):
+def execute(out, source, parent_job=None, *, additional=False, standalone=False, compare_32=False):
     """计量无效时原序补跑整对，保留有效业务失败。"""
     if (out / "schedule.json").exists():
         raise FileExistsError(out / "schedule.json")
@@ -119,6 +173,9 @@ def execute(out, source, parent_job=None, *, additional=False, standalone=False)
     }
     verify_artifacts(artifacts)
     save(out / "artifacts.json", artifacts)
+    if compare_32:
+        run_32_comparison(out, source, artifacts)
+        return
     if standalone:
         folder = out / "standalone"
         folder.mkdir()
@@ -210,6 +267,7 @@ def main():
     mode.add_argument("--resume-from", help="从第三对 Collector 启动失败的原任务继续")
     mode.add_argument("--additional", action="store_true", help="追加第 4、5 对，最多四个试次")
     mode.add_argument("--standalone-192", action="store_true", help="执行 010-3 的五轮 192 桶试次")
+    mode.add_argument("--compare-32", action="store_true", help="执行 010-4 的 64 桶环境校验和五轮 32 桶")
     parser.add_argument("--prepare", type=Path, help="仅生成输入到新目录")
     args = parser.parse_args()
     if args.prepare and args.resume_from:
@@ -217,6 +275,10 @@ def main():
     source = tomllib.loads(BASELINE.read_text())
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=False)
+        if args.compare_32:
+            for count in (64, 32):
+                (args.prepare / f"buckets-{count}.toml").write_text(toml_text(configuration(source, (count,))))
+            return
         if args.standalone_192:
             (args.prepare / "standalone-192.toml").write_text(toml_text(standalone_configuration(source)))
             return
@@ -226,7 +288,7 @@ def main():
             (args.prepare / f"pair-{index:02d}.toml").write_text(toml_text(configuration(source, order)))
         return
     execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), source, args.resume_from, additional=args.additional,
-            standalone=args.standalone_192)
+            standalone=args.standalone_192, compare_32=args.compare_32)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ archive = run_path(str(HERE.parent / "007-scenario-baselines/execute.py"))
 commit_clusters = run_path(str(HERE.parent / "008-consumer-concurrency/compare-008-2.py"))["commit_clusters"]
 
 PLAN_DIGESTS = {
+    32: "02dfaeaee71b188721d3a126ee3b05b4d25f5c6d6ab43ce7de3b8b8fa8a3fc11",
     64: "92da353319c4a278d89454cc64ffb895b727c1333427ddfcb980a8d5726c3f88",
     128: "52efbbfb95183dc4190ba92faa78c315782d93cd2fa0a3e4daf0091cac3565b7",
     192: "af8bfe0e5ee71ba11d55e578c3cd76a4fb068a8055a79eecd7bf035a2c1dcea5",

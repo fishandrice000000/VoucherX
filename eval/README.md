@@ -17,6 +17,8 @@
 | [009](009-commit-latency/README.md) | 多连接慢提交来源 | 已结项。[009-1](009-commit-latency/009-1.md) 将 31 个会话的慢提交定位到 MySQL 提交阶段。[009-2](009-commit-latency/009-2.md) 将三个会话的主要耗时追到 InnoDB 批量回收 redo 文件时的父目录同步。[009-3](009-commit-latency/009-3.md) 四轮复现，改变预热量后仍在同一 redo 文件边界观察到回收。数据库调参效果待验证 |
 | [010](010-stock-buckets/README.md) | 热门抢券活动 64、128、192 桶 | 消费并发 18，245+10 反复突发。[010-1](010-stock-buckets/010-1.md) 和 [010-2](010-stock-buckets/010-2.md) 的五对实测中，128 桶相对 64 桶的 P99 降幅中位数为 8.18%，[处理两轮集中波动](010-stock-buckets/analysis.md)后两档均值相差 8.52%。[010-3](010-stock-buckets/010-3.md) 的五轮独立 192 桶全部业务合格，桶锁命中率比历史 128 桶低 8 个百分点，调整后 P99 均值高 13.82%。默认保留 64 桶，128 桶保留为扩桶候选。 |
 
+[010-4](010-stock-buckets/010-4.md) 使用五轮独立 32 桶试次与 010-1 历史 64 桶对照。
+
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 
 分析已回收的 trace 从 [OTel 归档分析](otel-analysis/README.md)开始。

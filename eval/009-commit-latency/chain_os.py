@@ -40,7 +40,9 @@ def mappings(proc):
             namespaces = next(s for s in status.splitlines() if s.startswith("NSpid:")).split()[1:]
             ticks = (task / "stat").read_text().rsplit(")", 1)[1].split()[19]
             result.append(dict(host_tid=int(task.name), container_tid=int(namespaces[-1]),
-                               start_ticks=int(ticks), comm=(task / "comm").read_text().strip()))
+                               start_ticks=int(ticks), comm=(task / "comm").read_text().strip(),
+                               affinity=next((line.split(":", 1)[1].strip() for line in status.splitlines()
+                                              if line.startswith("Cpus_allowed_list:")), None)))
         except (FileNotFoundError, ProcessLookupError):
             continue
     return result
@@ -104,7 +106,9 @@ def container_trace_tids(proc):
     return tids
 
 
-def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=()):
+def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=(), outputs=()):
+    if outputs and any(not re.fullmatch(r"/proc/[1-9][0-9]*/fd/[0-9]+", path) for path in outputs):
+        raise ValueError("专项 trace 输出需要调用方已打开的文件描述符")
     proc = Path("/proc") / str(pid)
     expected = "vx-os-fixture" if fixture else "mysqld"
     if (proc / "comm").read_text().strip() != expected:
@@ -171,7 +175,9 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=()):
                     raise ValueError("采集进程可打开的 fd 不足以同时验证服务线程身份")
                 resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
         # 专项短窗需要恢复服务核上先后运行的所有线程，包括两个无关竞争线程间的切换。
-        switch_filter = "0" if peers else tid_filter("prev_pid", tids) + " || " + tid_filter("next_pid", tids)
+        switch_filter = tid_filter("prev_pid", tids) + " || " + tid_filter("next_pid", tids)
+        if peers:
+            switch_filter += " || " + " || ".join(f"CPU=={cpu}" for cpu in sorted(numbers))
         enable("sched/sched_switch", switch_filter)
         for event in ("sched_waking", "sched_wakeup"):
             wake_filter = tid_filter("pid", tids)
@@ -255,7 +261,9 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=()):
             peer_threads[role] = [dict(distro_tid=r["host_tid"], host_tid=resolved[r["host_tid"]],
                                        start_ticks=r["start_ticks"], comm=r["comm"],
                                        comm_after=after[r["host_tid"], r["start_ticks"]]["comm"])
-                                  for r in rows if r["host_tid"] in resolved and (r["host_tid"], r["start_ticks"]) in after]
+                                  for r in rows if r["host_tid"] in resolved and (r["host_tid"], r["start_ticks"]) in after
+                                  and (role != "app" or r["affinity"] == cpus
+                                       == after[r["host_tid"], r["start_ticks"]]["affinity"])]
         identities.update({(row["host_tid"], row["start_ticks"]): vm_ids[row["host_tid"]]
                            for row in missing if row["host_tid"] in vm_ids})
         before = translated(local_rows)
@@ -265,12 +273,16 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=()):
                     lost=lost, per_cpu=cpu_stats, redo_samples=samples, directory_sidecars=sidecars, device=f"{major}:{minor}", process_pid=pid,
                     boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
         if peers:
-            meta.update(scheduler_scope="all_switches", service_cpus=sorted(numbers), peer_threads=peer_threads,
+            meta.update(scheduler_scope="service_switches", service_cpus=sorted(numbers), peer_threads=peer_threads,
                         peer_pids=dict(peers))
-        # 外层评测进程以普通用户身份创建并持有两个输出文件。
-        with (instance / "trace").open("rb") as stream:
-            shutil.copyfileobj(stream, sys.stdout.buffer)
-        print(json.dumps(meta), file=sys.stderr, flush=True)
+        # 专项短窗直接写入调用方已打开的文件。WSL/Windows 管道只传错误消息。
+        with contextlib.ExitStack() as stack:
+            trace_out = stack.enter_context(open(outputs[0], "wb")) if outputs else sys.stdout.buffer
+            metadata_out = stack.enter_context(open(outputs[1], "w")) if outputs else sys.stderr
+            with (instance / "trace").open("rb") as stream:
+                shutil.copyfileobj(stream, trace_out)
+            trace_out.flush()
+            print(json.dumps(meta), file=metadata_out, flush=True)
     finally:
         try:
             set_value("tracing_on", "0")
@@ -291,12 +303,16 @@ def capture(folder, pid, anchor, start, duration, fixture=False, *, peers=(), wo
         args.extend(("--peer", role, str(task_pid)))
     if fixture:
         args.append("--fixture")
-    with (folder / "mysql-chain-os.trace").open("xb") as out:
-        run = subprocess.run(args, stdout=out, stderr=subprocess.PIPE, timeout=65)
-    lines = run.stderr.decode(errors="replace").splitlines()
-    if run.returncode or not lines:
-        raise RuntimeError("tracefs short window: " + " ".join(lines[-7:]))
-    meta = json.loads(lines[-1])
+    with (folder / "mysql-chain-os.trace").open("xb") as out, tempfile.TemporaryFile(dir=folder) as metadata:
+        if peers:
+            args.extend(("--outputs", f"/proc/{os.getpid()}/fd/{out.fileno()}",
+                         f"/proc/{os.getpid()}/fd/{metadata.fileno()}"))
+        run = subprocess.run(args, stdout=subprocess.DEVNULL if peers else out, stderr=subprocess.PIPE, timeout=65)
+        errors = run.stderr.decode(errors="replace").splitlines()
+        metadata.seek(0)
+        if run.returncode or (not peers and not errors):
+            raise RuntimeError("tracefs short window: " + " ".join(errors[-7:]))
+        meta = json.load(metadata) if peers else json.loads(errors[-1])
     sidecars = meta.pop("directory_sidecars", {})
     for kind, rows in sidecars.items():
         if kind not in ("directories", "renames"):
@@ -406,11 +422,12 @@ if __name__ == "__main__":
     action.add_argument("--kernel", nargs=3, metavar=("MYSQL_PID", "START_NS", "SECONDS"))
     action.add_argument("--verify", type=Path)
     parser.add_argument("--fixture", action="store_true")
+    parser.add_argument("--outputs", nargs=2, default=[], metavar=("TRACE_FD", "METADATA_FD"))
     parser.add_argument("--peer", nargs=2, action="append", default=[], metavar=("ROLE", "PID"))
     args = parser.parse_args()
     if args.kernel:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         kernel_capture(int(args.kernel[0]), int(args.kernel[1]), float(args.kernel[2]), args.fixture,
-                       [(name, int(pid)) for name, pid in args.peer])
+                       [(name, int(pid)) for name, pid in args.peer], args.outputs)
     else:
         verify(args.verify)

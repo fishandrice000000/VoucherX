@@ -32,7 +32,7 @@ class Intervals:
 
 class Scheduler:
     def __init__(self, meta, events, requested):
-        if (meta["status"] != "complete" or meta["lost"] or meta.get("scheduler_scope") != "all_switches"
+        if (meta["status"] != "complete" or meta["lost"] or meta.get("scheduler_scope") not in ("all_switches", "service_switches")
                 or meta.get("service_cpus") != [4, 5, 6, 7]):
             raise ValueError("服务核调度记录缺失或有丢事件")
         self.offset = clock_offset(meta)

@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import review
+from chain_os import capture
 from database import Inserts, proven_resources, select_cluster
 from entry_capture import Collector, check_receipt, peak_windows, window_capture
 from scheduler import Scheduler
@@ -208,6 +209,39 @@ class ArchiveTest(unittest.TestCase):
 
 
 class CaptureTest(unittest.TestCase):
+    def test_specialized_trace_output_uses_open_descriptors(self):
+        with TemporaryDirectory() as root:
+            folder = Path(root)
+
+            def kernel(args, **kwargs):
+                self.assertEqual(subprocess.DEVNULL, kwargs["stdout"])
+                first = args.index("--outputs") + 1
+                trace, metadata = (Path(arg) for arg in args[first:first+2])
+                trace.write_bytes(b"fixture trace\n")
+                metadata.write_text(json.dumps(dict(status="complete", lost=0, directory_sidecars={"renames": []})))
+                return subprocess.CompletedProcess(args, 0, stderr=b"")
+
+            namespace = os.readlink(f"/proc/{os.getpid()}/ns/pid").encode()
+            with (patch("chain_os.subprocess.check_output", return_value=namespace),
+                  patch("chain_os.subprocess.run", side_effect=kernel)):
+                capture(folder, 1, 100, 200, 24, peers=[("app", 2)])
+            self.assertEqual(b"fixture trace\n", (folder/"mysql-chain-os.trace").read_bytes())
+            record = json.loads((folder/"mysql-chain-os.json").read_bytes())
+            self.assertEqual(("complete", 0, 200), (record["status"], record["lost"], record["scheduled_start_epoch_ns"]))
+            self.assertTrue((folder/"mysql-redo-renames.jsonl").is_file())
+
+    def test_history_calibration_retries_with_fresh_marker(self):
+        mysql = review.entry_review.run_path(str(review.HERE.parent/"005-grant-latency/mysql_commit.py"))
+        refresh = mysql["capture_calibration"]
+        missing = mysql["MissingCalibration"]
+        log = []
+        with patch.dict(refresh.__globals__, {"calibrate": unittest.mock.Mock(side_effect=[missing("gone"), {"end_ps":10}])}):
+            result = refresh(object(), 3, {}, log.append, True)
+            retries = [args[1] for args, _ in refresh.__globals__["calibrate"].call_args_list]
+        self.assertEqual([3,"3-retry-1"], retries)
+        self.assertEqual({"end_ps":10}, result)
+        self.assertEqual(["calibration_retry"], [row["type"] for row in log])
+
     def test_sql_scope_preserves_old_history_and_uses_wait_clock(self):
         collect = review.entry_review.run_path(str(review.HERE.parent/"005-grant-latency/mysql_commit.py"))
         sql = collect["event_query"](100,200,wait_bounds=(900,999),claim_inserts=True)

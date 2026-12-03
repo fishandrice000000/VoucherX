@@ -90,6 +90,10 @@ class MysqlClient:
         raise TimeoutError("读取 MySQL 提交事件超时")
 
 
+class MissingCalibration(RuntimeError):
+    """查询成功，但相应事件已不在历史表或出现多条候选。"""
+
+
 def calibrate(client, index, chain=None):
     """用同一请求括住语句时钟和可选的 WAIT 时钟。按会话和事件号确认唯一标记。"""
     token = f"vx0053-clock-{index}"
@@ -114,7 +118,7 @@ FROM performance_schema.events_statements_history_long s {join}
 WHERE s.THREAD_ID=PS_CURRENT_THREAD_ID() AND s.SQL_TEXT=CONCAT('{select}',QUOTE('{token}'));
 """)
     if len(matches) != 1:
-        raise RuntimeError("MySQL 时钟标记缺失或不唯一")
+        raise MissingCalibration("MySQL 时钟标记缺失或不唯一")
     event = json.loads(matches[0])
     if chain:
         wait = event["wait"]
@@ -124,6 +128,18 @@ WHERE s.THREAD_ID=PS_CURRENT_THREAD_ID() AND s.SQL_TEXT=CONCAT('{select}',QUOTE(
         wait.update(sent_ns=start, received_ns=end)
     return {**event, "sent_ns": start, "received_ns": end}
 
+
+
+def capture_calibration(client, index, clock, write, retry):
+    """在历史表覆盖不足时换一个标记。下一个批次仍从上次有效标记起算。"""
+    for attempt in range(3 if retry else 1):
+        token = f"{index}-retry-{attempt}" if attempt else index
+        try:
+            return calibrate(client, token, clock)
+        except MissingCalibration as error:
+            if not retry or attempt == 2:
+                raise
+            write(dict(type="calibration_retry", index=index, attempt=attempt+1, message=str(error)))
 
 def grant_statements(previous, current):
     """只导出目标语句的类别与计时，原始 SQL 和绑定值留在临时库。"""
@@ -257,7 +273,7 @@ def collect(app, stop, ready):
                    **({"group_commit_chain": True} if chain else {}),
                    **({"wait_clock": "sleep_condition"} if clock else {}),
                    "wait_detail_min_ps": WAIT_DETAIL_MIN_PS})
-            previous = calibrate(client, 0, clock)
+            previous = capture_calibration(client, 0, clock, write, bool(insert_window))
             write({"type": "calibration", **previous})
             redo_lsn = getattr(app, "redo_lsn", None)
             if redo_lsn:
@@ -269,7 +285,7 @@ def collect(app, stop, ready):
                 done = (redo_lsn.wait_for_history(client, stop, INTERVAL_S) if redo_lsn else stop.wait(INTERVAL_S))
                 index += 1
                 started = time.time_ns()
-                current = calibrate(client, index, clock)
+                current = capture_calibration(client, index, clock, write, bool(insert_window))
                 if current["end_ps"] <= previous["end_ps"]:
                     raise RuntimeError("MySQL 事件计时未向前推进")
                 write({"type": "calibration", **current})

@@ -17,7 +17,7 @@
 | [008](008-consumer-concurrency/README.md) | 发券消费并发 16、18、20 对照 | [008-1](008-consumer-concurrency/008-1.md) 和 [008-2](008-consumer-concurrency/008-2.md) 比较反复突发，[008-3](008-consumer-concurrency/008-3.md) 比较持续负载。依据 008-2 和 008-3，默认并发选定为 18 |
 | [009](009-commit-latency/README.md) | 多连接慢提交来源 | 已结项。[009-1](009-commit-latency/009-1.md) 将 31 个会话的慢提交定位到 MySQL 提交阶段。[009-2](009-commit-latency/009-2.md) 将三个会话的主要耗时追到 InnoDB 批量回收 redo 文件时的父目录同步。[009-3](009-commit-latency/009-3.md) 四轮复现，改变预热量后仍在同一 redo 文件边界观察到回收。数据库调参效果待验证 |
 | [010](010-stock-buckets/README.md) | 热门抢券活动 32、64、128、192 桶 | 已结项，单个热门活动[选定 128 桶](010-stock-buckets/README.md#最终选型)，消费并发 18。相对 64 桶，[三号场景五对](010-stock-buckets/analysis.md)的高峰发券 P99 降幅中位数为 8.18%，[一号场景三轮](010-stock-buckets/010-5.md#一号场景结果分析)的稳态 P99 均值降低 2.77%。其余两档见 [192 桶](010-stock-buckets/010-3.md)和 [32 桶](010-stock-buckets/010-4.md)。 |
-| [011](011-ordinary-pool/README.md) | 普通 MySQL 连接池上限 32 与 40 | [011-1](011-ordinary-pool/011-1.md) 三对六场全部通过，补跑 0 对。40 档高峰取连接更快，入口 P99 三对均升高，终态 P99 配对降幅中位数为 −9.67%。原实验[建议保留 32](011-ordinary-pool/analysis.md)。[011-2 入口诊断计划](011-ordinary-pool/011-2-plan.md) 采用后续选定的 40 档，一对两轮，待确认执行 |
+| [011](011-ordinary-pool/README.md) | 普通 MySQL 连接池上限 32 与 40 | [011-1](011-ordinary-pool/011-1.md) 三对六场全部通过，补跑 0 对。40 档高峰取连接更快，入口 P99 三对均升高，终态 P99 配对降幅中位数为 −9.67%。原实验[建议保留 32](011-ordinary-pool/analysis.md)。[011-2 入口诊断计划](011-ordinary-pool/011-2-plan.md) 采用后续选定的 40 档，逐对判断，最多三对 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

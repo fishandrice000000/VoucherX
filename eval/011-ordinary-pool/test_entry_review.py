@@ -1,6 +1,7 @@
 """合成 CPU、调度、JDBC 与数据库时钟边界，验证 011-2 能判定和必须留空的情况。"""
 
 from pathlib import Path
+import json
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -8,6 +9,33 @@ import entry_review as review
 
 
 class EntryReviewTest(unittest.TestCase):
+
+    def test_supplement_selects_only_missing_arm_with_same_inputs(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp) / "original"
+            redo = Path(temp) / "supplement"
+            common = dict(experiment="011-2", max_replacements=0, cooldown_seconds=60,
+                          baseline_sha256="base", inputs={"reference": "R", "diagnostic": "D"}, artifacts={"jar": "J"})
+            reference = dict(arm="reference", cleaned_at=10, correctness=True, invalid=[])
+            invalid = dict(arm="diagnostic", cleaned_at=20, correctness=True, invalid=["stage:burst-2:driver"])
+            diagnostic = dict(arm="diagnostic", cleaned_at=30, correctness=True, invalid=[])
+            for root, schedule, receipt in (
+                    (base, dict(common, orders=[["reference", "diagnostic"]]),
+                     dict(status="stopped", stop_reason="pair_retry_budget_exhausted", attempts=[{"trials": [reference, invalid]}])),
+                    (redo, dict(common, orders=[["diagnostic"]], entry_arm="diagnostic"),
+                     dict(status="completed", completed_single_arm="diagnostic", attempts=[{"trials": [diagnostic]}]))):
+                (root / "inputs").mkdir(parents=True)
+                (root / "inputs/schedule.json").write_text(json.dumps(schedule))
+                (root / "pairs.json").write_text(json.dumps(receipt))
+            self.assertEqual([(base, reference), (redo, diagnostic)], review.select_trials(base, [redo]))
+            with self.assertRaisesRegex(ValueError, "缺失组"):
+                review.select_trials(base, [redo, redo])
+            with self.assertRaisesRegex(ValueError, "正式配对或有效"):
+                review.select_trials(base, [])
+            schedule["artifacts"] = {"jar": "different"}
+            (redo / "inputs/schedule.json").write_text(json.dumps(schedule))
+            with self.assertRaisesRegex(ValueError, "冻结输入"):
+                review.select_trials(base, [redo])
 
     def test_counter_bounds_and_missing_clock(self):
         window = review.interval((10, 3, 8, 12), (22, 10, 14, 24))

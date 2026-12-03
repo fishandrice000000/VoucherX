@@ -348,24 +348,54 @@ def summarize(arms, cutoffs):
     return dict(arms=stats, coverage=coverage, repeated_explanation_for_both=enough, requests=rows)
 
 
-def review(pair, db):
-    """从同一次正式配对的执行回执定位两臂，临时或缺失的目录不产生结论。"""
-    import analyze
+def select_trials(pair, supplements):
+    """从正式配对和显式补跑回执选出各一轮，保留原轮并核对冻结输入。"""
     schedule = read(pair/"inputs/schedule.json")
     progress = read(pair/"pairs.json")
     if (schedule["experiment"] != "011-2" or schedule["orders"] != [list(ENTRY_ORDER[0])]
-            or schedule["max_replacements"] != 0 or progress["status"] != "completed"
-            or len(progress["attempts"]) != 1 or progress["completed_pairs"] != 1):
-        raise ValueError("需要 011-2 完整的一对正式回执")
-    trials = progress["attempts"][0]["trials"]
-    if [t["arm"] for t in trials] != list(ENTRY_ORDER[0]):
+            or schedule["max_replacements"] != 0 or len(progress["attempts"]) != 1):
+        raise ValueError("需要 011-2 正式配对回执")
+    if supplements:
+        if progress["status"] != "stopped" or progress["stop_reason"] != "pair_retry_budget_exhausted":
+            raise ValueError("只有计量无效中止的正式配对可由单轮补齐")
+    elif progress["status"] != "completed" or progress["completed_pairs"] != 1:
+        raise ValueError("需要完整正式配对或有效的单轮补跑")
+    original = progress["attempts"][0]["trials"]
+    order = ENTRY_ORDER[0]
+    if [t["arm"] for t in original] != list(order[:len(original)]):
         raise ValueError("试次轮序不符")
+    if any(t["correctness"] is not True or t.get("cleaned_at") is None for t in original):
+        raise ValueError("原始试次未通过正确性或清理")
+    selected = {t["arm"]: (pair, t) for t in original if not t["invalid"]}
+    for supplement in supplements:
+        extra = read(supplement/"inputs/schedule.json")
+        receipt = read(supplement/"pairs.json")
+        arm = extra.get("entry_arm")
+        for key in ("experiment", "max_replacements", "cooldown_seconds", "baseline_sha256", "inputs", "artifacts"):
+            if extra[key] != schedule[key]:
+                raise ValueError(f"补跑的冻结输入不一致 {key}")
+        if (arm not in order or arm in selected or extra["orders"] != [[arm]] or receipt["status"] != "completed"
+                or receipt["completed_single_arm"] != arm or len(receipt["attempts"]) != 1):
+            raise ValueError("单轮补跑回执与缺失组不一致")
+        trial, = receipt["attempts"][0]["trials"]
+        if trial["arm"] != arm or trial.get("cleaned_at") is None:
+            raise ValueError("补跑的实际组或清理回执不符")
+        selected[arm] = supplement, trial
+    if selected.keys() != set(order):
+        raise ValueError("两组均需有有效回执")
+    return [selected[arm] for arm in order]
+
+
+def review(pair, db, supplements=()):
+    """从选定的正式试次定位两臂，临时或缺失的目录不产生结论。"""
+    import analyze
+    trials = select_trials(pair, supplements)
     arms, cutoffs, locations = {}, {}, {}
-    for t in trials:
+    for root, t in trials:
         name = t["arm"]
         if t["invalid"] or not t["correctness"] or t["ordinary_max"] != 40:
             raise ValueError(f"{name} 计量或正确性未通过")
-        work = pair/t["directory"]/t["worker"]/"report/repeated-burst"
+        work = root/t["directory"]/t["worker"]/"report/repeated-burst"
         locations[name] = work
         cfg = read(work/"app-config.json")
         if cfg["logical_sha256"] != PLAN_DIGESTS[128] or cfg["probes"].get("claim_entry_details", False) != (name=="diagnostic"):
@@ -403,7 +433,8 @@ def review(pair, db):
         r["post_detail"] = (post_detail(r, writes[r["id"]], mysql["coverage_gaps"], markers, ends)
                             if "phases_ms" in r else {"status":"missing_business_edges"})
     result = summarize(arms, cutoffs)
-    result["business_passed"] = {t["arm"]:t["business_passed"] for t in trials}
+    result["business_passed"] = {t["arm"]:t["business_passed"] for _, t in trials}
+    result["selected_trial_directories"] = {t["arm"]:str(root/t["directory"]) for root, t in trials}
     result["safepoints"] = pause_receipt
     result["mysql_coverage_gaps"] = mysql["coverage_gaps"]
     diagnostic = arms["diagnostic"].values()
@@ -417,10 +448,11 @@ def review(pair, db):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pair", type=Path, help="含 inputs/schedule.json 和 pairs.json 的归档根")
+    parser.add_argument("--supplement", action="append", type=Path, default=[], help="一轮有效补跑的归档根，可重复指定")
     parser.add_argument("--db", type=Path, required=True, help="两轮专用的 OTel 离线库")
     parser.add_argument("--out", type=Path, required=True, help="逐笔对照及证据覆盖 JSON")
     args = parser.parse_args()
-    result = review(args.pair, args.db)
+    result = review(args.pair, args.db, args.supplement)
     args.out.parent.mkdir(parents=True,exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2)+"\n")
 

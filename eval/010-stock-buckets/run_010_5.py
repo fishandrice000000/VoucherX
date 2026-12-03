@@ -37,10 +37,12 @@ def trial_paths(folder, row):
     return report, report / row["template"]
 
 
-def execute(out, inputs, artifacts):
+def execute(out, inputs, artifacts, *, calibration_only=False):
+    order = (64,) if calibration_only else ORDER
+    replacements_max = 0 if calibration_only else 1
     progress = {"attempts": [], "valid_64": 0, "valid_128": 0, "replacements": 0, "stop_reason": None}
     save(out / "progress.json", progress)
-    save(out / "schedule.json", {"experiment": "010-5", "order": ORDER, "replacements_max": 1,
+    save(out / "schedule.json", {"experiment": "010-5", "order": order, "replacements_max": replacements_max,
                                  "cooldown_seconds": COOLDOWN, "calibration_p99_ms": CALIBRATION_P99_MS,
                                  "baseline_sha256": digest(BASELINE), "raw_plan_sha256": PLAN_DIGESTS,
                                  "common_plan_sha256": COMMON_DIGEST})
@@ -48,7 +50,7 @@ def execute(out, inputs, artifacts):
         verify_artifacts(artifacts)
         save(out / "artifacts.json", artifacts)
         save(out / "clock-preflight.json", {"max_step_ms": clock_preflight()})
-        for count in ORDER:
+        for count in order:
             while True:
                 if progress["attempts"]:
                     time.sleep(COOLDOWN)
@@ -73,7 +75,8 @@ def execute(out, inputs, artifacts):
                 if row["template"] != f"buckets-{count}" or row["frozen_input_error"]:
                     raise RuntimeError(f"{folder.name} 冻结输入验证失败")
                 if row["invalid"]:
-                    if (not archive["retryable_measurement"](rows) or progress["replacements"] >= 1):
+                    if (not archive["retryable_measurement"](rows)
+                            or progress["replacements"] >= replacements_max):
                         raise RuntimeError(f"{folder.name} 计量无效，无法继续补跑 {row['invalid']}")
                     progress["replacements"] += 1
                     save(out / "progress.json", progress)
@@ -107,17 +110,19 @@ def execute(out, inputs, artifacts):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prepare", type=Path, help="仅在新目录生成两档配置")
+    parser.add_argument("--prepare", type=Path, help="仅在新目录生成选定档位的配置")
+    parser.add_argument("--calibration-only", action="store_true", help="只尝试一次 64 桶校准")
     args = parser.parse_args()
     source = tomllib.loads(BASELINE.read_text())
-    inputs = {count: toml_text(configuration(source, (count,))) for count in (64, 128)}
+    buckets = (64,) if args.calibration_only else (64, 128)
+    inputs = {count: toml_text(configuration(source, (count,))) for count in buckets}
     artifacts = {source["jar"]: JAR_SHA256, source["environment"]["otel"]["agent"]: AGENT_SHA256}
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=False)
         for count, config in inputs.items():
             (args.prepare / f"buckets-{count}.toml").write_text(config)
     else:
-        execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), inputs, artifacts)
+        execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), inputs, artifacts, calibration_only=args.calibration_only)
 
 
 if __name__ == "__main__":

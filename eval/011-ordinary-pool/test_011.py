@@ -16,20 +16,23 @@ from probes import NS, business_leases, probe_window, slow_windows
 
 class PairScheduleTest(unittest.TestCase):
 
-    def exercise(self, outcomes, resources=None):
+    def exercise(self, outcomes, resources=None, entry=False):
         calls, clock = [], [0.0]
         with TemporaryDirectory() as temp, ExitStack() as mocks:
             out = Path(temp)
             inputs = out / "inputs"
             inputs.mkdir()
             schedule = {"inputs": {}, "artifacts": {}}
-            for n in (32, 40):
+            if entry:
+                schedule.update(experiment="011-2", orders=runner.ENTRY_ORDER, max_replacements=0)
+            for n in runner.ENTRY_ORDER[0] if entry else (32, 40):
                 path = inputs / f"pool-{n}.toml"
                 path.write_text(str(n))
                 schedule["inputs"][str(n)] = {"file": path.name, "sha256": runner.digest(path)}
 
             def batch(folder):
-                calls.append(int((folder / "input.toml").read_text()))
+                value = (folder / "input.toml").read_text()
+                calls.append(value if entry else int(value))
                 clock[0] += 5
                 return 0
 
@@ -56,6 +59,16 @@ class PairScheduleTest(unittest.TestCase):
             self.assertTrue(all((out / t["directory"] / "execution.json").is_file() for t in trials))
             self.assertTrue(all(t["cooldown_seconds"] >= 60 for t in trials[1:]))
             return calls, result
+
+    def test_entry_pair_has_two_40_runs_and_no_replacement(self):
+        calls, result = self.exercise(["pass", "pass"], entry=True)
+        self.assertEqual(["reference", "diagnostic"], calls)
+        self.assertEqual([40, 40], [t["ordinary_max"] for t in result["attempts"][0]["trials"]])
+        self.assertEqual({"reference": 1, "diagnostic": 1}, result["valid_in_completed_pairs"])
+        for failures in (["invalid"], ["pass", "invalid"], ["wrong"]):
+            calls, result = self.exercise(failures, entry=True)
+            self.assertEqual(len(failures), len(calls))
+            self.assertEqual(("stopped", 0), (result["status"], result["replacements"]))
 
     def test_complete_including_business_failure(self):
         calls, result = self.exercise(["pass", "over_sla"] + ["pass"] * 4)

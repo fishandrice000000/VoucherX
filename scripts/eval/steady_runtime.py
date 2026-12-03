@@ -209,8 +209,10 @@ def configure_runtime(options, runner):
     base_services = runner.Services
     base_application = diagnostic["DiagnosticApplication"]
     selected = next(iter(options.rounds.values())).options
-    chain = (run_path(str(EVAL / "009-commit-latency/chain_mysql.py"))
-             if selected.observation.get("group_commit_chain") else None)
+    full_chain = selected.observation.get("group_commit_chain")
+    entry_details = selected.probes.get("claim_entry_details", False)
+    clocks = run_path(str(EVAL / "009-commit-latency/chain_mysql.py")) if full_chain or entry_details else None
+    chain = clocks if full_chain else None
 
     class MeasuredServices(base_services):
         """为本试次设置显式 MySQL 观测容量。"""
@@ -221,6 +223,8 @@ def configure_runtime(options, runner):
                               for key, value in options.mysql.items())
                 if chain:
                     args += chain["startup_args"]()
+                elif entry_details:
+                    args += (f"--performance-schema-instrument={clocks['WAIT_CLOCK']}=ON",)
             return super().container(role, *args, environment=environment)
 
     class MeasuredApplication(base_application):
@@ -232,6 +236,8 @@ def configure_runtime(options, runner):
             self.grant_probe = probes["grant"]
             self.pool_probe = probes["pool_leases"]
             self.commit_probe = probes["commit_details"]
+            self.claim_entry_details = entry_details
+            self.commit_wait_clock = clocks["WAIT_CLOCK"] if clocks else None
             self.group_commit_chain = chain
             self.group_commit_window_start_s = settings.observation.get("group_commit_window_start_s", 115)
             self.sql_probe = probes["sql_details"]

@@ -150,10 +150,10 @@ HAVING JSON_TYPE(JSON_EXTRACT(payload,'$.op'))='STRING';
 def event_query(previous, current, grant_sql=False, chain=None, wait_bounds=None):
     """在相邻时间标记间读取事件，保留历史表起点以识别覆盖。"""
     selections = [grant_statements(previous, current)] if grant_sql else []
-    if chain and (wait_bounds is None or not 0 < wait_bounds[0] < wait_bounds[1]):
+    if (chain or wait_bounds is not None) and (wait_bounds is None or not 0 < wait_bounds[0] < wait_bounds[1]):
         raise ValueError("增强采集需要连续的 WAIT 自身时钟水位")
     for kind, table in HISTORY.items():
-        lo, hi = wait_bounds if chain and kind == "waits" else (previous, current)
+        lo, hi = wait_bounds if wait_bounds is not None and kind == "waits" else (previous, current)
         filters = {
             "statements": "e.EVENT_NAME='statement/sql/commit'",
             "stages": "LOWER(e.EVENT_NAME) REGEXP 'commit|sync'",
@@ -193,6 +193,8 @@ def collect(app, stop, ready):
                 output.write(json.dumps(row, separators=(",", ":")) + "\n")
 
             chain = getattr(app, "group_commit_chain", None)
+            wait_clock = getattr(app, "commit_wait_clock", None)
+            clock = chain or ({"WAIT_CLOCK": wait_clock} if wait_clock else None)
             chain_rows = []
             if chain:
                 # 在公共探针动态开启计时项前核对 mysqld 启动阶段注册的锁实例。
@@ -223,9 +225,10 @@ def collect(app, stop, ready):
                 raise RuntimeError("MySQL 提交事件历史或计时未启用")
             write({"type": "setup", "grant_sql": app.sql_probe, "run": app.work.parent.parent.name,
                    "round": app.work.name, "rows": rows + chain_rows, "interval_s": INTERVAL_S,
-                   **({"group_commit_chain": True, "wait_clock": "sleep_condition"} if chain else {}),
+                   **({"group_commit_chain": True} if chain else {}),
+                   **({"wait_clock": "sleep_condition"} if clock else {}),
                    "wait_detail_min_ps": WAIT_DETAIL_MIN_PS})
-            previous = calibrate(client, 0, chain)
+            previous = calibrate(client, 0, clock)
             write({"type": "calibration", **previous})
             redo_lsn = getattr(app, "redo_lsn", None)
             if redo_lsn:
@@ -237,15 +240,15 @@ def collect(app, stop, ready):
                 done = (redo_lsn.wait_for_history(client, stop, INTERVAL_S) if redo_lsn else stop.wait(INTERVAL_S))
                 index += 1
                 started = time.time_ns()
-                current = calibrate(client, index, chain)
+                current = calibrate(client, index, clock)
                 if current["end_ps"] <= previous["end_ps"]:
                     raise RuntimeError("MySQL 事件计时未向前推进")
                 write({"type": "calibration", **current})
-                wait_bounds = (previous["wait"]["end_ps"], current["wait"]["end_ps"]) if chain else None
+                wait_bounds = (previous["wait"]["end_ps"], current["wait"]["end_ps"]) if clock else None
                 sql = event_query(previous["end_ps"], current["end_ps"], app.sql_probe, chain, wait_bounds)
                 batch = [json.loads(line) for line in client.query(sql)]
                 write({"type": "batch", "from_ps": previous["end_ps"], "to_ps": current["end_ps"],
-                       **({"wait_from_ps": wait_bounds[0], "wait_to_ps": wait_bounds[1]} if chain else {}),
+                       **({"wait_from_ps": wait_bounds[0], "wait_to_ps": wait_bounds[1]} if clock else {}),
                        "started_ns": started, "finished_ns": time.time_ns(), "rows": batch})
                 previous = current
             if redo_lsn:

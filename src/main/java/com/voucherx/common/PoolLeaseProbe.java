@@ -30,6 +30,7 @@ import org.springframework.stereotype.Component;
 
 import com.zaxxer.hikari.HikariDataSource;
 
+import io.opentelemetry.api.trace.SpanContext;
 import jakarta.annotation.PreDestroy;
 
 /** 评测时记录逻辑连接的借用、持有、提交和库存更新。 */
@@ -69,6 +70,9 @@ public final class PoolLeaseProbe {
     private final boolean commitDetails;
     /** 是否为采样发券操作关联服务端语句。 */
     private final boolean grantSqlDetails;
+    /** 为 011-2 采样抢券关联首次借用和所有受理写提交。 */
+    @Value("${voucherx.observation.claim-entry-details:false}")
+    private boolean claimEntryDetails;
     /** 按 JDBC 调用完成秒保存提交计数与限量样本。 */
     private final Map<Long, CommitSecond> commitSeconds = new TreeMap<>();
     /** 与业务稳态时间线对齐的整秒起点，设定前归到开压前计数。 */
@@ -137,6 +141,8 @@ public final class PoolLeaseProbe {
             if (!call.getMethod().getName().equals("getConnection")) {
                 return call.proceed();
             }
+            ClaimEntryProbe entry = claimEntryDetails && !redemption ? ClaimEntryProbe.current() : null;
+            boolean first = entry != null && entry.startBorrow(REQUEST.get());
             long requested = System.nanoTime();
             Connection connection;
             try {
@@ -148,11 +154,17 @@ public final class PoolLeaseProbe {
                 throw failure;
             }
             long acquired = System.nanoTime();
+            if (first) {
+                entry.endBorrow(requested, acquired);
+            }
             Stage stage = redemption ? Stage.REDEMPTION : classify();
             Lease lease = borrowed(stage, requested, acquired, mysqlSession(connection));
+            if (first && stage == Stage.CLAIM_READ) {
+                entry.bindRead(lease.id);
+            }
             return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                     new Class<?>[] { Connection.class },
-                    (proxy, method, args) -> onConnection(connection, lease, method, args));
+                    (proxy, method, args) -> onConnection(connection, lease, method, args, entry));
         });
         return (HikariDataSource) factory.getProxy();
     }
@@ -284,11 +296,16 @@ public final class PoolLeaseProbe {
      * @param lease 本次借用记录
      * @param method 调用的连接方法
      * @param args 实际参数
+     * @param entry 该连接在已采样的入口线程上借出时保存的记录，其他连接为空
      * @return 原有 JDBC 返回值或库存语句代理
      * @throws Throwable JDBC 调用抛出的原异常
      */
-    private Object onConnection(Connection connection, Lease lease, Method method, Object[] args) throws Throwable {
+    private Object onConnection(Connection connection, Lease lease, Method method, Object[] args, ClaimEntryProbe entry)
+            throws Throwable {
         String name = method.getName();
+        if (entry != null && lease.stage == Stage.CLAIM_READ && entry == ClaimEntryProbe.current()) {
+            entry.beforeJdbc(lease.id, name);
+        }
         if (name.equals("close")) {
             try {
                 return invoke(connection, method, args);
@@ -307,7 +324,11 @@ public final class PoolLeaseProbe {
                 Interval commit = new Interval(start, System.nanoTime());
                 lease.commits.add(commit);
                 if (commitDetails) {
-                    recordCommit(lease, commit, succeeded);
+                    SpanContext http = entry != null && lease.stage == Stage.CLAIM_WRITE
+                            && entry == ClaimEntryProbe.current()
+                                    ? entry.contextFor(lease.request)
+                                    : null;
+                    recordCommit(lease, commit, succeeded, http);
                 }
             }
         }
@@ -465,12 +486,13 @@ public final class PoolLeaseProbe {
     }
 
     /**
-     * 统计每次 JDBC 提交，分开保留慢提交及每阶段每秒首笔普通提交。
+     * 统计每次 JDBC 提交，保留慢提交、每阶段每秒首笔普通提交及诊断轮采样抢券的受理写。
      * @param lease 发生提交的借用记录
      * @param commit JDBC 调用在 JVM 单调时钟上的区间
      * @param succeeded JDBC 调用是否正常返回
+     * @param http 需要独立保留的抢券入口 span，其他提交为空
      */
-    private synchronized void recordCommit(Lease lease, Interval commit, boolean succeeded) {
+    private synchronized void recordCommit(Lease lease, Interval commit, boolean succeeded, SpanContext http) {
         if (anchor == 0) {
             return;
         }
@@ -482,17 +504,23 @@ public final class PoolLeaseProbe {
         boolean slow = commit.end - commit.start >= SLOW_COMMIT_NS;
         if (slow) {
             row.slow++;
-            if (row.slowRetained >= SLOW_COMMIT_LIMIT) {
+            if (row.slowRetained >= SLOW_COMMIT_LIMIT && http == null) {
                 return;
             }
             row.slowRetained++;
-        } else if (row.normal.putIfAbsent(lease.stage, Boolean.TRUE) != null) {
+        } else if (row.normal.putIfAbsent(lease.stage, Boolean.TRUE) != null && http == null) {
             return;
         }
-        row.samples.add(Map.of("lease", lease.id, "ordinal", lease.commits.size(), "stage", lease.stage,
+        Map<String, Object> sample = Map.of("lease", lease.id, "ordinal", lease.commits.size(), "stage", lease.stage,
                 "session", lease.session, "requestId", lease.request == null ? "" : lease.request.toString(),
                 "startNs", commit.start + epochOffset, "endNs", commit.end + epochOffset,
-                "succeeded", succeeded, "slow", slow, "thread", Thread.currentThread().getName()));
+                "succeeded", succeeded, "slow", slow, "thread", Thread.currentThread().getName());
+        if (http != null) {
+            sample = new LinkedHashMap<>(sample);
+            sample.put("entryTrace", http.getTraceId());
+            sample.put("entrySpan", http.getSpanId());
+        }
+        row.samples.add(sample);
     }
 
     /** 单秒内的提交总数与限量样本。 */

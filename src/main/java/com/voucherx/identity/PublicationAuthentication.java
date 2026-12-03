@@ -11,6 +11,7 @@ import org.springframework.web.servlet.HandlerInterceptor;
 
 import com.voucherx.activity.ActivityController;
 import com.voucherx.claim.ClaimController;
+import com.voucherx.common.ClaimEntryProbe;
 import com.voucherx.http.ApiProblem;
 import com.voucherx.http.ApiProblemException;
 import com.voucherx.identity.DevelopmentCredentials.Credential;
@@ -65,7 +66,9 @@ final class PublicationAuthentication implements HandlerInterceptor {
         if (!merchantOperation && !claim) {
             return true;
         }
-        Credential credential = tokenLookup.record(() -> authenticate(request.getHeader(HttpHeaders.AUTHORIZATION)));
+        ClaimEntryProbe entry = claim ? (ClaimEntryProbe) request.getAttribute(ClaimEntryProbe.class.getName()) : null;
+        Credential credential = tokenLookup
+                .record(() -> authenticate(request.getHeader(HttpHeaders.AUTHORIZATION), entry));
         if (merchantOperation && credential.role() == Role.MERCHANT) {
             request.setAttribute(ActivityController.MERCHANT_ID, credential.merchantId());
         } else if (claim && credential.role() == Role.USER && credential.userId() != null) {
@@ -80,15 +83,27 @@ final class PublicationAuthentication implements HandlerInterceptor {
      * 将 Authorization 中的令牌与当前环境已启用的凭据逐一核对。
      *
      * @param authorization 当前请求的 Authorization 头，可为空
+     * @param entry 已采样抢券的计时记录，其他入口为空
      * @return 与有效令牌绑定的服务端身份
      * @throws ApiProblemException 凭据缺失、格式错误或没有匹配的身份
      */
-    private Credential authenticate(String authorization) {
+    private Credential authenticate(String authorization, ClaimEntryProbe entry) {
         if (authorization != null && authorization.regionMatches(true, 0, BEARER, 0, BEARER.length())) {
             byte[] supplied = authorization.substring(BEARER.length()).getBytes(StandardCharsets.UTF_8);
-            for (Credential credential : credentials) {
-                if (MessageDigest.isEqual(credential.token().getBytes(StandardCharsets.UTF_8), supplied)) {
-                    return credential;
+            var items = credentials.listIterator();
+            if (entry != null) {
+                entry.startScan();
+            }
+            try {
+                while (items.hasNext()) {
+                    Credential credential = items.next();
+                    if (MessageDigest.isEqual(credential.token().getBytes(StandardCharsets.UTF_8), supplied)) {
+                        return credential;
+                    }
+                }
+            } finally {
+                if (entry != null) {
+                    entry.endScan(items.nextIndex());
                 }
             }
         }

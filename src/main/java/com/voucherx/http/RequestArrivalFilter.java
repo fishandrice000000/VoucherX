@@ -2,12 +2,16 @@ package com.voucherx.http;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Instant;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
+import com.voucherx.common.ClaimEntryProbe;
+import io.opentelemetry.context.Scope;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -25,6 +29,10 @@ public final class RequestArrivalFilter extends OncePerRequestFilter {
 
     /** 记录入口时刻所用的服务端时钟。 */
     private final Clock clock;
+
+    /** 评测进程是否为已采样的抢券 POST 记录逐笔耗时。 */
+    @Value("${voucherx.observation.claim-entry-details:false}")
+    private boolean claimEntryDetails;
 
     /**
      * 接入服务端时钟，测试可提供固定时刻。
@@ -47,7 +55,22 @@ public final class RequestArrivalFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        request.setAttribute(ARRIVED_AT, clock.instant());
+        Instant arrived = clock.instant();
+        request.setAttribute(ARRIVED_AT, arrived);
+        if (claimEntryDetails && "POST".equals(request.getMethod()) && request.getRequestURI().endsWith("/claims")) {
+            ClaimEntryProbe entry = ClaimEntryProbe.sampled(arrived);
+            if (entry != null) {
+                request.setAttribute(ClaimEntryProbe.class.getName(), entry);
+                try (Scope ignored = entry.attach()) {
+                    try {
+                        chain.doFilter(request, response);
+                    } finally {
+                        entry.finish();
+                    }
+                }
+                return;
+            }
+        }
         chain.doFilter(request, response);
     }
 }

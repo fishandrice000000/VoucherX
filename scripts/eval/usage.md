@@ -153,6 +153,7 @@ grant = true
 pool_leases = true
 commit_details = false
 sql_details = false
+claim_entry_details = false
 jvm_pauses = true
 
 [targets.cpu]
@@ -160,7 +161,9 @@ min_pct = 50
 max_pct = 70
 ```
 
-五个探针开关默认均为 `false`。`grant` 采集消费过程，`pool_leases` 采集连接借还和持有，`commit_details` 增加 JDBC/MySQL 提交明细，`sql_details` 增加逐笔 SQL 配对，`jvm_pauses` 保存 GC 与 safepoint 日志。连接探针依赖消费观测，提交明细依赖连接探针，SQL 明细依赖提交明细。提交诊断还要求开启 OTel、OTLP 追踪导出和有效采样。
+六个探针开关默认均为 `false`。`grant` 采集消费过程，`pool_leases` 采集连接借还和持有，`commit_details` 增加 JDBC/MySQL 提交明细，`sql_details` 增加逐笔 SQL 配对，`jvm_pauses` 保存 GC 与 safepoint 日志。连接探针依赖消费观测，提交明细依赖连接探针，SQL 明细依赖提交明细。提交诊断还要求开启 OTel、OTLP 追踪导出和有效采样。
+
+`claim_entry_details` 同样依赖 `commit_details`。它为已采样的抢券 POST 记录凭据扫描、首次借用和读连接的 JDBC 边界，按 HTTP 身份保留受理写提交，并给 MySQL WAIT 启用独立校时和历史水位。[011-2 采集与复核口径](../../eval/011-ordinary-pool/011-2-plan.md)
 
 CPU 目标可省略，此时只记录资源数据。声明后必须同时给出 `min_pct`、`max_pct`，范围为 0–100 的有限数，下限不大于上限，且配置显式 CPU 分组。CPU 使用闭区间判定，目标不写入业务 `failures`。
 

@@ -11,7 +11,7 @@ MEASUREMENT = {
     "warmup_claim_rate_ratio": 0.5, "pending_window_seconds": None, "segment_seconds": 30,
 }
 PROBES = {"grant": False, "pool_leases": False, "commit_details": False,
-          "sql_details": False, "jvm_pauses": False}
+          "sql_details": False, "jvm_pauses": False, "claim_entry_details": False}
 STEADY_THRESHOLDS = {
     "throughput_ratio_min": .95, "entry_p99_ms_max": 150, "terminal_p99_ms_max": 500,
     "redemption_success_min": .99, "redemption_p99_ms_max": 150,
@@ -101,7 +101,7 @@ def probe_settings(common, local, environment, source):
     if any(type(value) is not bool for value in probes.values()):
         raise ValueError(f"{source}.observation.probes 中的开关须为布尔值")
     dependencies = {"pool_leases": ("grant",), "commit_details": ("pool_leases",),
-                    "sql_details": ("commit_details",)}
+                    "sql_details": ("commit_details",), "claim_entry_details": ("commit_details",)}
     for name, required in dependencies.items():
         if probes[name] and any(not probes[key] for key in required):
             raise ValueError(f"{source} 的 {name} 探针要求同时启用 {', '.join(required)}")

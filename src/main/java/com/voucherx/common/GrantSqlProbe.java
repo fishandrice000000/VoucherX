@@ -88,7 +88,7 @@ final class GrantSqlProbe {
      * 读取当前平台线程累计处于运行队列的纳秒数。
      * @return 可读计数，缺失或无法解析时返回负一
      */
-    private static long delay() {
+    static long delay() {
         if (Thread.currentThread().isVirtual()) {
             return -1;
         }

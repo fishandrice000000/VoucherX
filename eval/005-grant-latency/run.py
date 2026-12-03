@@ -132,6 +132,7 @@ class DiagnosticApplication(run.Application):
     lease_experiment = False
     pool_probe = False
     commit_probe = False
+    claim_entry_details = False
     group_commit_chain = None
     sql_probe = False
     warmup = 90
@@ -153,6 +154,8 @@ class DiagnosticApplication(run.Application):
             self.settings["voucherx.observation.pool-leases"] = True
         if self.commit_probe:
             self.settings["voucherx.observation.pool-commit-details"] = True
+        if self.claim_entry_details:
+            self.settings["voucherx.observation.claim-entry-details"] = True
         if self.sql_probe:
             self.settings["voucherx.observation.grant-sql-details"] = True
         self.environment["SPRING_APPLICATION_JSON"] = json.dumps(self.settings, separators=(",", ":"))

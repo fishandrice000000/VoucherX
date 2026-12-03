@@ -10,6 +10,7 @@
 | [grant-delivery.sql](grant-delivery.sql) | 整轮已发券原号的首次受理和终态确认，以及时间顺序明确且唯一对应的 MQ 发布、处理 span | 按原号列出各段耗时和确认日志行号，可与全量慢请求名单连接 |
 | [http-event-window.sql](http-event-window.sql) | 指定批次、轮次、相对稳态时间窗内的业务确认事件，以及其整轮 trace 和 HTTP 入口 | 保留未采样请求，输出业务号、日志行号、trace span 数和入口耗时；可与 `responses.json` 的 `request_id`／`request_no` 连接核对慢请求采样覆盖 |
 | [span-overlap-window.sql](span-overlap-window.sql) | 指定批次、轮次中，与相对稳态时间窗相交的整轮 span | 查找跨窗长 span 和同时发生的独立调用，输出起止时间、父子 ID 和耗时 |
+| [claim-entry-dependencies.sql](claim-entry-dependencies.sql) | 每笔已采到抢券 HTTP 入口、并记录受理确认的请求 | 按入口的父子关系取确认前 JDBC、Connector/J 和 Redis 操作，保留申请号、入口身份、span ID 和纳秒边界 |
 
 自写查询可使用 `rounds`、`spans`、`steady_spans`、`voucherx_http` 和 `business_events`。跨表关联时同时使用 `run_id` 和 `round`。如果一条请求有多个 trace，用业务号找确认事件，再沿各事件的 trace 和 span ID 查链路。
 

@@ -108,6 +108,9 @@ class CapacityConfigurationTest(unittest.TestCase):
 
     def test_probe_dependencies_and_mysql_capacity_are_explicit(self):
         document = deepcopy(self.document)
+        document["observation"]["probes"] = {"claim_entry_details": True}
+        with self.assertRaisesRegex(ValueError, "commit_details"):
+            self.parse(document)
         document["observation"]["probes"] = {"pool_leases": True}
         with self.assertRaisesRegex(ValueError, "grant"):
             self.parse(document)

@@ -1,4 +1,4 @@
-"""准备 011-1 的两档输入，在一个持锁的 WSL 任务内执行三个同期配对。"""
+"""准备和执行 011 的普通池配对或一对 40 档入口诊断。"""
 
 import argparse
 import os
@@ -8,6 +8,7 @@ import shutil
 import signal
 import time
 import tomllib
+from zipfile import ZipFile
 
 from evidence_011 import BASELINE, COMMON_APP, HERE, ORDINARY_MAX, ReconciliationError, audit, trial_metrics
 from evidence_010 import PLAN_DIGESTS, archive, read
@@ -15,6 +16,7 @@ from batch import CORRECTNESS, describe_plan
 from run import arguments, command
 
 ORDERS = ((32, 40), (40, 32), (32, 40))
+ENTRY_ORDER = (("reference", "diagnostic"),)
 COOLDOWN = 60
 MAX_REPLACEMENTS = 1
 save, digest = archive["save"], archive["digest"]
@@ -22,20 +24,33 @@ prior = run_path(str(HERE.parent / "010-stock-buckets/run.py"))
 run_batch, clock_preflight = prior["run_batch"], prior["clock_preflight"]
 
 
-def prepare(out):
-    """两档沿用同一轮名、路由和冻结场景，只覆盖普通池上限。"""
+def prepare(out, *, entry_pair=False):
+    """冻结原有三对池容量，或只生成同为 40 档的参照、诊断各一场。"""
     out.mkdir(parents=True, exist_ok=False)
     source = tomllib.loads(BASELINE.read_text())
+    if entry_pair:
+        with ZipFile(source["jar"]) as jar:
+            if "BOOT-INF/classes/com/voucherx/common/ClaimEntryProbe.class" not in jar.namelist():
+                raise ValueError("011-2 需要含入口探针的应用 JAR，请先构建当前源码")
     source["fixtures"]["buckets"] = 128
     source["app"].update(COMMON_APP)
     source["observation"]["verify_trial_inputs"] = True
     source["batch"].update(repeat=1, cooldown_seconds=COOLDOWN, retry_invalid_per_round=0, retry_invalid_total=0)
-    schedule = {"experiment": "011-1", "orders": ORDERS, "max_replacements": MAX_REPLACEMENTS,
+    orders = ENTRY_ORDER if entry_pair else ORDERS
+    if entry_pair:
+        source["observation"]["commit_pairing_scope"] = "target_window"
+    schedule = {"experiment": "011-2" if entry_pair else "011-1", "orders": orders,
+                "max_replacements": 0 if entry_pair else MAX_REPLACEMENTS,
                 "cooldown_seconds": COOLDOWN, "baseline_sha256": digest(BASELINE), "inputs": {},
                 "artifacts": {path: digest(path) for path in (source["jar"], source["environment"]["otel"]["agent"])}}
-    for maximum in ORDERS[0]:
+    common_preview = None
+    for arm in orders[0]:
+        maximum = 40 if entry_pair else arm
         source["app"][ORDINARY_MAX] = maximum
-        path = out / f"pool-{maximum}.toml"
+        if entry_pair:
+            source["observation"]["probes"].update(commit_details=arm == "diagnostic",
+                                                  claim_entry_details=arm == "diagnostic")
+        path = out / (f"{arm}.toml" if entry_pair else f"pool-{maximum}.toml")
         path.write_text(archive["toml_text"](source))
         options = arguments(["--config", str(path.resolve()), "--out", str(out / "preview-only"), "--dry-run"])
         preview = describe_plan(options)
@@ -44,8 +59,16 @@ def prepare(out):
                 or preview["sequence"] != ["repeated-burst"]
                 or any(config["effective_app"][k]["value"] != v for k, v in (COMMON_APP | {ORDINARY_MAX: maximum}).items())):
             raise ValueError(f"{path} 展开后的请求计划、有效配置或轮序偏离冻结输入")
-        save(out / f"preview-{maximum}.json", preview)
-        schedule["inputs"][str(maximum)] = {"file": path.name, "sha256": digest(path), "logical_sha256": config["logical_sha256"]}
+        if entry_pair:
+            flags = dict(config["probes"])
+            if [flags.pop(key) for key in ("claim_entry_details", "commit_details")] != [arm == "diagnostic"] * 2:
+                raise ValueError(f"{arm} 入口或提交探针开关不符")
+            common = dict(config, probes=flags)
+            if common_preview is not None and common_preview != common:
+                raise ValueError("参照和诊断的有效配置在两个探针开关之外有差异")
+            common_preview = common
+        save(out / f"preview-{arm}.json", preview)
+        schedule["inputs"][str(arm)] = {"file": path.name, "sha256": digest(path), "logical_sha256": config["logical_sha256"]}
     save(out / "schedule.json", schedule)
     return schedule
 
@@ -113,26 +136,35 @@ def deployments():
 
 
 def run_pairs(out, schedule):
+    orders = schedule.get("orders", ORDERS)
+    budget = schedule.get("max_replacements", MAX_REPLACEMENTS)
+    entry_pair = schedule.get("experiment") == "011-2"
+    if entry_pair and ([list(order) for order in orders] != [list(ENTRY_ORDER[0])] or budget != 0):
+        raise ValueError("011-2 只允许参照轮和诊断轮各一次")
     progress = {"completed_pairs": 0, "replacements": 0, "attempts": [], "status": "ready", "stop_reason": None}
     save(out / "pairs.json", progress)
     cleaned = None
     try:
         save(out / "clock-preflight.json", {"max_step_ms": clock_preflight()})
-        for number, order in enumerate(ORDERS, 1):
+        for number, order in enumerate(orders, 1):
             attempt_no = 1
             while True:
                 attempt = {"pair": number, "attempt": attempt_no, "order": list(order), "status": "running", "trials": []}
                 progress["attempts"].append(attempt)
-                for position, maximum in enumerate(order, 1):
-                    folder = out / f"pair-{number:02d}-attempt-{attempt_no}" / f"trial-{position}-pool-{maximum}"
+                for position, arm in enumerate(order, 1):
+                    maximum = 40 if entry_pair else arm
+                    label = f"{arm}-pool-40" if entry_pair else f"pool-{maximum}"
+                    folder = out / f"pair-{number:02d}-attempt-{attempt_no}" / f"trial-{position}-{label}"
                     folder.mkdir(parents=True)
                     trial = {"ordinary_max": maximum, "directory": str(folder.relative_to(out))}
+                    if entry_pair:
+                        trial["arm"] = arm
                     attempt["trials"].append(trial)
                     if cleaned is not None:
                         progress["status"] = "cooldown"
                         save(out / "pairs.json", progress)
                         time.sleep(max(0, COOLDOWN - (time.monotonic() - cleaned)))
-                    item = schedule["inputs"][str(maximum)]
+                    item = schedule["inputs"][str(arm)]
                     config = folder / "input.toml"
                     shutil.copyfile(out / "inputs" / item["file"], config)
                     if digest(config) != item["sha256"] or any(digest(path) != value for path, value in schedule["artifacts"].items()):
@@ -141,7 +173,7 @@ def run_pairs(out, schedule):
                     trial.update(started_at=time.time(), cooldown_seconds=time.monotonic() - cleaned if cleaned is not None else None)
                     progress["status"] = "running"
                     save(out / "pairs.json", progress)
-                    print(f"第 {number}/3 对，第 {attempt_no} 次尝试，第 {position} 场，普通池 {maximum}", flush=True)
+                    print(f"第 {number}/{len(orders)} 对，第 {attempt_no} 次尝试，第 {position} 场，{label}", flush=True)
                     code = run_batch(folder)
                     trial["batch_exit"] = code
                     save(out / "pairs.json", progress)
@@ -152,6 +184,17 @@ def run_pairs(out, schedule):
                     progress["status"] = "checking_evidence"
                     save(out / "pairs.json", progress)
                     trial.update(score(folder, code, maximum, schedule["artifacts"]))
+                    if entry_pair and trial.get("worker"):
+                        try:
+                            work = folder / trial["worker"] / "report/repeated-burst"
+                            actual = read(work / "app-config.json")
+                            for flag, setting in (("claim_entry_details", "claim-entry-details"),
+                                                  ("commit_details", "pool-commit-details")):
+                                if (actual["probes"].get(flag, False) is not (arm == "diagnostic")
+                                        or actual["app"].get("voucherx.observation." + setting, False) is not (arm == "diagnostic")):
+                                    trial["invalid"].append("probe_configuration:" + flag)
+                        except (OSError, ValueError, KeyError, TypeError) as error:
+                            trial["invalid"].append(f"probe_receipt:{error}")
                     save(folder / "execution.json", trial)
                     save(out / "pairs.json", progress)
                     print(f"普通池 {maximum} 退出，exit={code}，清理遗留={remaining}，业务={trial['business_passed']}，"
@@ -170,7 +213,7 @@ def run_pairs(out, schedule):
                     progress["completed_pairs"] += 1
                     save(out / "pairs.json", progress)
                     break
-                if progress["replacements"] >= MAX_REPLACEMENTS:
+                if progress["replacements"] >= budget:
                     raise RuntimeError("pair_retry_budget_exhausted")
                 progress["replacements"] += 1
                 attempt_no += 1
@@ -182,7 +225,8 @@ def run_pairs(out, schedule):
         raise
     finally:
         selected = [t for a in progress["attempts"] if a["status"] == "completed" for t in a["trials"]]
-        progress["valid_in_completed_pairs"] = {str(n): sum(t["ordinary_max"] == n for t in selected) for n in ORDERS[0]}
+        progress["valid_in_completed_pairs"] = {str(n): sum(t.get("arm", t["ordinary_max"]) == n for t in selected)
+                                                for n in orders[0]}
         progress["business_passed_in_completed_pairs"] = sum(t["business_passed"] is True for t in selected)
         save(out / "pairs.json", progress)
 
@@ -196,12 +240,13 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare", type=Path, help="只解析两档配置并生成预览，新目录")
     mode.add_argument("--run", action="store_true", help="在项目持锁任务中启动正式配对")
+    parser.add_argument("--entry-pair", action="store_true", help="011-2 仅一对 40 档，先参照后诊断，零重试")
     args = parser.parse_args()
     if args.prepare:
-        prepare(args.prepare)
+        prepare(args.prepare, entry_pair=args.entry_pair)
         return
     out = Path(os.environ["VOUCHERX_RESULT_DIR"])
-    schedule = prepare(out / "inputs")
+    schedule = prepare(out / "inputs", entry_pair=args.entry_pair)
     run_pairs(out, schedule)
 
 

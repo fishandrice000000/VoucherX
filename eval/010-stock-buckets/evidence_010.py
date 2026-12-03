@@ -33,7 +33,8 @@ def rows_digest(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def check_trial_input(work, count):
+def check_trial_input(work, count, *, plan_digests=PLAN_DIGESTS, common_digest=COMMON_DIGEST,
+                      claims_planned=57450, redemptions_planned=5100):
     """还原逻辑活动号并校验逐行计划、运行配置和发流前的主库夹具。"""
     plan = read(work / "plan.json")
     rows = plan["rows"]
@@ -42,17 +43,19 @@ def check_trial_input(work, count):
     if len(actual_ids) != 1:
         raise ValueError(f"{work} 实际抢券活动数量不符")
     activity, = actual_ids
-    logical = [dict(row, activity=row["logical_activity"]) if row["kind"] == "claim" else row for row in rows]
+    logical = [dict(row, activity=row.get("logical_activity", 1)) if row["kind"] == "claim" else row
+               for row in rows]
     normalized = [{key: value for key, value in row.items() if key != "buckets"} for row in logical]
-    if (Counter(row["kind"] for row in rows) != {"claim": 57450, "redeem": 5100}
+    if (Counter(row["kind"] for row in rows) != {"claim": claims_planned, "redeem": redemptions_planned}
             or any(row["buckets"] != count for row in claims)
-            or rows_digest(logical) != plan["logical_sha256"] or plan["logical_sha256"] != PLAN_DIGESTS[count]
-            or rows_digest(normalized) != COMMON_DIGEST):
+            or rows_digest(logical) != plan["logical_sha256"] or plan["logical_sha256"] != plan_digests[count]
+            or rows_digest(normalized) != common_digest):
         raise ValueError(f"{work} 实发计划身份、顺序或摘要不符")
     observed = read(work / "observed-config.json")
     pools = observed["pools"]
     if (observed["grant_consumer_concurrency"] != 18 or observed["initial_token_rate"] != 400
-            or observed["fixture_accounts"] != 75100 or observed["last_claim_account_checked"] != 70000
+            or observed["fixture_accounts"] != 70000 + redemptions_planned
+            or observed["last_claim_account_checked"] != 70000
             or pools["voucherx-ordinary"]["max"][0]["value"] != 32
             or pools["voucherx-redemption"]["max"][0]["value"] != 4
             or [(q["read_queues"], q["write_queues"]) for q in observed["rocketmq_queues"]] != [(8, 8)]
@@ -107,11 +110,8 @@ def peak_diagnostics(locks, leases, activity, start, end, warmup):
     }
 
 
-def trial_result(work, count):
-    """复核主库对账并从实发与首次终态配对复算合并 P99。"""
-    plan, activity, hot = check_trial_input(work, count)
-    result = read(work / "steady-summary.json")
-    responses = read(work / "responses.json")
+def reconcile_inventory(work, plan, activity, hot, responses):
+    """逐笔核对受理、发券归属、库存扣减与核销回执。"""
     db = read(work / "database.json")
     accepted = accepted_ids(db, {r["request_id"] for r in responses if r["sent"] and r["kind"] == "claim"})
     durations = read(work / "confirmation-pairs.json")["paired_ms"]
@@ -134,6 +134,15 @@ def trial_result(work, count):
             or len(redeemed) != len(db["redemptions"])
             or any(db["redemptions"].get(r["request_no"], {}).get("coupon") != r["coupon"] for r in redeemed)):
         raise ValueError(f"{work} 库存或核销对账失败")
+    return accepted, durations, used, len(redeemed)
+
+
+def trial_result(work, count):
+    """复核主库对账并从实发与首次终态配对复算合并 P99。"""
+    plan, activity, hot = check_trial_input(work, count)
+    result = read(work / "steady-summary.json")
+    responses = read(work / "responses.json")
+    accepted, durations, used, redeemed = reconcile_inventory(work, plan, activity, hot, responses)
     locks = [json.loads(line) for line in (work / "mysql-waits.jsonl").read_text().splitlines()]
     leases = read(work / "pool-leases.json")
     peaks, pooled = [], []
@@ -160,10 +169,10 @@ def trial_result(work, count):
         "failures": result["failures"], "start_lag_p99_ms": result["start_lag_p99_ms"],
         "wall_step_max_ms": result["cpu"]["wall_step_max_ms"],
         "drain_seconds": result["drain_confirmed_upper_s"],
-        "granted": len(coupons), "redeemed": len(redeemed), "bucket_debits": used,
+        "granted": len(accepted), "redeemed": redeemed, "bucket_debits": used,
         "database_work_entire_round": database,
-        "innodb_row_lock_waits_per_10000_grants": database["innodb_row_lock_waits"] * 10000 / len(coupons),
-        "innodb_row_lock_ms_per_10000_grants": database["innodb_row_lock_time_ms"] * 10000 / len(coupons),
+        "innodb_row_lock_waits_per_10000_grants": database["innodb_row_lock_waits"] * 10000 / len(accepted),
+        "innodb_row_lock_ms_per_10000_grants": database["innodb_row_lock_time_ms"] * 10000 / len(accepted),
         "peaks": peaks, "recoveries": [s for s in result["stage_results"] if s["role"] == "recovery"],
         "steady": next(s for s in result["stage_results"] if s["role"] == "steady"),
     }

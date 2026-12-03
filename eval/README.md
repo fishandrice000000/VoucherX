@@ -20,6 +20,8 @@
 
 [010-4](010-stock-buckets/010-4.md) 的五轮有效 32 桶试次均业务合格，发券 P99 均值较 010-1 正式 64 桶高 22.69%，继续使用 64 桶。
 
+[010-5](010-stock-buckets/010-5.md) 的一号场景在 64 桶校准轮结束。该轮业务通过，发券 P99 为 88.92 ms，超过校准上界 0.72 ms。
+
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 
 分析已回收的 trace 从 [OTel 归档分析](otel-analysis/README.md)开始。

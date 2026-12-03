@@ -16,7 +16,7 @@ from probes import NS, business_leases, probe_window, slow_windows
 
 class PairScheduleTest(unittest.TestCase):
 
-    def exercise(self, outcomes, resources=None, entry=False):
+    def exercise(self, outcomes, resources=None, entry=False, entry_arm=None):
         calls, clock = [], [0.0]
         with TemporaryDirectory() as temp, ExitStack() as mocks:
             out = Path(temp)
@@ -25,6 +25,8 @@ class PairScheduleTest(unittest.TestCase):
             schedule = {"inputs": {}, "artifacts": {}}
             if entry:
                 schedule.update(experiment="011-2", orders=runner.ENTRY_ORDER, max_replacements=0)
+            if entry_arm:
+                schedule.update(orders=((entry_arm,),), entry_arm=entry_arm)
             for n in runner.ENTRY_ORDER[0] if entry else (32, 40):
                 path = inputs / f"pool-{n}.toml"
                 path.write_text(str(n))
@@ -69,6 +71,17 @@ class PairScheduleTest(unittest.TestCase):
             calls, result = self.exercise(failures, entry=True)
             self.assertEqual(len(failures), len(calls))
             self.assertEqual(("stopped", 0), (result["status"], result["replacements"]))
+
+    def test_entry_single_runs_only_the_named_arm(self):
+        for arm in runner.ENTRY_ORDER[0]:
+            calls, result = self.exercise(["pass"], entry=True, entry_arm=arm)
+            self.assertEqual([arm], calls)
+            self.assertEqual((0, arm, "completed"),
+                             (result["completed_pairs"], result["completed_single_arm"], result["status"]))
+        calls, result = self.exercise(["invalid"], entry=True, entry_arm="diagnostic")
+        self.assertEqual(["diagnostic"], calls)
+        self.assertEqual(("stopped", None, 0),
+                         (result["status"], result["completed_single_arm"], result["replacements"]))
 
     def test_complete_including_business_failure(self):
         calls, result = self.exercise(["pass", "over_sla"] + ["pass"] * 4)

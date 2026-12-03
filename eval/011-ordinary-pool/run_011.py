@@ -24,11 +24,11 @@ prior = run_path(str(HERE.parent / "010-stock-buckets/run.py"))
 run_batch, clock_preflight = prior["run_batch"], prior["clock_preflight"]
 
 
-def prepare(out, *, entry_pair=False):
+def prepare(out, *, entry_pair=False, entry_arm=None):
     """冻结原有三对池容量，或只生成同为 40 档的参照、诊断各一场。"""
     out.mkdir(parents=True, exist_ok=False)
     source = tomllib.loads(BASELINE.read_text())
-    if entry_pair:
+    if entry_pair or entry_arm:
         with ZipFile(source["jar"]) as jar:
             if "BOOT-INF/classes/com/voucherx/common/ClaimEntryProbe.class" not in jar.namelist():
                 raise ValueError("011-2 需要含入口探针的应用 JAR，请先构建当前源码")
@@ -36,6 +36,7 @@ def prepare(out, *, entry_pair=False):
     source["app"].update(COMMON_APP)
     source["observation"]["verify_trial_inputs"] = True
     source["batch"].update(repeat=1, cooldown_seconds=COOLDOWN, retry_invalid_per_round=0, retry_invalid_total=0)
+    entry_pair = entry_pair or entry_arm is not None
     orders = ENTRY_ORDER if entry_pair else ORDERS
     if entry_pair:
         source["observation"]["commit_pairing_scope"] = "target_window"
@@ -69,6 +70,9 @@ def prepare(out, *, entry_pair=False):
             common_preview = common
         save(out / f"preview-{arm}.json", preview)
         schedule["inputs"][str(arm)] = {"file": path.name, "sha256": digest(path), "logical_sha256": config["logical_sha256"]}
+    if entry_arm:
+        schedule["orders"] = ((entry_arm,),)
+        schedule["entry_arm"] = entry_arm
     save(out / "schedule.json", schedule)
     return schedule
 
@@ -139,8 +143,13 @@ def run_pairs(out, schedule):
     orders = schedule.get("orders", ORDERS)
     budget = schedule.get("max_replacements", MAX_REPLACEMENTS)
     entry_pair = schedule.get("experiment") == "011-2"
-    if entry_pair and ([list(order) for order in orders] != [list(ENTRY_ORDER[0])] or budget != 0):
-        raise ValueError("011-2 只允许参照轮和诊断轮各一次")
+    standalone = False
+    if entry_pair:
+        arm = schedule.get("entry_arm")
+        standalone = arm in ENTRY_ORDER[0]
+        expected = [[arm]] if standalone else [list(ENTRY_ORDER[0])]
+        if [list(order) for order in orders] != expected or budget != 0 or (arm and arm not in ENTRY_ORDER[0]):
+            raise ValueError("011-2 每次只允许一对或显式指定的一轮，均不自动重试")
     progress = {"completed_pairs": 0, "replacements": 0, "attempts": [], "status": "ready", "stop_reason": None}
     save(out / "pairs.json", progress)
     cleaned = None
@@ -210,7 +219,8 @@ def run_pairs(out, schedule):
                         break
                 if attempt["status"] != "invalid":
                     attempt["status"] = "completed"
-                    progress["completed_pairs"] += 1
+                    if not standalone:
+                        progress["completed_pairs"] += 1
                     save(out / "pairs.json", progress)
                     break
                 if progress["replacements"] >= budget:
@@ -225,6 +235,8 @@ def run_pairs(out, schedule):
         raise
     finally:
         selected = [t for a in progress["attempts"] if a["status"] == "completed" for t in a["trials"]]
+        if standalone:
+            progress["completed_single_arm"] = selected[0]["arm"] if selected else None
         progress["valid_in_completed_pairs"] = {str(n): sum(t.get("arm", t["ordinary_max"]) == n for t in selected)
                                                 for n in orders[0]}
         progress["business_passed_in_completed_pairs"] = sum(t["business_passed"] is True for t in selected)
@@ -240,13 +252,15 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare", type=Path, help="只解析两档配置并生成预览，新目录")
     mode.add_argument("--run", action="store_true", help="在项目持锁任务中启动正式配对")
-    parser.add_argument("--entry-pair", action="store_true", help="011-2 仅一对 40 档，先参照后诊断，零重试")
+    entry = parser.add_mutually_exclusive_group()
+    entry.add_argument("--entry-pair", action="store_true", help="011-2 仅一对 40 档，先参照后诊断，零重试")
+    entry.add_argument("--entry-arm", choices=ENTRY_ORDER[0], help="011-2 只执行指定的 40 档单轮，零重试")
     args = parser.parse_args()
     if args.prepare:
-        prepare(args.prepare, entry_pair=args.entry_pair)
+        prepare(args.prepare, entry_pair=args.entry_pair, entry_arm=args.entry_arm)
         return
     out = Path(os.environ["VOUCHERX_RESULT_DIR"])
-    schedule = prepare(out / "inputs", entry_pair=args.entry_pair)
+    schedule = prepare(out / "inputs", entry_pair=args.entry_pair, entry_arm=args.entry_arm)
     run_pairs(out, schedule)
 
 

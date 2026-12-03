@@ -173,10 +173,10 @@ class ArchiveTest(unittest.TestCase):
             fake.write_text('#!/bin/bash\nset -eu\nout=${!#}\necho 0 > "$out/exit.status"\necho fixture > "$out/task.log"\n')
             fake.chmod(0o700)
             env = dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"])
-            args = ["bash",str(script),"offline-fixture","012-claim-entry-latency","012-1"]
+            args = ["bash",str(script),"offline-fixture","012-claim-entry-latency","012-2"]
             for name in ("pair-01","pair-01-supplement-diagnostic-01"):
                 subprocess.run([*args,name],env=env,check=True,capture_output=True)
-                dest = root/"eval/012-claim-entry-latency/raw/012-1"/name
+                dest = root/"eval/012-claim-entry-latency/raw/012-2"/name
                 self.assertEqual("fixture", (dest/"task.log").read_text().strip())
             for duplicate_or_invalid in ("pair-01","../pair-02"):
                 result = subprocess.run([*args,duplicate_or_invalid],env=env,capture_output=True)

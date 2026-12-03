@@ -1,4 +1,4 @@
-"""按 012-1 冻结的分母、同峰对照和跨组同号，离线复核两类尾部。"""
+"""按 012-2 冻结的分母、同峰对照和跨组同号，离线复核两类尾部。"""
 
 import argparse
 from collections import Counter
@@ -156,7 +156,7 @@ def augment(result, arms, locations, mysql, records, focus=None):
             for name in row["root_comparison"].get("majority", ()):
                 counts[(r["phase"], name)] += 1
     result["repeated_stage_explanation_for_both"] = result.pop("repeated_explanation_for_both")
-    result.update(experiment="012-1", peak_evidence=peaks,
+    result.update(experiment="012-2", peak_evidence=peaks,
                   detail_status_counts=[dict(phase=p, probe=k, status=s, count=n) for (p,k,s),n in sorted(statuses.items())],
                   diagnostic_counts={phase:{k:n for (p,k),n in counts.items() if p == phase} for phase in ("pre","post")})
 
@@ -171,7 +171,7 @@ def main():
     args = parser.parse_args()
     def extend(result, arms, locations, mysql, records):
         augment(result, arms, locations, mysql, records, args.focus)
-    result = entry_review.review(args.pair, args.db, args.supplement, experiment="012-1", augment=extend)
+    result = entry_review.review(args.pair, args.db, args.supplement, experiment="012-2", augment=extend)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x") as stream:
         json.dump(result, stream, ensure_ascii=False, allow_nan=False)

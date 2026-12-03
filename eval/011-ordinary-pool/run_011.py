@@ -44,7 +44,7 @@ def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False):
         source["observation"]["commit_pairing_scope"] = "target_window"
     if isolated_mysql:
         source["observation"]["isolated_mysql"] = True
-    experiment = "012-1" if isolated_mysql else ("011-2" if entry_pair else "011-1")
+    experiment = "012-2" if isolated_mysql else ("011-2" if entry_pair else "012-1")
     schedule = {"experiment": experiment, "orders": orders,
                 "max_replacements": 0 if entry_pair else MAX_REPLACEMENTS,
                 "cooldown_seconds": COOLDOWN, "baseline_sha256": digest(BASELINE), "inputs": {},
@@ -147,7 +147,7 @@ def deployments():
 def run_pairs(out, schedule, *, check_collector=None):
     orders = schedule.get("orders", ORDERS)
     budget = schedule.get("max_replacements", MAX_REPLACEMENTS)
-    entry_pair = schedule.get("experiment") in ("011-2", "012-1")
+    entry_pair = schedule.get("experiment") in ("011-2", "012-2")
     standalone = False
     if entry_pair:
         arm = schedule.get("entry_arm")

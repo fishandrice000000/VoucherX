@@ -358,10 +358,10 @@ def select_trials(pair, supplements, *, experiment="011-2"):
     if (schedule["experiment"] != experiment or schedule["orders"] != [list(ENTRY_ORDER[0])]
             or schedule["max_replacements"] != 0 or len(progress["attempts"]) != 1):
         raise ValueError(f"需要 {experiment} 正式配对回执")
-    if supplements:
-        if progress["status"] != "stopped" or progress["stop_reason"] != "pair_retry_budget_exhausted":
-            raise ValueError("只有计量无效中止的正式配对可由单轮补齐")
-    elif progress["status"] != "completed" or progress["completed_pairs"] != 1:
+    completed = progress["status"] == "completed" and progress["completed_pairs"] == 1
+    stopped = progress["status"] == "stopped" and progress["stop_reason"] == "pair_retry_budget_exhausted"
+    replace_diagnostic = experiment == "012-2" and completed and len(supplements) == 1
+    if not ((completed and not supplements) or (stopped and supplements) or replace_diagnostic):
         raise ValueError("需要完整正式配对或有效的单轮补跑")
     original = progress["attempts"][0]["trials"]
     order = ENTRY_ORDER[0]
@@ -377,7 +377,8 @@ def select_trials(pair, supplements, *, experiment="011-2"):
         for key in ("experiment", "max_replacements", "cooldown_seconds", "baseline_sha256", "inputs", "artifacts"):
             if extra[key] != schedule[key]:
                 raise ValueError(f"补跑的冻结输入不一致 {key}")
-        if (arm not in order or arm in selected or extra["orders"] != [[arm]] or receipt["status"] != "completed"
+        allowed = arm == "diagnostic" if replace_diagnostic else arm in order and arm not in selected
+        if (not allowed or extra["orders"] != [[arm]] or receipt["status"] != "completed"
                 or receipt["completed_single_arm"] != arm or len(receipt["attempts"]) != 1):
             raise ValueError("单轮补跑回执与缺失组不一致")
         trial, = receipt["attempts"][0]["trials"]

@@ -1,12 +1,12 @@
 # 011 普通 MySQL 连接池上限
 
-011-1 用三号场景检验增加普通池连接能否缩短取连接、抢券入口和受理至发券终态的耗时。本批完成三对六场，逐场指标和验收见 [011-1 实测回执](011-1.md)。负载与业务门槛来自 [007-3 冻结配置](../007-scenario-baselines/configs/007-3-confirmation-h245-pending8.toml)，库存和消费并发来自 [010 最终选型](../010-stock-buckets/README.md#最终选型)。
+012-1 用三号场景检验增加普通池连接能否缩短取连接、抢券入口和受理至发券终态的耗时。本批完成三对六场，逐场指标和验收见 [012-1 实测回执](../012-claim-entry-latency/012-1.md)。负载与业务门槛来自 [007-3 冻结配置](../007-scenario-baselines/configs/007-3-confirmation-h245-pending8.toml)，库存和消费并发来自 [010 最终选型](../010-stock-buckets/README.md#最终选型)。
 
-在这组负载下建议保留普通池上限 **32**。提高到 40 后，高峰平均每次取连接从 42.85 降至 4.40 µs，入口 P99 三对均升高，终态 P99 的配对降幅中位数为 −9.67%。[011-1 配对分析与选型依据](analysis.md) · [取连接总账与入口最慢 1% 的耗时](analysis.md#累计省下的时间与入口慢请求)
+在这组负载下建议保留普通池上限 **32**。提高到 40 后，高峰平均每次取连接从 42.85 降至 4.40 µs，入口 P99 三对均升高，终态 P99 的配对降幅中位数为 −9.67%。[012-1 配对分析与选型依据](../012-claim-entry-latency/012-1-analysis.md) · [取连接总账与入口最慢 1% 的耗时](../012-claim-entry-latency/012-1-analysis.md#累计省下的时间与入口慢请求)
 
-后续三号场景采用普通池最低空闲 32、上限 **40**，每实例接受最多增加 8 条连接的预算。六轮离线诊断逐笔追到抢券 HTTP 回执，对照了同期 32 档，并给出了鉴权、线程调度和 MySQL 内部等待的取证边界。[抢券入口尾延迟诊断](011-1-entry-diagnosis.md)
+后续三号场景采用普通池最低空闲 32、上限 **40**，每实例接受最多增加 8 条连接的预算。六轮离线诊断逐笔追到抢券 HTTP 回执，对照了同期 32 档，并给出了鉴权、线程调度和 MySQL 内部等待的取证边界。[抢券入口尾延迟诊断](../012-claim-entry-latency/012-1-entry-diagnosis.md)
 
-回查确定五类场景时的三号场景，五个正式基线轮每轮都有预占前最长和受理写后最长的 HTTP 慢请求。逐笔提交证据覆盖五轮，两段与普通请求的差额可按申请号复核。[007-3 冻结基线五轮回查](011-1-entry-diagnosis.md#007-3-冻结基线五轮回查)
+回查确定五类场景时的三号场景，五个正式基线轮每轮都有预占前最长和受理写后最长的 HTTP 慢请求。逐笔提交证据覆盖五轮，两段与普通请求的差额可按申请号复核。[007-3 冻结基线五轮回查](../012-claim-entry-latency/012-1-entry-diagnosis.md#007-3-冻结基线五轮回查)
 
 011-2 完成一对有效试次，补跑一次探针组。预占前慢在两个高峰共 3 笔主要由线程就绪等待解释，写后慢在两个高峰共 12 笔主要由同会话的 MySQL COMMIT 解释。[实测回执与逐笔证据](011-2.md)
 
@@ -33,7 +33,7 @@
 
 ## 设施验证
 
-011-2 的 WSL 离线任务 `vx011-entry-check-20261203T151416Z-JBkejx` 退出码为 0。Maven 打包和 30 项 Java 单测、21 项 011 用例、119 项通用评测用例、83 项 009 用例、6 项 OTel 用例全部通过。用 011-1 第 3 对 40 档的 14,700 笔归档复算出 147 笔 HTTP 尾部，再现了 59.769428 ms 的首调用前空白和 117.937763 ms 的驱动提交。另在临时副本中加入 4 条合成入口记录及对应的合成数据库事件，完整分析命令输出两轮 294 笔对照，只有一个峰命中时没有标记为重复原因。两份准备模式 TOML 的摘要均已核实，除两个探针开关外内容相同。
+011-2 的 WSL 离线任务 `vx011-entry-check-20261203T151416Z-JBkejx` 退出码为 0。Maven 打包和 30 项 Java 单测、21 项 011 用例、119 项通用评测用例、83 项 009 用例、6 项 OTel 用例全部通过。用 012-1 第 3 对 40 档的 14,700 笔归档复算出 147 笔 HTTP 尾部，再现了 59.769428 ms 的首调用前空白和 117.937763 ms 的驱动提交。另在临时副本中加入 4 条合成入口记录及对应的合成数据库事件，完整分析命令输出两轮 294 笔对照，只有一个峰命中时没有标记为重复原因。两份准备模式 TOML 的摘要均已核实，除两个探针开关外内容相同。
 
 WSL 离线任务 `vx011-tools-20261203T111131Z-HhaLN7` 退出码为 0，12 项专项用例和 119 项通用评测用例全部通过。两档 TOML 只有普通池上限不同，通过通用入口预览得到同一份逻辑请求计划，SHA-256 为 `52efbbfb95183dc4190ba92faa78c315782d93cd2fa0a3e4daf0091cac3565b7`。
 
@@ -44,7 +44,7 @@ WSL 离线任务 `vx011-tools-20261203T111131Z-HhaLN7` 退出码为 0，12 项�
 在 thinkpad-server 使用项目同步脚本，先 `--preview` 核对删除清单，再 `--apply`。以下预览在 WSL 的 `~/voucherx-runner/src` 执行，读取现有 JAR 和 OTel Agent，生成两个 TOML、两份有效配置预览和 `schedule.json`。目标目录须为新目录。
 
 ```bash
-python3 -B eval/011-ordinary-pool/run_011.py --prepare /tmp/voucherx-011-1-preview
+python3 -B eval/011-ordinary-pool/run_011.py --prepare /tmp/voucherx-012-1-preview
 python3 -B -m unittest discover -s eval/011-ordinary-pool -p 'test_*.py'
 ```
 
@@ -59,7 +59,7 @@ scripts/remote-test/start-job.sh vx011-1 scripts/remote-test/with-clock-sync-pau
 
 每场的 `execution.json` 记录批次和 worker 退出码、正确性、计量及业务评分，`cleanup.json` 核实本场新建的评测容器和网络已回收，`reconciliation.json` 记录独立业务对账，`metrics.json` 保存逐轮指标。远端顶层的 `task.log` 和 `exit.status` 记录整个 tmux 任务。断连后先按项目约定找回原会话。
 
-任务结束后在 thinkpad-server 执行 `scripts/remote-test/collect.sh "$JOB" 011-ordinary-pool 011-1`，得到 `raw/011-1/`。每次尝试使用独立的配对和试次目录，原始请求、主库快照、日志和探针保存在通用 worker 的 `report/`。
+任务结束后在 thinkpad-server 执行 `scripts/remote-test/collect.sh "$JOB" 012-claim-entry-latency 012-1`，得到 `eval/012-claim-entry-latency/raw/012-1/`。每次尝试使用独立的配对和试次目录，原始请求、主库快照、日志和探针保存在通用 worker 的 `report/`。
 
 ## 单场证据口径
 

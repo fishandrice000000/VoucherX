@@ -97,17 +97,20 @@ def steady_anchor(app, stop):
     raise RuntimeError("组提交短窗开始前未读到连接探针稳态起点")
 
 
-def collect_current(app, stop, client_factory):
+def collect_current(app, stop, client_factory, *, folder=None, window=None):
     """独立连接只在目标前后采活动事件。保留每次查询边界与实际采样空档。"""
-    path = app.work / "mysql-chain-current.jsonl"
+    folder = folder or app.work
+    path = folder / "mysql-chain-current.jsonl"
     with path.open("w", buffering=1) as stream:
         try:
             anchor = steady_anchor(app, stop)
             from_s = getattr(app, "group_commit_window_start_s", FROM_S)
             to_s = from_s + (TO_S - FROM_S)
+            if window is not None:
+                from_s, to_s = window
             start = anchor + from_s * 10**9
             end = anchor + to_s * 10**9
-            with (app.work / "mysql-chain-current-client.log").open("wb") as errors, client_factory(app.services, errors) as client:
+            with (folder / "mysql-chain-current-client.log").open("wb") as errors, client_factory(app.services, errors) as client:
                 identity = client.query("SELECT @@server_uuid;")
                 if len(identity) != 1:
                     raise ValueError("组提交短窗无法识别 MySQL 实例")

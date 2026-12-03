@@ -24,14 +24,16 @@ prior = run_path(str(HERE.parent / "010-stock-buckets/run.py"))
 run_batch, clock_preflight = prior["run_batch"], prior["clock_preflight"]
 
 
-def prepare(out, *, entry_pair=False, entry_arm=None):
+def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False):
     """冻结原有三对池容量，或只生成同为 40 档的参照、诊断各一场。"""
+    if isolated_mysql and not (entry_pair or entry_arm):
+        raise ValueError("独立采集需要一对入口诊断或指定单轮")
     out.mkdir(parents=True, exist_ok=False)
     source = tomllib.loads(BASELINE.read_text())
     if entry_pair or entry_arm:
         with ZipFile(source["jar"]) as jar:
             if "BOOT-INF/classes/com/voucherx/common/ClaimEntryProbe.class" not in jar.namelist():
-                raise ValueError("011-2 需要含入口探针的应用 JAR，请先构建当前源码")
+                raise ValueError("入口配对需要含入口探针的应用 JAR，请先构建当前源码")
     source["fixtures"]["buckets"] = 128
     source["app"].update(COMMON_APP)
     source["observation"]["verify_trial_inputs"] = True
@@ -40,7 +42,10 @@ def prepare(out, *, entry_pair=False, entry_arm=None):
     orders = ENTRY_ORDER if entry_pair else ORDERS
     if entry_pair:
         source["observation"]["commit_pairing_scope"] = "target_window"
-    schedule = {"experiment": "011-2" if entry_pair else "011-1", "orders": orders,
+    if isolated_mysql:
+        source["observation"]["isolated_mysql"] = True
+    experiment = "012-1" if isolated_mysql else ("011-2" if entry_pair else "011-1")
+    schedule = {"experiment": experiment, "orders": orders,
                 "max_replacements": 0 if entry_pair else MAX_REPLACEMENTS,
                 "cooldown_seconds": COOLDOWN, "baseline_sha256": digest(BASELINE), "inputs": {},
                 "artifacts": {path: digest(path) for path in (source["jar"], source["environment"]["otel"]["agent"])}}
@@ -139,17 +144,17 @@ def deployments():
     return resources
 
 
-def run_pairs(out, schedule):
+def run_pairs(out, schedule, *, check_collector=None):
     orders = schedule.get("orders", ORDERS)
     budget = schedule.get("max_replacements", MAX_REPLACEMENTS)
-    entry_pair = schedule.get("experiment") == "011-2"
+    entry_pair = schedule.get("experiment") in ("011-2", "012-1")
     standalone = False
     if entry_pair:
         arm = schedule.get("entry_arm")
         standalone = arm in ENTRY_ORDER[0]
         expected = [[arm]] if standalone else [list(ENTRY_ORDER[0])]
         if [list(order) for order in orders] != expected or budget != 0 or (arm and arm not in ENTRY_ORDER[0]):
-            raise ValueError("011-2 每次只允许一对或显式指定的一轮，均不自动重试")
+            raise ValueError("入口诊断每次只允许一对或显式指定的一轮，均不自动重试")
     progress = {"completed_pairs": 0, "replacements": 0, "attempts": [], "status": "ready", "stop_reason": None}
     save(out / "pairs.json", progress)
     cleaned = None
@@ -197,6 +202,8 @@ def run_pairs(out, schedule):
                         try:
                             work = folder / trial["worker"] / "report/repeated-burst"
                             actual = read(work / "app-config.json")
+                            if check_collector:
+                                trial["entry_collector"] = check_collector(work, actual, arm)
                             for flag, setting in (("claim_entry_details", "claim-entry-details"),
                                                   ("commit_details", "pool-commit-details")):
                                 if (actual["probes"].get(flag, False) is not (arm == "diagnostic")

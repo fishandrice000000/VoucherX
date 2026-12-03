@@ -72,6 +72,8 @@ def read_current(work, window, instance, start, end):
             setup.get('instance'), setup.get('active_only')) != (
             'setup', window['run_id'], window['round'], window['probe_anchor_ns'], instance, True):
         raise ValueError('current 回执与目标试次或 MySQL 实例不符')
+    if 'current_offsets_s' in window and [setup.get('from_s'), setup.get('to_s')] != window['current_offsets_s']:
+        raise ValueError('current 采集窗口与目标峰不符')
     config = work / 'app-config.json'
     if config.is_file():
         from_s = json.loads(config.read_bytes()).get('observation', {}).get('group_commit_window_start_s', 115)
@@ -367,7 +369,7 @@ def shared_chains(waits, wakes, resources):
     return chains
 
 
-def review_chain(work, window, diagnosis):
+def review_chain(work, window, diagnosis, *, history_work=None):
     """从本轮原始记录重建链，区分可重试的缺证和应该暂停的探针盲区。"""
     target = window.get('target')
     result = {'decision': 'insufficient', 'reason': '', 'chains': [],
@@ -376,15 +378,16 @@ def review_chain(work, window, diagnosis):
     start, end = ((target['cluster_start_ns'], target['cluster_end_ns']) if target
                   else (window['steady_start_ns'], window['steady_start_ns']))
     work = Path(work)
+    history_work = Path(history_work) if history_work else work
     samples = [s for s in diagnosis.get('samples', []) if s['status'] == 'paired']
     try:
-        probe_anchor = json.loads((work / 'pool-lease-clock.json').read_bytes())['steadyStartNs']
+        probe_anchor = json.loads((history_work / 'pool-lease-clock.json').read_bytes())['steadyStartNs']
         if abs(probe_anchor - window['steady_start_ns']) > PAIR['MAX_OFFSET_WIDTH_NS']:
             raise ValueError('连接时钟与业务锚点不符')
         window = {**window, 'probe_anchor_ns': probe_anchor}
         parents = {(s['server']['thread'], 'STATEMENT', s['server']['event']) for s in samples}
         parents.update((e['thread'], 'STAGE', e['event']) for s in samples for e in s['nested'] if e['kind'] == 'stages')
-        setup, history = read_history(work, start - 20 * MS, end + 20 * MS, parents)
+        setup, history = read_history(history_work, start - 20 * MS, end + 20 * MS, parents)
         if (setup.get('group_commit_chain'), setup.get('run'), setup.get('round')) != (True, window['run_id'], window['round']):
             raise ValueError('增强 history 未启用')
         validate_setup(setup['rows'])

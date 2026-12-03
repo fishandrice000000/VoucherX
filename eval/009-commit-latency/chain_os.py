@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 from runpy import run_path
 import shutil
 import signal
@@ -84,6 +85,10 @@ def tid_filter(field, tids):
     return " || ".join(f"({field}>={a} && {field}<={b})" if a != b else f"{field}=={a}" for a, b in ranges)
 
 
+def tid_filter_exact_cpu(cpus):
+    return " || ".join(f"target_cpu=={cpu}" for cpu in sorted(cpus))
+
+
 def container_trace_tids(proc):
     """从调度器的容器 cgroup 行补齐过滤集合，逐线程归属仍以 perf 身份为准。"""
     path = (proc / "cgroup").read_text()
@@ -99,7 +104,7 @@ def container_trace_tids(proc):
     return tids
 
 
-def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
+def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=()):
     proc = Path("/proc") / str(pid)
     expected = "vx-os-fixture" if fixture else "mysqld"
     if (proc / "comm").read_text().strip() != expected:
@@ -147,9 +152,32 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
             raise ValueError("未能把本轮 MySQL 线程映射到内核调度记录")
         if not fixture:
             tids.update(container_trace_tids(proc))
-        enable("sched/sched_switch", tid_filter("prev_pid", tids) + " || " + tid_filter("next_pid", tids))
+        peer_rows = {}
+        for role, task_pid in peers:
+            target = Path("/proc") / str(task_pid)
+            if role not in ("app", "redis", "broker", "namesrv") or role in peer_rows:
+                raise ValueError("未知或重复的调度观测进程")
+            comm = (target / "comm").read_text().strip()
+            if not (comm.startswith("redis-server") if role == "redis" else comm == "java"):
+                raise ValueError(f"{role} 的进程身份与部署不符")
+            peer_rows[role] = (target, mappings(target))
+        if peers:
+            # 每个并发 perf 观察用一个 fd，mmap 在此 Python 版本还会复制一个。
+            required = len(list(Path("/proc/self/fd").iterdir())) + 64 + 2 * (
+                len(local_rows) + sum(len(rows) for _, rows in peer_rows.values()))
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft != resource.RLIM_INFINITY and soft < required:
+                if hard != resource.RLIM_INFINITY and hard < required:
+                    raise ValueError("采集进程可打开的 fd 不足以同时验证服务线程身份")
+                resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
+        # 专项短窗需要恢复服务核上先后运行的所有线程，包括两个无关竞争线程间的切换。
+        switch_filter = "0" if peers else tid_filter("prev_pid", tids) + " || " + tid_filter("next_pid", tids)
+        enable("sched/sched_switch", switch_filter)
         for event in ("sched_waking", "sched_wakeup"):
-            enable("sched/" + event, tid_filter("pid", tids))
+            wake_filter = tid_filter("pid", tids)
+            if peers:
+                wake_filter += " || " + tid_filter_exact_cpu(numbers)
+            enable("sched/" + event, wake_filter)
         for name in SYSCALLS:
             for phase in ("enter", "exit"):
                 enable(f"syscalls/sys_{phase}_{name}", tid_filter("common_pid", tids))
@@ -167,8 +195,10 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
             raise ValueError("没有找到本次 MySQL 数据卷的 redo 目录")
         fd_before = descriptors(proc)
         missing = [row for row in local_rows if row["host_tid"] not in vm_ids]
-        workers = ThreadPoolExecutor(max_workers=1)
+        workers = ThreadPoolExecutor(max_workers=1 + len(peer_rows))
         late = workers.submit(resolve, proc, missing, duration_s + 3)
+        peer_futures = {role: workers.submit(resolve, target, rows, duration_s + 7)
+                        for role, (target, rows) in peer_rows.items()}
         guard_s = 0 if fixture else .2
         time.sleep(max(0.0, (start_epoch_ns - time.time_ns()) / 1e9 - guard_s))
         sidecars = {}
@@ -218,6 +248,14 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
                     vm_ids[distro] = vm
         finally:
             workers.shutdown()
+        peer_threads = {}
+        for role, (target, rows) in peer_rows.items():
+            resolved = peer_futures[role].result()
+            after = {(r["host_tid"], r["start_ticks"]): r for r in mappings(target)}
+            peer_threads[role] = [dict(distro_tid=r["host_tid"], host_tid=resolved[r["host_tid"]],
+                                       start_ticks=r["start_ticks"], comm=r["comm"],
+                                       comm_after=after[r["host_tid"], r["start_ticks"]]["comm"])
+                                  for r in rows if r["host_tid"] in resolved and (r["host_tid"], r["start_ticks"]) in after]
         identities.update({(row["host_tid"], row["start_ticks"]): vm_ids[row["host_tid"]]
                            for row in missing if row["host_tid"] in vm_ids})
         before = translated(local_rows)
@@ -226,6 +264,9 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
                         r["container_tid"] for r in local_rows if r["host_tid"] not in vm_ids], fd_before=fd_before, fd_after=descriptors(proc),
                     lost=lost, per_cpu=cpu_stats, redo_samples=samples, directory_sidecars=sidecars, device=f"{major}:{minor}", process_pid=pid,
                     boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        if peers:
+            meta.update(scheduler_scope="all_switches", service_cpus=sorted(numbers), peer_threads=peer_threads,
+                        peer_pids=dict(peers))
         # 外层评测进程以普通用户身份创建并持有两个输出文件。
         with (instance / "trace").open("rb") as stream:
             shutil.copyfileobj(stream, sys.stdout.buffer)
@@ -237,7 +278,7 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture):
             instance.rmdir()
 
 
-def capture(folder, pid, anchor, start, duration, fixture=False):
+def capture(folder, pid, anchor, start, duration, fixture=False, *, peers=(), work=None):
     distro = os.environ.get("VOUCHERX_WSL_DISTRO") or os.environ.get("WSL_DISTRO_NAME") or "Ubuntu-thinkpad-server-backup"
     ns_path = f"/proc/{os.getpid()}/ns/pid"
     cmd = [WSL, "-d", distro, "-u", "root", "--exec"]
@@ -246,6 +287,8 @@ def capture(folder, pid, anchor, start, duration, fixture=False):
     # 只让短窗内核读取器获得 tracefs 访问权。制品由当前评测用户创建。
     args = [*cmd, "/usr/bin/taskset", "-c", "10-11", "/usr/bin/python3", "-IB", str(HERE),
             "--kernel", str(pid), str(start), str(duration)]
+    for role, task_pid in peers:
+        args.extend(("--peer", role, str(task_pid)))
     if fixture:
         args.append("--fixture")
     with (folder / "mysql-chain-os.trace").open("xb") as out:
@@ -261,7 +304,8 @@ def capture(folder, pid, anchor, start, duration, fixture=False):
         with (folder / f"mysql-redo-{kind}.jsonl").open("x") as stream:
             for row in rows:
                 stream.write(json.dumps(row, separators=(",", ":")) + "\n")
-    meta.update(run=folder.parent.parent.name, round=folder.name, steady_start_ns=anchor,
+    work = work or folder
+    meta.update(run=work.parent.parent.name, round=work.name, steady_start_ns=anchor,
                 scheduled_start_epoch_ns=start, scheduled_duration_s=duration)
     (folder / "mysql-chain-os.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n")
 
@@ -362,9 +406,11 @@ if __name__ == "__main__":
     action.add_argument("--kernel", nargs=3, metavar=("MYSQL_PID", "START_NS", "SECONDS"))
     action.add_argument("--verify", type=Path)
     parser.add_argument("--fixture", action="store_true")
+    parser.add_argument("--peer", nargs=2, action="append", default=[], metavar=("ROLE", "PID"))
     args = parser.parse_args()
     if args.kernel:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-        kernel_capture(int(args.kernel[0]), int(args.kernel[1]), float(args.kernel[2]), args.fixture)
+        kernel_capture(int(args.kernel[0]), int(args.kernel[1]), float(args.kernel[2]), args.fixture,
+                       [(name, int(pid)) for name, pid in args.peer])
     else:
         verify(args.verify)

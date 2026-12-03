@@ -211,8 +211,12 @@ def configure_runtime(options, runner):
     selected = next(iter(options.rounds.values())).options
     full_chain = selected.observation.get("group_commit_chain")
     entry_details = selected.probes.get("claim_entry_details", False)
+    isolated = selected.observation.get("isolated_mysql", False)
+    if isolated:
+        sys.path.insert(0, str(EVAL / "012-claim-entry-latency"))
+        from entry_capture import Collector
     clocks = run_path(str(EVAL / "009-commit-latency/chain_mysql.py")) if full_chain or entry_details else None
-    chain = clocks if full_chain else None
+    chain = clocks if full_chain or (isolated and entry_details) else None
 
     class MeasuredServices(base_services):
         """为本试次设置显式 MySQL 观测容量。"""
@@ -238,7 +242,7 @@ def configure_runtime(options, runner):
             self.commit_probe = probes["commit_details"]
             self.claim_entry_details = entry_details
             self.commit_wait_clock = clocks["WAIT_CLOCK"] if clocks else None
-            self.group_commit_chain = chain
+            self.group_commit_chain = None if isolated else chain
             self.group_commit_window_start_s = settings.observation.get("group_commit_window_start_s", 115)
             self.sql_probe = probes["sql_details"]
             self.lease_experiment = self.pool_probe
@@ -252,6 +256,7 @@ def configure_runtime(options, runner):
             self.lock_interval_seconds = settings.observation.get("lock_interval_ms", 1000) / 1000
             self.broker_interval_seconds = settings.observation.get("broker_interval_ms", 1000) / 1000
             super().__init__(services, work, trial, *args, **kwargs)
+            self.mysql_sidecar = Collector(self, settings.stages, options.cpu) if isolated else None
 
     def schedule(db, selected):
         trial = next(iter(selected.rounds.values()))

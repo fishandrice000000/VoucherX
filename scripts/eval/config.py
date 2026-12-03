@@ -464,6 +464,15 @@ def configure(cli, root, document_override=None):
         local_probes = definition.get("observation", {}).get("probes", {})
         require(measured or not (common_probes or local_probes), f"{name} 的探针配置需要公共 measurement")
         probes = probe_settings(common_probes, local_probes, environment, name) if measured else {}
+        if observation.get("isolated_mysql"):
+            require(cpu and set(cpu.service) == {4, 5, 6, 7} and set(cpu.driver) == {8, 9}
+                    and set(cpu.collector or ()) == {10, 11}, f"{name} 012 需要服务、发生器、采集的冻结 CPU 分组")
+            require(probes.get("pool_leases") and probes["commit_details"] == probes["claim_entry_details"]
+                    and not probes["sql_details"] and not observation.get("group_commit_chain"),
+                    f"{name} 012 需要连接探针和同开同关的入口、提交探针")
+            peaks = [(s["name"], s["seconds"]) for s in stages or [] if s["role"] == "burst"]
+            require(peaks == [(f"burst-{i}", 20) for i in (1, 2, 3)] and measurement["warmup_seconds"] >= 12,
+                    f"{name} 012 需要三个 20 秒高峰和采集准备时间")
         if "group_commit_window_start_s" in observation:
             require(observation.get("group_commit_chain"), f"{name}.group_commit_window_start_s 需要 group_commit_chain")
         if observation.get("redo_lsn"):

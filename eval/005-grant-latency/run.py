@@ -134,6 +134,7 @@ class DiagnosticApplication(run.Application):
     commit_probe = False
     claim_entry_details = False
     group_commit_chain = None
+    mysql_sidecar = None
     sql_probe = False
     warmup = 90
     jvm_pauses = None
@@ -175,6 +176,12 @@ class DiagnosticApplication(run.Application):
 
     def __exit__(self, *args):
         try:
+            sidecar_error = None
+            if self.mysql_sidecar is not None:
+                try:
+                    self.mysql_sidecar.close()
+                except (OSError, RuntimeError) as error:
+                    sidecar_error = error
             if self.commit_collector is not None:
                 self.commit_stop.set()
                 self.commit_collector.join(17)
@@ -188,6 +195,8 @@ class DiagnosticApplication(run.Application):
                     if status != 200 or not isinstance(report, dict):
                         raise RuntimeError(f"连接借还回执读取失败 HTTP {status}")
                     write_json(self.work / "pool-leases.json", report)
+                if sidecar_error is not None:
+                    raise sidecar_error
         finally:
             super().__exit__(*args)
 
@@ -201,7 +210,9 @@ def observed_load(options, app, rows, seconds, during=None):
 
     if app.grant_probe:
         write_json(app.work / "grant-diagnostics-before.json", run.eventually(ready, 15))
-    if app.commit_probe:
+    if app.mysql_sidecar is not None:
+        app.mysql_sidecar.start()
+    elif app.commit_probe:
         app.start_commit_collection()
     original_during = during
 
@@ -223,7 +234,7 @@ def observed_load(options, app, rows, seconds, during=None):
             app.group_commit_chain["collect_current"](instance, stop_event, mysql_commit.MysqlClient)
 
         selected.extend([collect_current, run_path(str(EVAL / "009-commit-latency/chain_os.py"))["collect"]])
-    if app.grant_probe or app.lease_experiment:
+    if (app.grant_probe or app.lease_experiment) and app.mysql_sidecar is None:
         selected.append(collect_locks)
     collectors = [threading.Thread(target=collect, args=(app, stop), daemon=True) for collect in selected]
     try:
@@ -233,6 +244,8 @@ def observed_load(options, app, rows, seconds, during=None):
         return load(options, app, rows, seconds, during)
     finally:
         stop.set()
+        if app.mysql_sidecar is not None:
+            app.mysql_sidecar.end_load()
         for worker in collectors:
             worker.join(5)
 

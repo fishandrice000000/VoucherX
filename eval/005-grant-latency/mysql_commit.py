@@ -147,9 +147,27 @@ HAVING JSON_TYPE(JSON_EXTRACT(payload,'$.op'))='STRING';
 """
 
 
-def event_query(previous, current, grant_sql=False, chain=None, wait_bounds=None):
+def claim_insert_statements(previous, current):
+    """保留本批受理表 INSERT 的事件号、计时和物理会话，省去绑定值。"""
+    return f"""
+SELECT JSON_OBJECT('type','event','kind','claim_insert','thread',e.THREAD_ID,'event',e.EVENT_ID,
+  'last_event',e.END_EVENT_ID,'session',t.PROCESSLIST_ID,'os_tid',t.THREAD_OS_ID,
+  'start_ps',e.TIMER_START,'end_ps',e.TIMER_END,'parent_type',e.NESTING_EVENT_TYPE,
+  'parent_event',e.NESTING_EVENT_ID,'errors',e.ERRORS,'affected',e.ROWS_AFFECTED)
+FROM performance_schema.events_statements_history_long e
+JOIN performance_schema.threads t USING (THREAD_ID)
+WHERE t.PROCESSLIST_USER='voucherx' AND e.EVENT_NAME='statement/sql/insert'
+  AND e.CURRENT_SCHEMA='voucherx' AND e.SQL_TEXT LIKE '%INTO claim_request%'
+  AND e.SQL_TEXT LIKE '%accepted_at%'
+  AND e.TIMER_END > {previous} AND e.TIMER_END <= {current};
+"""
+
+
+def event_query(previous, current, grant_sql=False, chain=None, wait_bounds=None, claim_inserts=False):
     """在相邻时间标记间读取事件，保留历史表起点以识别覆盖。"""
     selections = [grant_statements(previous, current)] if grant_sql else []
+    if claim_inserts:
+        selections.append(claim_insert_statements(previous, current))
     if (chain or wait_bounds is not None) and (wait_bounds is None or not 0 < wait_bounds[0] < wait_bounds[1]):
         raise ValueError("增强采集需要连续的 WAIT 自身时钟水位")
     for kind, table in HISTORY.items():
@@ -170,6 +188,9 @@ def event_query(previous, current, grant_sql=False, chain=None, wait_bounds=None
                 filters["waits"] = (f"({filters['waits']} OR "
                                     f"(e.TIMER_WAIT >= {WAIT_DETAIL_MIN_PS} AND {chain['EXACT_WAITS']}))")
                 extra += ",'object_instance',e.OBJECT_INSTANCE_BEGIN,'object_name',e.OBJECT_NAME"
+        if claim_inserts and kind in ("stages", "waits"):
+            # INSERT 的库内慢段可能落在与 COMMIT 无关的等待。只扩展三峰前台长事件。
+            filters[kind] = f"({filters[kind]} OR (t.PROCESSLIST_USER='voucherx' AND e.TIMER_WAIT >= {WAIT_DETAIL_MIN_PS}))"
         selections.append(f"""
 SELECT JSON_OBJECT('type','event','kind','{kind}','thread',e.THREAD_ID,'event',e.EVENT_ID,
   'name',e.EVENT_NAME,'session',t.PROCESSLIST_ID,'thread_name',t.NAME,'parent_type',e.NESTING_EVENT_TYPE,
@@ -201,17 +222,25 @@ def collect(app, stop, ready):
                 chain_rows = [json.loads(line) for line in client.query(chain["SETUP_SQL"])]
                 chain["validate_setup"](chain_rows)
             setup = SETUP
+            insert_window = getattr(app, "claim_insert_window", None)
+            if insert_window:
+                setup += "UPDATE performance_schema.setup_instruments SET ENABLED='YES', TIMED='YES' WHERE NAME='statement/sql/insert';"
             if app.sql_probe:
                 setup += """UPDATE performance_schema.setup_instruments SET ENABLED='YES', TIMED='YES'
                             WHERE NAME IN ('statement/sql/select','statement/sql/insert','statement/sql/update');"""
             if client.query(setup):
                 raise RuntimeError("MySQL 提交采集初始化返回了意外数据")
             metadata_sql = METADATA
+            if insert_window:
+                metadata_sql += """SELECT JSON_OBJECT('type','claim_insert_instrument','enabled',ENABLED,'timed',TIMED)
+                                   FROM performance_schema.setup_instruments WHERE NAME='statement/sql/insert';"""
             if app.sql_probe:
                 metadata_sql += """SELECT JSON_OBJECT('type','target_instrument','name',NAME,
                     'enabled',ENABLED,'timed',TIMED) FROM performance_schema.setup_instruments
                     WHERE NAME IN ('statement/sql/select','statement/sql/insert','statement/sql/update');"""
             rows = [json.loads(line) for line in client.query(metadata_sql)]
+            if insert_window and not any(r["type"] == "claim_insert_instrument" and r["enabled"] == r["timed"] == "YES" for r in rows):
+                raise RuntimeError("受理表 INSERT 未启用服务端计时")
             if app.sql_probe and {r["name"] for r in rows if r["type"] == "target_instrument"
                                   and r["enabled"] == r["timed"] == "YES"} != {
                                       "statement/sql/select", "statement/sql/insert", "statement/sql/update"}:
@@ -245,10 +274,12 @@ def collect(app, stop, ready):
                     raise RuntimeError("MySQL 事件计时未向前推进")
                 write({"type": "calibration", **current})
                 wait_bounds = (previous["wait"]["end_ps"], current["wait"]["end_ps"]) if clock else None
-                sql = event_query(previous["end_ps"], current["end_ps"], app.sql_probe, chain, wait_bounds)
+                include_inserts = bool(insert_window and insert_window(previous["sent_ns"], current["received_ns"]))
+                sql = event_query(previous["end_ps"], current["end_ps"], app.sql_probe, chain, wait_bounds, include_inserts)
                 batch = [json.loads(line) for line in client.query(sql)]
                 write({"type": "batch", "from_ps": previous["end_ps"], "to_ps": current["end_ps"],
                        **({"wait_from_ps": wait_bounds[0], "wait_to_ps": wait_bounds[1]} if clock else {}),
+                       **({"claim_inserts": include_inserts} if insert_window else {}),
                        "started_ns": started, "finished_ns": time.time_ns(), "rows": batch})
                 previous = current
             if redo_lsn:

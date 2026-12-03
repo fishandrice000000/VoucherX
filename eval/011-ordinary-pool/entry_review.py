@@ -99,7 +99,7 @@ def collect_business(work):
     return q, items
 
 
-def entry_spans(db, arms):
+def entry_spans(db, arms, *, extended=False):
     """按实际入口及其后代连接业务表，逐笔区分读事务提交和受理 INSERT 后的提交。"""
     import duckdb
     with duckdb.connect(str(db), read_only=True) as conn:
@@ -129,6 +129,9 @@ def entry_spans(db, arms):
         reads = [s[2] for s in spans if s[0] < redis[0][0] and s[2].startswith("SELECT ")]
         if reads != ["SELECT voucherx.claim_request", "SELECT voucherx.coupon_activity"] or first[0] < r["arrived_ns"]:
             continue
+        if extended:
+            r["dependency_spans"] = [dict(name=s[2], span=s[4], start_ns=s[0], end_ns=s[1])
+                                     for s in spans if s[0] <= redis[0][0] or s == insert]
         r["first_ns"] = first[0]
         r["first_span"] = first[4]
         r["first_operation"] = first[2]
@@ -137,7 +140,7 @@ def entry_spans(db, arms):
                    and insert[1] <= s[0] < s[1] <= r["confirmed_ns"]]
         if len(commits) == 1:
             c, = commits
-            r["jdbc_trace"] = dict(span=c[4], start_ns=c[0], end_ns=c[1], insert_end_ns=insert[1],
+            r["jdbc_trace"] = dict(**(dict(insert_start_ns=insert[0], insert_span=insert[4]) if extended else {}), span=c[4], start_ns=c[0], end_ns=c[1], insert_end_ns=insert[1],
                                    insert_remaining_ms=(insert[1] - r["insert_ns"]) / MS,
                                    insert_to_commit_ms=(c[0] - insert[1]) / MS,
                                    commit_ms=(c[1] - c[0]) / MS, after_commit_ms=(r["confirmed_ns"] - c[1]) / MS)
@@ -348,13 +351,13 @@ def summarize(arms, cutoffs):
     return dict(arms=stats, coverage=coverage, repeated_explanation_for_both=enough, requests=rows)
 
 
-def select_trials(pair, supplements):
+def select_trials(pair, supplements, *, experiment="011-2"):
     """从正式配对和显式补跑回执选出各一轮，保留原轮并核对冻结输入。"""
     schedule = read(pair/"inputs/schedule.json")
     progress = read(pair/"pairs.json")
-    if (schedule["experiment"] != "011-2" or schedule["orders"] != [list(ENTRY_ORDER[0])]
+    if (schedule["experiment"] != experiment or schedule["orders"] != [list(ENTRY_ORDER[0])]
             or schedule["max_replacements"] != 0 or len(progress["attempts"]) != 1):
-        raise ValueError("需要 011-2 正式配对回执")
+        raise ValueError(f"需要 {experiment} 正式配对回执")
     if supplements:
         if progress["status"] != "stopped" or progress["stop_reason"] != "pair_retry_budget_exhausted":
             raise ValueError("只有计量无效中止的正式配对可由单轮补齐")
@@ -386,10 +389,10 @@ def select_trials(pair, supplements):
     return [selected[arm] for arm in order]
 
 
-def review(pair, db, supplements=()):
+def review(pair, db, supplements=(), *, experiment="011-2", augment=None):
     """从选定的正式试次定位两臂，临时或缺失的目录不产生结论。"""
     import analyze
-    trials = select_trials(pair, supplements)
+    trials = select_trials(pair, supplements, experiment=experiment)
     arms, cutoffs, locations = {}, {}, {}
     for root, t in trials:
         name = t["arm"]
@@ -412,14 +415,15 @@ def review(pair, db, supplements=()):
         raise ValueError("两轮高峰申请号、账号或峰号不一致")
     if any("probe" in r for r in arms["reference"].values()):
         raise ValueError("参照轮出现入口探针记录")
-    entry_spans(db, arms)
+    entry_spans(db, arms, extended=augment is not None)
     diag = locations["diagnostic"]
     with (diag / "mysql-commits.jsonl").open() as stream:
         records = [json.loads(line) for line in stream]
     markers = COMMIT["wait_markers"](records)
     ends = [marker["end_ps"] for marker in markers]
     mysql = COMMIT["review"](read(diag / "pool-leases.json"), records)
-    del records
+    if augment is None:
+        del records
     if mysql["background_sync_timebase"] != "calibrated_wait":
         raise ValueError("诊断轮缺少 WAIT 自身的时钟标记")
     writes = defaultdict(list)
@@ -442,6 +446,8 @@ def review(pair, db, supplements=()):
                                     complete_dependencies=sum("first_ns" in r for r in diagnostic),
                                     entry_records=sum("probe" in r for r in diagnostic),
                                     sampled_without_record=sum(bool(r.get("sampled_http")) and "probe" not in r for r in diagnostic))
+    if augment is not None:
+        augment(result, arms, locations, mysql, records)
     return result
 
 

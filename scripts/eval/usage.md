@@ -420,6 +420,7 @@ bsp_schedule_delay_ms = 200
 | `lock_interval_ms` | 1000 | MySQL 锁和等待计数采样间隔，正整数毫秒 |
 | `broker_interval_ms` | 1000 | Broker 位点采样目标间隔，正整数毫秒 |
 | `commit_pairing_scope` | `whole_round` | 开启提交明细时，默认核对整轮所有预期写类均有配对。`target_window` 保留整轮缺失写类的回执，由批次工具判断目标窗内的配对是否足够。采集损坏仍计为无效 |
+| `isolated_mysql` | `false` | [012-1](../../eval/012-claim-entry-latency/012-1.md) 三峰诊断专用。两臂将公共 MySQL 锁采集移到 CPU 10–11 的独立进程，诊断臂同时开启入口与提交明细并记录三峰的调度、INSERT 历史和组提交资源链 |
 | `group_commit_chain` | `false` | 009-2 组提交诊断。依赖 `commit_details`。启动 MySQL 时开启组提交锁计时，逐轮核对实例，在预定的 30 秒窗口采集活动等待、持锁线程和 OS 证据 |
 | `group_commit_window_start_s` | 115 | 从稳态开始计时，指定组提交窗口起点，取非负整数。需启用 `group_commit_chain` 且稳态覆盖该起点后 30 秒 |
 | `redo_lsn` | `false` | 需启用 `group_commit_chain`。复用提交诊断连接，预热前记录基线，随后每 5 秒、组提交窗口内每 500 ms 读取 redo 水位与活跃文件 LSN。实际查询边界保存在 `mysql-redo-lsn.jsonl` |

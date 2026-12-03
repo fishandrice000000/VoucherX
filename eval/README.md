@@ -16,11 +16,7 @@
 | [007](007-scenario-baselines/README.md) | 五类场景性能基线 | 175+10 沿用五个正式轮。新场景逐档结果见 [007-1](007-scenario-baselines/007-1.md)、[007-2](007-scenario-baselines/007-2.md)、[007-3](007-scenario-baselines/007-3.md)、[007-4](007-scenario-baselines/007-4.md) |
 | [008](008-consumer-concurrency/README.md) | 发券消费并发 16、18、20 对照 | [008-1](008-consumer-concurrency/008-1.md) 和 [008-2](008-consumer-concurrency/008-2.md) 比较反复突发，[008-3](008-consumer-concurrency/008-3.md) 比较持续负载。依据 008-2 和 008-3，默认并发选定为 18 |
 | [009](009-commit-latency/README.md) | 多连接慢提交来源 | 已结项。[009-1](009-commit-latency/009-1.md) 将 31 个会话的慢提交定位到 MySQL 提交阶段。[009-2](009-commit-latency/009-2.md) 将三个会话的主要耗时追到 InnoDB 批量回收 redo 文件时的父目录同步。[009-3](009-commit-latency/009-3.md) 四轮复现，改变预热量后仍在同一 redo 文件边界观察到回收。数据库调参效果待验证 |
-| [010](010-stock-buckets/README.md) | 热门抢券活动 64、128、192 桶 | 消费并发 18，245+10 反复突发。[010-1](010-stock-buckets/010-1.md) 和 [010-2](010-stock-buckets/010-2.md) 的五对实测中，128 桶相对 64 桶的 P99 降幅中位数为 8.18%，[处理两轮集中波动](010-stock-buckets/analysis.md)后两档均值相差 8.52%。[010-3](010-stock-buckets/010-3.md) 的五轮独立 192 桶全部业务合格，桶锁命中率比历史 128 桶低 8 个百分点，调整后 P99 均值高 13.82%。默认保留 64 桶，128 桶保留为扩桶候选。 |
-
-[010-4](010-stock-buckets/010-4.md) 的五轮有效 32 桶试次均业务合格，发券 P99 均值较 010-1 正式 64 桶高 22.69%，继续使用 64 桶。
-
-[010-5](010-stock-buckets/010-5.md) 的一号场景 64 桶补测与 128 桶各三轮全部通过。发券 P99 均值由 85.05 ms 降至 82.69 ms，稳态桶锁命中率由 16.48% 降至 8.52%。
+| [010](010-stock-buckets/README.md) | 热门抢券活动 32、64、128、192 桶 | 已结项，单个热门活动[选定 128 桶](010-stock-buckets/README.md#最终选型)，消费并发 18。相对 64 桶，[三号场景五对](010-stock-buckets/analysis.md)的高峰发券 P99 降幅中位数为 8.18%，[一号场景三轮](010-stock-buckets/010-5.md#一号场景结果分析)的稳态 P99 均值降低 2.77%。其余两档见 [192 桶](010-stock-buckets/010-3.md)和 [32 桶](010-stock-buckets/010-4.md)。 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

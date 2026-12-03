@@ -27,6 +27,8 @@
 | [007-3，205/s 反复突发探索轮](../007-scenario-baselines/raw/007-3/exploration/h205/segment-001/report/scenarios/repeated-burst/attempts/001-fixed-repeated-burst-configured/report/repeated-burst/grant-diagnostics.jsonl) | 10.69 s | 607 | 0 / 0 |
 | [009-3，第一对 50% 预热组](raw/009-3/pair-01/report/attempts/001-fixed-half-configured/report/half/grant-diagnostics.jsonl) | 12.66 s | 703 | 0 / 0 |
 
+010 系列按同一口径核对了 31 次独立启动，010-1 至 010-5 各有 7、4、5、7、8 次具备位点与回调采样。仅 010-5 的 128 桶第三轮命中。预热第 10.69 秒 Broker 已有 666 条消息，八个队列的拉取位点和累计回调均为零。第 11.70 秒拉取位点已推进，累计进入 18 次回调，其中 15 次仍在执行。该轮预热期间 704 笔抢券收到 HTTP 503 `BUSY`，稳态 31,500 笔全部受理。合并 005–010，可核对的 189 次启动中共 5 次命中，继续按低优先级记录。[010-5 预热与稳态](../010-stock-buckets/010-5.md#128-桶三轮实测)
+
 001–004 另有 136 次启动可按应用日志核对。两次从首次发送确认到首次发券终态超过 10 秒，分别为 [001 抢券 125/s](../001-capacity-baseline/raw/retry-02/report/claim-125/app.log) 的 14.79 秒和 [002 混合 75/s](../002-otel-impact/raw/report/mix-75-p2-off/app.log) 的 13.82 秒。两轮均缺少 Broker 拉取轨迹，具体等待环节未定。此项保留备查，当前调优优先处理持续负载下可重复测量的问题。
 
 ## 分批报告与工具

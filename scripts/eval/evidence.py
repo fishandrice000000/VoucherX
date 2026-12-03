@@ -20,6 +20,42 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
 
+def fixture_preflight(options, observed, balances, activities):
+    """在发流前用 Hikari、消费端和主库的实值核对计划中的连接池和活动夹具。"""
+    app = options.effective_app
+    ordinary = "spring.datasource.hikari."
+    redemption = "voucherx.redemption.database."
+    expected = {app[ordinary + "pool-name"]: ordinary}
+    if not app[redemption + "shared"]:
+        expected["voucherx-redemption"] = redemption
+    pools, checks = {}, {}
+    for name, prefix in expected.items():
+        gauges = observed["pools"].get(name, {})
+        pools[name] = {key: next((m["value"] for m in gauges.get(key, []) if m["statistic"] == "VALUE"), None)
+                       for key in ("min", "max")}
+        checks[name] = pools[name] == {"min": app[prefix + "minimum-idle"], "max": app[prefix + "maximum-pool-size"]}
+    count = options.buckets
+    quantity = options.workload.quantity_per_activity
+    hot = {f"{activity}/{i}": quantity // count + (i < quantity % count)
+           for activity in activities for i in range(count)}
+    remaining = balances.keys() - hot.keys()
+    checks.update(
+        concurrency=observed["grant_consumer_concurrency"] == app["voucherx.claim.delivery.consumer-concurrency"],
+        accounts=observed["fixture_accounts"] == max(1, options.workload.claim_users + options.workload.redemption_coupons),
+        last_claim_account=observed["last_claim_account_checked"] == (options.workload.claim_users or None),
+        claim_activities=len(activities) == options.fixtures["activity_count"],
+        initial_stock=all(balances.get(key) == value for key, value in hot.items()),
+        redemption_fixture=(len(remaining) == int(options.workload.redemption_coupons > 0)
+                            and all(balances[key] == 0 and key.endswith("/0") for key in remaining)),
+        queues=[(q["read_queues"], q["write_queues"]) for q in observed["rocketmq_queues"]]
+               == [(options.environment["rocketmq"]["read_queues"], options.environment["rocketmq"]["write_queues"])],
+    )
+    return {"passed": all(checks.values()), "checks": checks, "pools": pools,
+            "consumer_concurrency": observed["grant_consumer_concurrency"], "fixture_accounts": observed["fixture_accounts"],
+            "claim_activities": sorted(activities), "bucket_count": len(hot),
+            "initial_quantity": sum(balances.get(key, 0) for key in hot)}
+
+
 def percentile(values, fraction=0.99):
     values = sorted(values)
     return values[math.ceil(len(values) * fraction) - 1] if values else None

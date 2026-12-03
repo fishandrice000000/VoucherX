@@ -1,0 +1,211 @@
+"""准备 011-1 的两档输入，在一个持锁的 WSL 任务内执行三个同期配对。"""
+
+import argparse
+import os
+from pathlib import Path
+from runpy import run_path
+import shutil
+import signal
+import time
+import tomllib
+
+from evidence_011 import BASELINE, COMMON_APP, HERE, ORDINARY_MAX, ReconciliationError, audit, trial_metrics
+from evidence_010 import PLAN_DIGESTS, archive, read
+from batch import CORRECTNESS, describe_plan
+from run import arguments, command
+
+ORDERS = ((32, 40), (40, 32), (32, 40))
+COOLDOWN = 60
+MAX_REPLACEMENTS = 1
+save, digest = archive["save"], archive["digest"]
+prior = run_path(str(HERE.parent / "010-stock-buckets/run.py"))
+run_batch, clock_preflight = prior["run_batch"], prior["clock_preflight"]
+
+
+def prepare(out):
+    """两档沿用同一轮名、路由和冻结场景，只覆盖普通池上限。"""
+    out.mkdir(parents=True, exist_ok=False)
+    source = tomllib.loads(BASELINE.read_text())
+    source["fixtures"]["buckets"] = 128
+    source["app"].update(COMMON_APP)
+    source["observation"]["verify_trial_inputs"] = True
+    source["batch"].update(repeat=1, cooldown_seconds=COOLDOWN, retry_invalid_per_round=0, retry_invalid_total=0)
+    schedule = {"experiment": "011-1", "orders": ORDERS, "max_replacements": MAX_REPLACEMENTS,
+                "cooldown_seconds": COOLDOWN, "baseline_sha256": digest(BASELINE), "inputs": {},
+                "artifacts": {path: digest(path) for path in (source["jar"], source["environment"]["otel"]["agent"])}}
+    for maximum in ORDERS[0]:
+        source["app"][ORDINARY_MAX] = maximum
+        path = out / f"pool-{maximum}.toml"
+        path.write_text(archive["toml_text"](source))
+        options = arguments(["--config", str(path.resolve()), "--out", str(out / "preview-only"), "--dry-run"])
+        preview = describe_plan(options)
+        config, = preview["rounds"].values()
+        if (config["logical_sha256"] != PLAN_DIGESTS[128] or config["request_counts"] != {"claim": 57450, "redeem": 5100}
+                or preview["sequence"] != ["repeated-burst"]
+                or any(config["effective_app"][k]["value"] != v for k, v in (COMMON_APP | {ORDINARY_MAX: maximum}).items())):
+            raise ValueError(f"{path} 展开后的请求计划、有效配置或轮序偏离冻结输入")
+        save(out / f"preview-{maximum}.json", preview)
+        schedule["inputs"][str(maximum)] = {"file": path.name, "sha256": digest(path), "logical_sha256": config["logical_sha256"]}
+    save(out / "schedule.json", schedule)
+    return schedule
+
+
+def score(folder, code, maximum, artifacts):
+    """对照父子进程退出码、冻结评分和独立核账，保留部分或失败的逐场回执。"""
+    result = {"batch_exit": code, "worker_exit": None, "invalid": [], "correctness": None,
+              "scenario_match": None, "business_passed": None}
+    report = folder / "report"
+    try:
+        batch = read(report / "batch-summary.json")
+        if batch["stop_reason"] == "business_correctness":
+            result["correctness"] = False
+        row, = batch["attempts"]
+        worker = report / row["directory"]
+        work = worker / "report" / row["template"]
+        result.update(worker=str(worker.relative_to(folder)), invalid=list(row["invalid"]),
+                      failures=row["failures"], scenario_match=row.get("scenario_match"),
+                      business_passed=row.get("business_passed"), batch_stop_reason=batch["stop_reason"])
+        if CORRECTNESS.intersection(row["failures"]):
+            result["correctness"] = False
+        try:
+            result["worker_exit"] = read(worker / "exit.status")
+            if (row["template"] != "repeated-burst" or read(folder / "exit.status") != code
+                    or result["worker_exit"] != row["exit_status"] or row["frozen_input_error"]):
+                result["invalid"].append("execution_receipt")
+        except (OSError, ValueError) as error:
+            result["invalid"].append(f"execution_receipt:{error}")
+        if code or result["worker_exit"] or batch["status"] != "completed":
+            if not result["invalid"] and result["correctness"] is not False:
+                result["invalid"].append("execution_failed")
+        preflight = work / "fixture-preflight.json"
+        if preflight.is_file():
+            result["invalid"].extend(f"preflight:{key}" for key, passed in read(preflight)["checks"].items() if not passed)
+        audited = audit(work, maximum)
+        save(folder / "reconciliation.json", audited[0])
+        if result["correctness"] is not False:
+            result["correctness"] = True
+        metrics = trial_metrics(work, maximum, audited)
+        save(folder / "metrics.json", metrics)
+        for field in ("business_passed", "scenario_match"):
+            if result[field] != metrics[field]:
+                result["invalid"].append("score_receipt:" + field)
+        env = read(work.parent / "environment.json")
+        if (env["jar_sha256"] != artifacts[env["arguments"]["jar"]]
+                or env["agent_sha256"] != artifacts[env["arguments"]["agent"]]):
+            result["invalid"].append("artifact_mismatch")
+        result["invalid"].extend(metrics["measurement_invalid"])
+    except ReconciliationError as error:
+        result.update(correctness=False, reconciliation_error=str(error))
+        save(folder / "reconciliation.json", {"passed": False, "error": str(error)})
+    except (OSError, ValueError, KeyError, IndexError, TypeError, StopIteration) as error:
+        result["invalid"].append(f"evidence:{type(error).__name__}:{error}")
+    result["invalid"] = sorted(set(result["invalid"]))
+    return result
+
+
+def deployments():
+    """列出评测命名空间的容器和网络，核实本场新建的部署已回收。"""
+    resources = set()
+    for kind, flags, format_name in (("container", ["--all"], "{{.Names}}"), ("network", [], "{{.Name}}")):
+        result = command("docker", kind, "ls", *flags, "--filter", "name=vx06-", "--format", format_name)
+        resources.update(f"{kind}/{name}" for name in result.stdout.splitlines() if name.startswith("vx06-"))
+    return resources
+
+
+def run_pairs(out, schedule):
+    progress = {"completed_pairs": 0, "replacements": 0, "attempts": [], "status": "ready", "stop_reason": None}
+    save(out / "pairs.json", progress)
+    cleaned = None
+    try:
+        save(out / "clock-preflight.json", {"max_step_ms": clock_preflight()})
+        for number, order in enumerate(ORDERS, 1):
+            attempt_no = 1
+            while True:
+                attempt = {"pair": number, "attempt": attempt_no, "order": list(order), "status": "running", "trials": []}
+                progress["attempts"].append(attempt)
+                for position, maximum in enumerate(order, 1):
+                    folder = out / f"pair-{number:02d}-attempt-{attempt_no}" / f"trial-{position}-pool-{maximum}"
+                    folder.mkdir(parents=True)
+                    trial = {"ordinary_max": maximum, "directory": str(folder.relative_to(out))}
+                    attempt["trials"].append(trial)
+                    if cleaned is not None:
+                        progress["status"] = "cooldown"
+                        save(out / "pairs.json", progress)
+                        time.sleep(max(0, COOLDOWN - (time.monotonic() - cleaned)))
+                    item = schedule["inputs"][str(maximum)]
+                    config = folder / "input.toml"
+                    shutil.copyfile(out / "inputs" / item["file"], config)
+                    if digest(config) != item["sha256"] or any(digest(path) != value for path, value in schedule["artifacts"].items()):
+                        raise RuntimeError("开跑前配置或制品摘要发生变化")
+                    resources_before = deployments()
+                    trial.update(started_at=time.time(), cooldown_seconds=time.monotonic() - cleaned if cleaned is not None else None)
+                    progress["status"] = "running"
+                    save(out / "pairs.json", progress)
+                    print(f"第 {number}/3 对，第 {attempt_no} 次尝试，第 {position} 场，普通池 {maximum}", flush=True)
+                    code = run_batch(folder)
+                    trial["batch_exit"] = code
+                    save(out / "pairs.json", progress)
+                    remaining = sorted(deployments() - resources_before)
+                    save(folder / "cleanup.json", {"remaining_new_resources": remaining, "verified_at": time.time()})
+                    cleaned = time.monotonic()
+                    trial["cleaned_at"] = None if remaining else time.time()
+                    progress["status"] = "checking_evidence"
+                    save(out / "pairs.json", progress)
+                    trial.update(score(folder, code, maximum, schedule["artifacts"]))
+                    save(folder / "execution.json", trial)
+                    save(out / "pairs.json", progress)
+                    print(f"普通池 {maximum} 退出，exit={code}，清理遗留={remaining}，业务={trial['business_passed']}，"
+                          f"正确性={trial['correctness']}，计量无效原因={trial['invalid']}", flush=True)
+                    if trial["correctness"] is False:
+                        attempt["status"] = "business_correctness"
+                        raise RuntimeError("business_correctness")
+                    if remaining:
+                        attempt["status"] = "cleanup_failed"
+                        raise RuntimeError(f"cleanup_failed: {remaining}")
+                    if trial["invalid"]:
+                        attempt["status"] = "invalid"
+                        break
+                if attempt["status"] != "invalid":
+                    attempt["status"] = "completed"
+                    progress["completed_pairs"] += 1
+                    save(out / "pairs.json", progress)
+                    break
+                if progress["replacements"] >= MAX_REPLACEMENTS:
+                    raise RuntimeError("pair_retry_budget_exhausted")
+                progress["replacements"] += 1
+                attempt_no += 1
+                save(out / "pairs.json", progress)
+                print(f"第 {number} 对将按原顺序补跑，已使用 1/1 次额度", flush=True)
+        progress["status"] = "completed"
+    except BaseException as error:
+        progress.update(status="stopped", stop_reason=str(error) or type(error).__name__)
+        raise
+    finally:
+        selected = [t for a in progress["attempts"] if a["status"] == "completed" for t in a["trials"]]
+        progress["valid_in_completed_pairs"] = {str(n): sum(t["ordinary_max"] == n for t in selected) for n in ORDERS[0]}
+        progress["business_passed_in_completed_pairs"] = sum(t["business_passed"] is True for t in selected)
+        save(out / "pairs.json", progress)
+
+
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare", type=Path, help="只解析两档配置并生成预览，新目录")
+    mode.add_argument("--run", action="store_true", help="在项目持锁任务中启动正式配对")
+    args = parser.parse_args()
+    if args.prepare:
+        prepare(args.prepare)
+        return
+    out = Path(os.environ["VOUCHERX_RESULT_DIR"])
+    schedule = prepare(out / "inputs")
+    run_pairs(out, schedule)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    main()

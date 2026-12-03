@@ -126,6 +126,8 @@ mode = "capacity"
 
 ## 窗口、探针与判定目标
 
+稳态容量实验可设置 `observation.verify_trial_inputs = true`。每场发流前用 Hikari 两池实值、消费并发、队列数、账号和主库期初逐桶余额核对该场配置，结果写入 `fixture-preflight.json`。核验失败时结束本场，原始配置和主库期初快照供复查。
+
 `[measurement]` 开启稳态路径，支持公共配置和 `[rounds.measurement]` 覆盖：
 
 | 配置键 | 默认值 | 含义与约束 |

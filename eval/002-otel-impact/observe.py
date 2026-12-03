@@ -11,7 +11,7 @@ import time
 
 sys.path.insert(0, str(Path.cwd() / "scripts/eval"))
 import run
-from evidence import accepted_ids, activity_rejections, confirmation_pairs, epoch_seconds, events, grant_window, percentile, unresolved_claims, write_json
+from evidence import accepted_ids, activity_rejections, confirmation_pairs, epoch_seconds, events, fixture_preflight, grant_window, percentile, unresolved_claims, write_json
 
 WARMUP = 30
 STEADY_POLICY_VERSION = 2
@@ -45,7 +45,16 @@ def observe_load(options, app, rows, seconds, during=None):
             "driver": run.cpu_list(os.sched_getaffinity(0)),
         })
     db = app.services
-    write_json(app.log.parent / "buckets-before.json", bucket_snapshot(db))
+    balances = bucket_snapshot(db)
+    write_json(app.log.parent / "buckets-before.json", balances)
+    if getattr(options, "observation", {}).get("verify_trial_inputs"):
+        observed = json.loads((app.work / "observed-config.json").read_bytes())
+        activities = {row["activity"] for row in rows if row["kind"] == "claim"}
+        activities.update(int(key.split("/")[0]) for key, value in balances.items() if value > 0)
+        receipt = fixture_preflight(options, observed, balances, activities)
+        write_json(app.work / "fixture-preflight.json", receipt)
+        if not receipt["passed"]:
+            raise ValueError(f"发流前输入核验失败 {receipt['checks']}")
     paths = {}
     for role in ("mysql", "redis", "broker", "namesrv"):
         pid = int(db.docker("inspect", "-f", "{{.State.Pid}}", db.name(role)).stdout)

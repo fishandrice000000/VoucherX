@@ -11,7 +11,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "scripts/eval"))
-from evidence import accepted_ids, percentile
+from evidence import accepted_ids, percentile, reply_code
 
 archive = run_path(str(HERE.parent / "007-scenario-baselines/execute.py"))
 commit_clusters = run_path(str(HERE.parent / "008-consumer-concurrency/compare-008-2.py"))["commit_clusters"]
@@ -33,7 +33,7 @@ def rows_digest(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def check_trial_input(work, count, *, plan_digests=PLAN_DIGESTS, common_digest=COMMON_DIGEST,
+def check_trial_input(work, count, *, ordinary_max=32, plan_digests=PLAN_DIGESTS, common_digest=COMMON_DIGEST,
                       claims_planned=57450, redemptions_planned=5100):
     """还原逻辑活动号并校验逐行计划、运行配置和发流前的主库夹具。"""
     plan = read(work / "plan.json")
@@ -56,7 +56,7 @@ def check_trial_input(work, count, *, plan_digests=PLAN_DIGESTS, common_digest=C
     if (observed["grant_consumer_concurrency"] != 18 or observed["initial_token_rate"] != 400
             or observed["fixture_accounts"] != 70000 + redemptions_planned
             or observed["last_claim_account_checked"] != 70000
-            or pools["voucherx-ordinary"]["max"][0]["value"] != 32
+            or pools["voucherx-ordinary"]["max"][0]["value"] != ordinary_max
             or pools["voucherx-redemption"]["max"][0]["value"] != 4
             or [(q["read_queues"], q["write_queues"]) for q in observed["rocketmq_queues"]] != [(8, 8)]
             or read(work / "cpu-affinity.json") != {"service": "4-7", "driver": "8-9", "collector": "10-11"}):
@@ -110,31 +110,53 @@ def peak_diagnostics(locks, leases, activity, start, end, warmup):
     }
 
 
-def reconcile_inventory(work, plan, activity, hot, responses):
-    """逐笔核对受理、发券归属、库存扣减与核销回执。"""
-    db = read(work / "database.json")
+class ReconciliationError(ValueError):
+    """主库或客户端回执中已发现业务正确性差异。"""
+
+
+def reconcile_business(work, plan, activity, hot, responses, db, *, rechecks=None):
+    """独立核对受理、发券归属、库存扣减及按原号查回的核销结果。"""
     accepted = accepted_ids(db, {r["request_id"] for r in responses if r["sent"] and r["kind"] == "claim"})
-    durations = read(work / "confirmation-pairs.json")["paired_ms"]
-    if accepted != durations.keys():
-        raise ValueError(f"{work} 主库受理与终态配对集合不同")
+    if any(key not in db["stock_buckets"] for key in hot):
+        raise ReconciliationError(f"{work} 主库期末缺少库存桶")
     used = {key: initial - db["stock_buckets"][key] for key, initial in hot.items()}
-    redeemed = [row for row in responses if row["kind"] == "redeem" and row["status"] == 200]
+    redeemed = {row["request_no"]: row["coupon"] for row in responses
+                if row["kind"] == "redeem" and row["status"] == 200}
+    stored = {key: row["coupon"] for key, row in db["redemptions"].items()}
+    if rechecks is not None:
+        # 客户端超时后事务仍可能提交。核对原号与券号，业务成功率仍按首次 HTTP 回执评分。
+        for row in responses:
+            if (row["kind"] == "redeem" and row["sent"] and row["request_no"] in stored
+                    and (row["status"] is None or reply_code(row) == "OUTCOME_UNKNOWN")):
+                redeemed[row["request_no"]] = row["coupon"]
+        redeemed.update({row["request_no"]: row["coupon"] for row in rechecks
+                         if row["kind"] == "redeem" and row["status"] == 200})
     claims = {row["request_id"]: row for row in plan["rows"] if row["kind"] == "claim"}
     coupons = set()
     for request_id in accepted:
         claim = db["claims"][request_id]
-        if (claim["status"] != "SUCCEEDED" or claim["coupon"] is None or claim["coupon"] in coupons
-                or claim["coupon_source"].lower() != request_id.replace("-", "")
+        if (claim["status"] != "SUCCEEDED" or not claim["coupon"] or claim["coupon"] in coupons
+                or (claim["coupon_source"] or "").lower() != request_id.replace("-", "")
                 or claim["activity"] != activity or claim["coupon_activity"] != activity
                 or claim["user"] != claims[request_id]["user"] or claim["coupon_user"] != claim["user"]):
-            raise ValueError(f"{work} 申请与券归属对账失败 {request_id}")
+            raise ReconciliationError(f"{work} 申请与券归属对账失败 {request_id}")
         coupons.add(claim["coupon"])
     if (any(db["violations"].values()) or sum(used.values()) != len(coupons)
-            or not all(0 < debit <= hot[key] for key, debit in used.items())
-            or len(redeemed) != len(db["redemptions"])
-            or any(db["redemptions"].get(r["request_no"], {}).get("coupon") != r["coupon"] for r in redeemed)):
-        raise ValueError(f"{work} 库存或核销对账失败")
-    return accepted, durations, used, len(redeemed)
+            or not all(0 <= debit <= hot[key] for key, debit in used.items())
+            or redeemed != stored):
+        raise ReconciliationError(f"{work} 库存或核销对账失败")
+    return accepted, used, len(redeemed)
+
+
+def reconcile_inventory(work, plan, activity, hot, responses):
+    """按 010 历史口径核对每桶都已使用、核销回执数量和首次终态配对。"""
+    accepted, used, redeemed = reconcile_business(work, plan, activity, hot, responses, read(work / "database.json"))
+    if not all(used.values()) or redeemed != sum(row["kind"] == "redeem" and row["status"] == 200 for row in responses):
+        raise ReconciliationError(f"{work} 库存或核销对账失败")
+    durations = read(work / "confirmation-pairs.json")["paired_ms"]
+    if accepted != durations.keys():
+        raise ValueError(f"{work} 主库受理与终态配对集合不同")
+    return accepted, durations, used, redeemed
 
 
 def trial_result(work, count):

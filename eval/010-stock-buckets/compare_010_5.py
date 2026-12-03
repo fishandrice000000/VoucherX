@@ -84,7 +84,7 @@ def saved_trials(current, progress):
     return today
 
 
-def compare(current, history, calibration=None):
+def compare(current, history, calibration=None, reference_128=None):
     progress = read(current / "progress.json")
     baseline = []
     for name in HISTORY_PAIRS:
@@ -104,17 +104,37 @@ def compare(current, history, calibration=None):
                 or int((calibration / "exit.status").read_text()) != 0):
             raise ValueError("续跑任务的 64 桶校准回执与指定归档不符")
         today[64].append(calibrated)
-    return {"exit_status": int((current / "exit.status").read_text()),
-            "slow_window_steady_seconds": SLOW_WINDOW, "history_64": aggregate(baseline),
-            "today_64": aggregate(today[64]) if today[64] else None,
-            "today_128": aggregate(today[128]) if today[128] else None, "progress": progress}
+    result = {"exit_status": int((current / "exit.status").read_text()),
+              "slow_window_steady_seconds": SLOW_WINDOW, "history_64": aggregate(baseline),
+              "today_64": aggregate(today[64]) if today[64] else None,
+              "today_128": aggregate(today[128]) if today[128] else None, "progress": progress}
+    if reference_128 is not None:
+        reference_progress = read(reference_128 / "progress.json")
+        directories = [a["directory"] for a in reference_progress["attempts"] if "terminal_p99_ms" in a]
+        if (directories != progress.get("reference_128", {}).get("trials")
+                or read(current / "artifacts.json") != read(reference_128 / "artifacts.json")
+                or int((reference_128 / "exit.status").read_text()) != 0):
+            raise ValueError("补测任务的 128 桶参照与指定归档不符")
+        reference = saved_trials(reference_128, reference_progress)[128]
+        result["today_128"] = aggregate(reference)
+        # 128 桶已先行完成，按有效轮次编号对应两批证据。
+        pairs = []
+        for index, (old, new) in enumerate(zip(today[64], reference), 1):
+            p64, p128 = old["p99_ms"], new["p99_ms"]
+            gain = p64 - p128 if p64 is not None and p128 is not None else None
+            pairs.append({"index": index, "p99_64_ms": p64, "p99_128_ms": p128, "p99_gain_ms": gain,
+                          "p99_gain_pct": 100 * gain / p64 if gain is not None and p64 else None})
+        result["ordinal_pairs"] = pairs
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path, help="回收的 010-5 目录")
     parser.add_argument("history", type=Path, help="回收的 008-3 目录")
-    parser.add_argument("--calibration", type=Path, help="本次续跑所引用的 64 桶校准归档")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--calibration", type=Path, help="本次续跑所引用的 64 桶校准归档")
+    comparison.add_argument("--reference-128", type=Path, help="本次补测所引用的三轮 128 桶归档")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    save(args.out, compare(args.current, args.history, args.calibration))
+    save(args.out, compare(args.current, args.history, args.calibration, args.reference_128))

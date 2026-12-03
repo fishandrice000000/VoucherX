@@ -56,8 +56,31 @@ def require_calibration(folder, inputs, artifacts):
     return {"job": folder.name, "terminal_p99_ms": p99}
 
 
-def execute(out, inputs, artifacts, *, calibration_only=False, calibrated_from=None):
-    order = (64,) if calibration_only else (ORDER[1:] if calibrated_from else ORDER)
+def require_128_trials(folder, inputs, artifacts):
+    """按归档有效轮的顺序锁定三轮 128 桶参照。"""
+    progress = read(folder / "progress.json")
+    valid = [a for a in progress["attempts"] if "terminal_p99_ms" in a]
+    if (int((folder / "exit.status").read_text()) != 0 or progress["stop_reason"]
+            or progress["valid_128"] != 3 or len(valid) != 3
+            or read(folder / "artifacts.json") != artifacts):
+        raise RuntimeError(f"{folder} 缺少同一制品下的三轮有效 128 桶试次")
+    for attempt in valid:
+        row, = attempt["trials"]
+        source = folder / attempt["directory"]
+        if attempt["buckets"] != 128 or row["invalid"] or (source / "input.toml").read_text() != inputs[128]:
+            raise RuntimeError(f"{source} 的 128 桶参照配置不匹配")
+        _, work = trial_paths(source, row)
+        check_inputs(work, 128)
+    return {"job": folder.name, "trials": [a["directory"] for a in valid]}
+
+
+def execute(out, inputs, artifacts, *, calibration_only=False, calibrated_from=None, backfill_from=None):
+    if backfill_from:
+        order = (64, 64, 64)
+    elif calibration_only:
+        order = (64,)
+    else:
+        order = ORDER[1:] if calibrated_from else ORDER
     replacements_max = 0 if calibration_only else 1
     progress = {"attempts": [], "valid_64": 0, "valid_128": 0, "replacements": 0, "stop_reason": None}
     save(out / "progress.json", progress)
@@ -70,6 +93,9 @@ def execute(out, inputs, artifacts, *, calibration_only=False, calibrated_from=N
         save(out / "artifacts.json", artifacts)
         if calibrated_from:
             progress["calibration"] = require_calibration(calibrated_from, inputs, artifacts)
+            save(out / "progress.json", progress)
+        if backfill_from:
+            progress["reference_128"] = require_128_trials(backfill_from, inputs, artifacts)
             save(out / "progress.json", progress)
         save(out / "clock-preflight.json", {"max_step_ms": clock_preflight()})
         for count in order:
@@ -117,8 +143,10 @@ def execute(out, inputs, artifacts, *, calibration_only=False, calibrated_from=N
                 receipt.update(terminal_p99_ms=p99, business_passed=row["business_passed"])
                 save(out / "progress.json", progress)
                 print(f"第 {ordinal} 次计量有效，业务通过={row['business_passed']}，"
-                      f"终态 P99={p99_text}，128 桶有效轮={progress['valid_128']}/3", flush=True)
-                if count == 64 and (not row["business_passed"] or summary["db_accepted_of_sent"] != 31500
+                      f"终态 P99={p99_text}，{count} 桶有效轮={progress[f'valid_{count}']}/{order.count(count)}",
+                      flush=True)
+                if count == 64 and not backfill_from and (
+                                    not row["business_passed"] or summary["db_accepted_of_sent"] != 31500
                                     or summary["sent"].get("redeem") != 1800
                                     or summary["redemption_success"] != 1
                                     or p99 is None or not CALIBRATION_P99_MS[0] <= p99 <= CALIBRATION_P99_MS[1]):
@@ -136,6 +164,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--calibration-only", action="store_true", help="只尝试一次 64 桶校准")
     mode.add_argument("--calibrated-from", type=Path, help="使用已通过的校准任务目录，继续三轮 128 桶")
+    mode.add_argument("--backfill-from", type=Path, help="针对已完成的三轮 128 桶，补测三轮 64 桶")
     args = parser.parse_args()
     source = tomllib.loads(BASELINE.read_text())
     buckets = (64,) if args.calibration_only else (64, 128)
@@ -144,12 +173,13 @@ def main():
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=False)
         for count, config in inputs.items():
-            if count == 64 and args.calibrated_from:
+            if (count == 64 and args.calibrated_from) or (count == 128 and args.backfill_from):
                 continue
             (args.prepare / f"buckets-{count}.toml").write_text(config)
     else:
         execute(Path(os.environ["VOUCHERX_RESULT_DIR"]), inputs, artifacts,
-                calibration_only=args.calibration_only, calibrated_from=args.calibrated_from)
+                calibration_only=args.calibration_only, calibrated_from=args.calibrated_from,
+                backfill_from=args.backfill_from)
 
 
 if __name__ == "__main__":

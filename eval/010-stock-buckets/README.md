@@ -4,9 +4,10 @@
 - [与 009 的 redo 回收对时](analysis.md#与-009-的-redo-回收对时) 对照高峰和恢复段的慢提交时刻，并[按相同申请号剔除峰内慢窗](analysis.md#同步剔除峰内慢窗后的实测收益)。
 - [010-1](010-1.md) 记录 245+10 反复突发场景的执行条件与结果回执。
 - [010-2](010-2.md) 记录沿同一配置追加的第 4、5 对。
-- [010-3](010-3.md) 记录五轮 192 桶实测的统计约定、执行回执与原始结果。
+- [010-3](010-3.md) 分析五轮独立 192 桶试次。较历史 128 桶，高峰桶锁命中率从 18.33% 降至 10.33%，调整后发券 P99 均值从 102.48 升至 116.64 ms。192 桶五轮业务合格，保留 128 桶为扩桶候选。
 - [run.py](run.py) 从 007-3 冻结场景生成配对配置并逐对执行。
 - [evidence_010.py](evidence_010.py) 校验归档请求计划、主库库存与逐笔回执，复算逐峰和配对指标。
+- [compare_010_3.py](compare_010_3.py) 从三档业务日志重放三峰耗时，核对慢提交与超线时窗，按同桶未标记试次计算均值。
 
 在 WSL 源码目录使用已有 JAR 和 Agent。预览使用新目录。
 
@@ -28,4 +29,11 @@ scripts/remote-test/start-job.sh vx010-1-resume scripts/remote-test/with-clock-s
 scripts/remote-test/collect.sh "$JOB" 010-stock-buckets 010-1
 python3 -B eval/010-stock-buckets/evidence_010.py eval/010-stock-buckets/raw/010-1 \
   --out eval/010-stock-buckets/raw/010-1/results.json
+```
+
+回收 010-1 至 010-3 后，在 thinkpad-server 离线复算三档试次与库存 SQL 计时。
+
+```bash
+python3 -B eval/010-stock-buckets/compare_010_3.py eval/010-stock-buckets/raw \
+  --out eval/010-stock-buckets/raw/010-3/results.json
 ```

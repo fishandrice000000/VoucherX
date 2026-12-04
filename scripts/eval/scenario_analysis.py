@@ -8,6 +8,7 @@ import json
 import math
 from statistics import mean
 
+from grant_pacing import pacing_evidence
 from evidence import (ReconciliationError, accepted_ids, activity_rejections, confirmation_times, epoch_seconds,
                       events, grant_window, inspect_receipts, pair_confirmation_times, percentile,
                       reconcile_business, reply_code, unresolved_claims)
@@ -362,6 +363,19 @@ def evaluate_scenario(work, trial, whole, result, observe):
     stages, witnesses, recoveries = [], [], []
     for stage in options.stages:
         row = evidence.window(stage, allow_protection=stage["role"] in {"burst", "recovery"})
+        if "grant_pacing_rate" in stage:
+            pacing = pacing_evidence(work, stage, whole["window_start_at"], options.observation["sample_interval_ms"])
+            row["grant_pacing"] = pacing
+            if pacing["valid"]:
+                applied = pacing["receipt"]
+                actual = grant_window(evidence.snapshot, evidence.ids, evidence.records,
+                                      Decimal(applied["enabledMs"]) / 1000, Decimal(applied["releasedMs"]) / 1000,
+                                      evidence.unknown)
+                pacing.update(confirmed_grants=len(actual["confirmed_in_window"]),
+                              actual_grant_tps=actual["actual_grants_per_second"],
+                              uncertain_grants=dict(Counter(actual["uncertain"].values())))
+            else:
+                row["invalid"].append("grant_pacing")
         stage_plan = [item for item in evidence.responses
                       if stage["start_seconds"] <= item["offset"] < stage["end_seconds"]]
         expected_counts = {kind: stage[key] * stage["seconds"]

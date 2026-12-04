@@ -318,6 +318,7 @@ def validate_app(settings, source):
     minimum, maximum = s[ADMISSION + "minimum-rate"], s[ADMISSION + "maximum-rate"]
     need(minimum <= s[ADMISSION + "resume-rate"] <= maximum and s[ADMISSION + "increase-step"] <= maximum,
          "AIMD 恢复速率须在上下限内，增加步长不得超过最大速率")
+    need(not s[ADMISSION + "adaptive"] or minimum <= s[RATE] <= maximum, "AIMD 初始令牌速率须在上下限内")
     need(0.001 <= duration_seconds(s["voucherx.claim.redis.inspection-delay"]) <= 86400,
          "Redis 预占巡检延迟须在 1ms 至 1 天之间")
     for prefix in ("voucherx.claim.redis.", DELIVERY):

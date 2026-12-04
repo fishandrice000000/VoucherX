@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import nullcontext
+from functools import partial
 import gzip
 import hashlib
 import importlib
@@ -15,6 +16,7 @@ from statistics import median
 import sys
 from types import SimpleNamespace
 
+from grant_pacing import pacing_stage, run_with_pacing
 from scenario_analysis import evaluate_scenario, finalize_qualification
 
 
@@ -257,6 +259,10 @@ def configure_runtime(options, runner):
             self.lock_interval_seconds = settings.observation.get("lock_interval_ms", 1000) / 1000
             self.broker_interval_seconds = settings.observation.get("broker_interval_ms", 1000) / 1000
             super().__init__(services, work, trial, *args, **kwargs)
+            if pacing_stage(settings.stages):
+                self.settings["management.endpoints.web.exposure.include"] += ",grantpacing"
+                self.settings["voucherx.eval.grant-pacing"] = True
+                self.environment["SPRING_APPLICATION_JSON"] = json.dumps(self.settings, separators=(",", ":"))
             self.mysql_sidecar = Collector(self, settings.stages, options.cpu) if isolated else None
 
     def schedule(db, selected):
@@ -313,7 +319,7 @@ def configure_runtime(options, runner):
     runner.Services = MeasuredServices
     runner.Services.snapshot = capacity.observe.observed_snapshot
     runner.Application = MeasuredApplication
-    runner.run_load = diagnostic["observed_load"]
+    runner.run_load = partial(run_with_pacing, diagnostic["observed_load"])
     runner.sample_admission = capacity.observe.observe
     runner.run_capacity = schedule
     runner.write_json(options.out.parent / "measurement.json", {

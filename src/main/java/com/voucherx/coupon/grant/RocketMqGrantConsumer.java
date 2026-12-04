@@ -41,6 +41,8 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
     private final ClaimPipelineMetrics metrics;
     /** 评测显式启用时记录消费线程和发券许可的占用。 */
     private final Optional<GrantConsumerDiagnostics> diagnostics;
+    /** 压测配置显式启用的发券节流，等待发生在业务许可与数据库事务之前。 */
+    private final Optional<GrantPacing> pacing;
     /** 进程内保留最近的重投耗尽原号，跨重启由业务日志关联。 */
     private final LinkedHashSet<UUID> exhausted = new LinkedHashSet<>();
     /** 进程内重投耗尽告警的原号保留上限。 */
@@ -57,15 +59,17 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
      * @param settlements 原预占结清服务
      * @param metrics 消费交付的计量入口
      * @param diagnostics 评测诊断，常规部署为空
+     * @param pacing 评测专用的定时节流，常规部署为空
      */
     RocketMqGrantConsumer(GrantDeliveryProperties properties, CouponGrantService grants,
             ReservationSettlementService settlements, ClaimPipelineMetrics metrics,
-            Optional<GrantConsumerDiagnostics> diagnostics) {
+            Optional<GrantConsumerDiagnostics> diagnostics, Optional<GrantPacing> pacing) {
         this.properties = properties;
         this.grants = grants;
         this.settlements = settlements;
         this.metrics = metrics;
         this.diagnostics = diagnostics;
+        this.pacing = pacing;
         this.slots = new Semaphore(properties.consumerConcurrency());
     }
 
@@ -118,6 +122,14 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
      */
     @Override
     public Acknowledgement consume(CouponGrantMessage message) {
+        if (pacing.isPresent()) {
+            try {
+                pacing.get().awaitPermit();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return Acknowledgement.RETRY;
+            }
+        }
         if (!slots.tryAcquire()) {
             return Acknowledgement.RETRY;
         }

@@ -12,7 +12,7 @@ SCENARIO = {
 }
 STAGE_FIELDS = {
     "name", "role", "seconds", "claim_rate", "redemption_rate", "activity_rates",
-    "grant_rate_min", "recovery_start_seconds", "recovery_stable_seconds", "fixed_rate_calibration",
+    "grant_rate_min", "grant_pacing_rate", "recovery_start_seconds", "recovery_stable_seconds", "fixed_rate_calibration",
 }
 STAGE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
 
@@ -87,6 +87,12 @@ def stage_settings(value, fixtures, kind, source):
                     or any(type(rate) is not int or rate < 0 for rate in rates)
                     or sum(rates) != stage["claim_rate"]):
                 raise ValueError(f"{label}.activity_rates 须为非负整数数组，长度等于活动数且合计等于 claim_rate")
+        if "grant_pacing_rate" in stage:
+            pace = stage["grant_pacing_rate"]
+            if not positive_integer(pace) or not stage["claim_rate"]:
+                raise ValueError(f"{label}.grant_pacing_rate 需要正整数速率和抢券负载")
+            if any("grant_pacing_rate" in prior for prior in result):
+                raise ValueError(f"{source} 每轮只支持一个 grant_pacing_rate 窗口")
         if "grant_rate_min" in stage and (not finite_number(stage["grant_rate_min"], inclusive=True)
                                           or stage["grant_rate_min"] > stage["claim_rate"]):
             raise ValueError(f"{label}.grant_rate_min 须为不超过 claim_rate 的非负有限数")

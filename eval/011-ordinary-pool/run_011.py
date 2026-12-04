@@ -17,6 +17,7 @@ from run import arguments, command
 
 ORDERS = ((32, 40), (40, 32), (32, 40))
 ENTRY_ORDER = (("reference", "diagnostic"),)
+WAIT_ORDER = (("reference", "diagnostic", "diagnostic"),)
 COOLDOWN = 60
 MAX_REPLACEMENTS = 1
 save, digest = archive["save"], archive["digest"]
@@ -24,8 +25,10 @@ prior = run_path(str(HERE.parent / "010-stock-buckets/run.py"))
 run_batch, clock_preflight = prior["run_batch"], prior["clock_preflight"]
 
 
-def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False):
+def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False, wait_causes=False):
     """冻结原有三对池容量，或只生成同为 40 档的参照、诊断各一场。"""
+    if wait_causes and (not isolated_mysql or not entry_pair or entry_arm is not None):
+        raise ValueError("012-3 需要完整的一参照两诊断")
     if isolated_mysql and not (entry_pair or entry_arm):
         raise ValueError("独立采集需要一对入口诊断或指定单轮")
     out.mkdir(parents=True, exist_ok=False)
@@ -45,12 +48,15 @@ def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False):
     if isolated_mysql:
         source["observation"]["isolated_mysql"] = True
     experiment = "012-2" if isolated_mysql else ("011-2" if entry_pair else "012-1")
+    if wait_causes:
+        experiment, orders = "012-3", WAIT_ORDER
+        source["observation"]["wait_causes"] = True
     schedule = {"experiment": experiment, "orders": orders,
                 "max_replacements": 0 if entry_pair else MAX_REPLACEMENTS,
                 "cooldown_seconds": COOLDOWN, "baseline_sha256": digest(BASELINE), "inputs": {},
                 "artifacts": {path: digest(path) for path in (source["jar"], source["environment"]["otel"]["agent"])}}
     common_preview = None
-    for arm in orders[0]:
+    for arm in dict.fromkeys(orders[0]):
         maximum = 40 if entry_pair else arm
         source["app"][ORDINARY_MAX] = maximum
         if entry_pair:
@@ -65,6 +71,11 @@ def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False):
                 or preview["sequence"] != ["repeated-burst"]
                 or any(config["effective_app"][k]["value"] != v for k, v in (COMMON_APP | {ORDINARY_MAX: maximum}).items())):
             raise ValueError(f"{path} 展开后的请求计划、有效配置或轮序偏离冻结输入")
+        if wait_causes:
+            otel = config["run_environment"]["otel"]
+            if (not otel["enabled"] or otel["sampler"] != "parentbased_traceidratio" or otel["sampler_arg"] != .05
+                    or config["observation"].get("wait_causes") is not True):
+                raise ValueError("012-3 需要 5% OTel 和冻结的等待原因配置")
         if entry_pair:
             flags = dict(config["probes"])
             if [flags.pop(key) for key in ("claim_entry_details", "commit_details")] != [arm == "diagnostic"] * 2:
@@ -147,12 +158,16 @@ def deployments():
 def run_pairs(out, schedule, *, check_collector=None):
     orders = schedule.get("orders", ORDERS)
     budget = schedule.get("max_replacements", MAX_REPLACEMENTS)
-    entry_pair = schedule.get("experiment") in ("011-2", "012-2")
+    entry_pair = schedule.get("experiment") in ("011-2", "012-2", "012-3")
     standalone = False
     if entry_pair:
         arm = schedule.get("entry_arm")
         standalone = arm in ENTRY_ORDER[0]
         expected = [[arm]] if standalone else [list(ENTRY_ORDER[0])]
+        if schedule["experiment"] == "012-3":
+            if arm is not None or check_collector is None:
+                raise ValueError("012-3 需要整组运行并核对采集回执")
+            expected = [list(WAIT_ORDER[0])]
         if [list(order) for order in orders] != expected or budget != 0 or (arm and arm not in ENTRY_ORDER[0]):
             raise ValueError("入口诊断每次只允许一对或显式指定的一轮，均不自动重试")
     progress = {"completed_pairs": 0, "replacements": 0, "attempts": [], "status": "ready", "stop_reason": None}
@@ -202,6 +217,8 @@ def run_pairs(out, schedule, *, check_collector=None):
                         try:
                             work = folder / trial["worker"] / "report/repeated-burst"
                             actual = read(work / "app-config.json")
+                            if schedule["experiment"] == "012-3" and actual["observation"].get("wait_causes") is not True:
+                                raise ValueError("实际配置缺少等待原因观测")
                             if check_collector:
                                 trial["entry_collector"] = check_collector(work, actual, arm)
                             for flag, setting in (("claim_entry_details", "claim-entry-details"),

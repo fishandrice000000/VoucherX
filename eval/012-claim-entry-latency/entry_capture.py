@@ -1,6 +1,7 @@
 """012 采集进程。父进程只传递部署标识、读取就绪状态并通知退出。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,29 @@ def check_receipt(work, config, arm):
     expected = peak_windows(config["stages"]) if arm == "diagnostic" else []
     if [tuple(w["offsets_s"]) for w in receipt["windows"]] != expected:
         raise ValueError(f"{arm} 采集窗与冻结负载不同")
+    if config["observation"].get("wait_causes"):
+        from group_probe import MYSQL_SHA256, POINTS, trace_counts
+        enabled = arm == "diagnostic"
+        if receipt.get("wait_causes") is not enabled or (work / "claim-waits.jfr").is_file() != enabled:
+            raise ValueError("实际等待探针与分组不符")
+        if enabled:
+            jfr = receipt["jfr"]
+            anchor = json.loads((work / "pool-lease-clock.json").read_bytes())["steadyStartNs"]
+            if (jfr["events"]["jdk.DataLoss"] or jfr["pid"] != receipt["java_pid"]
+                    or jfr["ready_ns"] > anchor + expected[0][0]*NS
+                    or jfr["stop_requested_ns"] < anchor + expected[-1][1]*NS):
+                raise ValueError("JFR 未完整覆盖三峰")
+            for w in receipt["windows"]:
+                group = w.get("group_probe") or {}
+                if (w["os"] != "complete" or w["lost"] != 0 or w["current"] != "complete"
+                        or not w["current_samples"] or group.get("sha256") != MYSQL_SHA256
+                        or group.get("points") != list(POINTS)):
+                    raise ValueError(f"第 {w['peak']} 峰等待证据缺失")
+                counts = trace_counts(work / "entry-windows" / f"peak-{w['peak']}" / "mysql-chain-os.trace")
+                w["group_hits"] = counts
+                if not (all(counts[k] for k in ("vx_order", "vx_flush", "vx_notify", "vx_member", "vx_broadcast"))
+                        and counts["vx_sync"] + counts["vx_sync_alt"]):
+                    raise ValueError(f"第 {w['peak']} 峰缺少实际提交组事件 {counts}")
     return receipt
 
 
@@ -58,7 +82,7 @@ class Collector:
         config = dict(work=str(app.work.resolve()), mysql_args=args, cpus=self.cpus, driver_pid=os.getpid(),
                       driver_cpus=sorted(os.sched_getaffinity(0)), java_pid=app.process.pid,
                       containers={role: app.services.name(role) for role in ("mysql", "redis", "broker", "namesrv")},
-                      diagnostic=app.claim_entry_details, windows=self.windows, lock_interval_s=app.lock_interval_seconds)
+                      diagnostic=app.claim_entry_details, wait_causes=getattr(app, "wait_causes", False), windows=self.windows, lock_interval_s=app.lock_interval_seconds)
         with (app.work / "entry-collector.log").open("xb") as errors:
             self.process = subprocess.Popen(["taskset", "-c", ",".join(map(str, self.cpus)), sys.executable,
                                              "-B", str(HERE), "--child"], env=env, text=True, stdin=subprocess.PIPE,
@@ -120,7 +144,8 @@ def window_capture(app, config, stop, current, mysql_client, os_capture):
         with ThreadPoolExecutor(max_workers=1) as pool:
             active = pool.submit(current, app, stop, mysql_client, folder=folder, window=(left, right))
             try:
-                os_capture(folder, pid, anchor, start, right-left, peers=peers, work=app.work)
+                options = {"wait_causes": True} if config.get("wait_causes") else {}
+                os_capture(folder, pid, anchor, start, right-left, peers=peers, work=app.work, **options)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 save(folder / "mysql-chain-os.json", dict(status="error", reason=str(error)))
             active.result()
@@ -130,7 +155,7 @@ def window_capture(app, config, stop, current, mysql_client, os_capture):
             last = first
             for line in stream:
                 last = json.loads(line)
-        windows.append(dict(peak=peak, offsets_s=[left, right], os=meta["status"], lost=meta.get("lost"),
+        windows.append(dict(group_probe=meta.get("group_probe"), peak=peak, offsets_s=[left, right], os=meta["status"], lost=meta.get("lost"),
                             current=last["type"], current_samples=last.get("samples", 0)))
     return windows
 
@@ -148,6 +173,8 @@ def child(config):
     cpus = sorted(os.sched_getaffinity(0))
     receipt = dict(pid=os.getpid(), driver_pid=config["driver_pid"], effective_cpus=cpus,
                    driver_cpus=config["driver_cpus"], diagnostic=config["diagnostic"], windows=[], status="starting")
+
+    receipt.update(wait_causes=config.get("wait_causes", False), java_pid=config["java_pid"])
 
     def control():
         for line in sys.stdin:
@@ -171,7 +198,12 @@ def child(config):
         if cpus != config["cpus"] or set(cpus) & set(config["driver_cpus"]) or os.getpid() == config["driver_pid"]:
             raise RuntimeError("采集器与发生器的 PID 或 CPU 分组不符")
         threading.Thread(target=control, daemon=True).start()
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        record = nullcontext()
+        if config.get("wait_causes"):
+            from java_waits import recording
+            receipt["jfr"] = {}
+            record = recording(config["java_pid"], work, receipt["jfr"])
+        with record, ThreadPoolExecutor(max_workers=3) as pool:
             try:
                 lock_worker = pool.submit(locks, app, load_done)
                 if config["diagnostic"]:

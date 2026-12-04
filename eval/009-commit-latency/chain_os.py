@@ -106,7 +106,7 @@ def container_trace_tids(proc):
     return tids
 
 
-def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=(), outputs=()):
+def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=(), outputs=(), wait_causes=False):
     if outputs and any(not re.fullmatch(r"/proc/[1-9][0-9]*/fd/[0-9]+", path) for path in outputs):
         raise ValueError("专项 trace 输出需要调用方已打开的文件描述符")
     proc = Path("/proc") / str(pid)
@@ -126,6 +126,7 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=(), outputs=(
         set_value(base + "filter", predicate)
         set_value(base + "enable", "1")
 
+    probes = contextlib.ExitStack()
     try:
         set_value("tracing_on", "0")
         set_value("trace_clock", "mono")
@@ -201,6 +202,11 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=(), outputs=(
             raise ValueError("没有找到本次 MySQL 数据卷的 redo 目录")
         fd_before = descriptors(proc)
         missing = [row for row in local_rows if row["host_tid"] not in vm_ids]
+        group_info = None
+        if wait_causes:
+            group_probe = run_path(str(HERE.parent.parent / "012-claim-entry-latency/group_probe.py"))
+            group_fds = group_probe["file_ids"](proc)
+            group_info = probes.enter_context(group_probe["installed"](TRACE, instance, proc / "exe"))
         workers = ThreadPoolExecutor(max_workers=1 + len(peer_rows))
         late = workers.submit(resolve, proc, missing, duration_s + 3)
         peer_futures = {role: workers.submit(resolve, target, rows, duration_s + 7)
@@ -272,6 +278,9 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=(), outputs=(
                         r["container_tid"] for r in local_rows if r["host_tid"] not in vm_ids], fd_before=fd_before, fd_after=descriptors(proc),
                     lost=lost, per_cpu=cpu_stats, redo_samples=samples, directory_sidecars=sidecars, device=f"{major}:{minor}", process_pid=pid,
                     boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        if group_info:
+            meta["group_probe"] = group_info
+            meta["group_file_ids"] = [group_fds, group_probe["file_ids"](proc)]
         if peers:
             meta.update(scheduler_scope="service_switches", service_cpus=sorted(numbers), peer_threads=peer_threads,
                         peer_pids=dict(peers))
@@ -287,10 +296,13 @@ def kernel_capture(pid, start_epoch_ns, duration_s, fixture, peers=(), outputs=(
         try:
             set_value("tracing_on", "0")
         finally:
-            instance.rmdir()
+            try:
+                probes.close()
+            finally:
+                instance.rmdir()
 
 
-def capture(folder, pid, anchor, start, duration, fixture=False, *, peers=(), work=None):
+def capture(folder, pid, anchor, start, duration, fixture=False, *, peers=(), work=None, wait_causes=False):
     distro = os.environ.get("VOUCHERX_WSL_DISTRO") or os.environ.get("WSL_DISTRO_NAME") or "Ubuntu-thinkpad-server-backup"
     ns_path = f"/proc/{os.getpid()}/ns/pid"
     cmd = [WSL, "-d", distro, "-u", "root", "--exec"]
@@ -301,6 +313,8 @@ def capture(folder, pid, anchor, start, duration, fixture=False, *, peers=(), wo
             "--kernel", str(pid), str(start), str(duration)]
     for role, task_pid in peers:
         args.extend(("--peer", role, str(task_pid)))
+    if wait_causes:
+        args.append("--wait-causes")
     if fixture:
         args.append("--fixture")
     with (folder / "mysql-chain-os.trace").open("xb") as out, tempfile.TemporaryFile(dir=folder) as metadata:
@@ -421,6 +435,7 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--kernel", nargs=3, metavar=("MYSQL_PID", "START_NS", "SECONDS"))
     action.add_argument("--verify", type=Path)
+    parser.add_argument("--wait-causes", action="store_true")
     parser.add_argument("--fixture", action="store_true")
     parser.add_argument("--outputs", nargs=2, default=[], metavar=("TRACE_FD", "METADATA_FD"))
     parser.add_argument("--peer", nargs=2, action="append", default=[], metavar=("ROLE", "PID"))
@@ -428,6 +443,6 @@ if __name__ == "__main__":
     if args.kernel:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         kernel_capture(int(args.kernel[0]), int(args.kernel[1]), float(args.kernel[2]), args.fixture,
-                       [(name, int(pid)) for name, pid in args.peer], args.outputs)
+                       [(name, int(pid)) for name, pid in args.peer], args.outputs, args.wait_causes)
     else:
         verify(args.verify)

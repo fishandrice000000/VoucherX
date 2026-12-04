@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts/eval"))
 from evidence import KEY_VALUE, epoch_seconds, percentile
-from run_011 import ENTRY_ORDER, PLAN_DIGESTS, read
+from run_011 import ENTRY_ORDER, WAIT_ORDER, PLAN_DIGESTS, read
 
 NS = 1_000_000_000
 MS = 1_000_000
@@ -32,7 +32,7 @@ def epoch(iso):
     return int(epoch_seconds(iso) * NS)
 
 
-def collect_business(work):
+def collect_business(work, *, wait_causes=False):
     """总体只按客户端实际起发挑选，缺少阶段证据的请求仍留在原分母。"""
     peaks = [p for p in read(work / "steady-summary.json")["stage_results"] if p["role"] == "burst"]
     if len(peaks) != 3:
@@ -74,6 +74,10 @@ def collect_business(work):
             if r is None:
                 continue
             event = fields["event"]
+            if wait_causes:
+                label = re.search(r"\s---\s+\[([^\]]+)\]", line)
+                if label:
+                    r.setdefault("log_threads", {})[event] = label[1]
             if event == "claim_entry_probe":
                 if "probe" in r:
                     raise ValueError(f"重复的入口探针 {r['id']}")
@@ -351,10 +355,23 @@ def summarize(arms, cutoffs):
     return dict(arms=stats, coverage=coverage, repeated_explanation_for_both=enough, requests=rows)
 
 
-def select_trials(pair, supplements, *, experiment="011-2"):
+def select_trials(pair, supplements, *, experiment="011-2", diagnostic_round=None):
     """从正式配对和显式补跑回执选出各一轮，保留原轮并核对冻结输入。"""
     schedule = read(pair/"inputs/schedule.json")
     progress = read(pair/"pairs.json")
+    if experiment == "012-3":
+        if (schedule["experiment"] != experiment or schedule["orders"] != [list(WAIT_ORDER[0])]
+                or schedule["max_replacements"] != 0 or progress["status"] != "completed"
+                or progress["completed_pairs"] != 1 or len(progress["attempts"]) != 1
+                or supplements or diagnostic_round not in (1, 2)):
+            raise ValueError("012-3 需要完整的一参照两诊断及指定的诊断轮序")
+        trials = progress["attempts"][0]["trials"]
+        if ([t["arm"] for t in trials] != list(WAIT_ORDER[0]) or len({t["directory"] for t in trials}) != 3
+                or any(not t["correctness"] or t["invalid"] or not t.get("cleaned_at") for t in trials)):
+            raise ValueError("012-3 轮序、计量、正确性或清理回执不完整")
+        return [(pair, trials[0]), (pair, trials[diagnostic_round])]
+    if diagnostic_round is not None:
+        raise ValueError("指定诊断轮序需要 012-3")
     if (schedule["experiment"] != experiment or schedule["orders"] != [list(ENTRY_ORDER[0])]
             or schedule["max_replacements"] != 0 or len(progress["attempts"]) != 1):
         raise ValueError(f"需要 {experiment} 正式配对回执")
@@ -390,10 +407,10 @@ def select_trials(pair, supplements, *, experiment="011-2"):
     return [selected[arm] for arm in order]
 
 
-def review(pair, db, supplements=(), *, experiment="011-2", augment=None):
+def review(pair, db, supplements=(), *, experiment="011-2", augment=None, diagnostic_round=None):
     """从选定的正式试次定位两臂，临时或缺失的目录不产生结论。"""
     import analyze
-    trials = select_trials(pair, supplements, experiment=experiment)
+    trials = select_trials(pair, supplements, experiment=experiment, diagnostic_round=diagnostic_round)
     arms, cutoffs, locations = {}, {}, {}
     for root, t in trials:
         name = t["arm"]
@@ -409,7 +426,7 @@ def review(pair, db, supplements=(), *, experiment="011-2", augment=None):
         if (m["sample_rate"] != .05 or m["trace_status"] != "present" or not m["collector_counters_match_file"]
                 or m["agent_queue_dropped_spans_reported"] or m["agent_export_error_log_lines"]):
             raise ValueError(f"{name} OTel 采集回执不完整")
-        cutoffs[name],arms[name] = collect_business(work)
+        cutoffs[name],arms[name] = collect_business(work, wait_causes=experiment == "012-3")
     if arms["reference"].keys() != arms["diagnostic"].keys() or any(
             (r["user"],r["peak"]) != (arms["diagnostic"][k]["user"],arms["diagnostic"][k]["peak"])
             for k,r in arms["reference"].items()):

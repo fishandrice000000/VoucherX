@@ -16,7 +16,7 @@ from probes import NS, business_leases, probe_window, slow_windows
 
 class PairScheduleTest(unittest.TestCase):
 
-    def exercise(self, outcomes, resources=None, entry=False, entry_arm=None):
+    def exercise(self, outcomes, resources=None, entry=False, entry_arm=None, wait_causes=False):
         calls, clock = [], [0.0]
         with TemporaryDirectory() as temp, ExitStack() as mocks:
             out = Path(temp)
@@ -25,6 +25,8 @@ class PairScheduleTest(unittest.TestCase):
             schedule = {"inputs": {}, "artifacts": {}}
             if entry:
                 schedule.update(experiment="011-2", orders=runner.ENTRY_ORDER, max_replacements=0)
+            if wait_causes:
+                schedule.update(experiment="012-3", orders=runner.WAIT_ORDER)
             if entry_arm:
                 schedule.update(orders=((entry_arm,),), entry_arm=entry_arm)
             for n in runner.ENTRY_ORDER[0] if entry else (32, 40):
@@ -53,7 +55,7 @@ class PairScheduleTest(unittest.TestCase):
             mocks.enter_context(patch.object(runner.time, "monotonic", lambda: clock[0]))
             mocks.enter_context(patch.object(runner.time, "sleep", sleep))
             try:
-                runner.run_pairs(out, schedule)
+                runner.run_pairs(out, schedule, check_collector=(lambda *_: {}) if wait_causes else None)
             except RuntimeError:
                 pass
             result = runner.read(out / "pairs.json")
@@ -71,6 +73,14 @@ class PairScheduleTest(unittest.TestCase):
             calls, result = self.exercise(failures, entry=True)
             self.assertEqual(len(failures), len(calls))
             self.assertEqual(("stopped", 0), (result["status"], result["replacements"]))
+
+    def test_wait_causes_runs_one_reference_and_two_diagnostics(self):
+        calls, result = self.exercise(["pass"]*3, entry=True, wait_causes=True)
+        self.assertEqual(["reference","diagnostic","diagnostic"], calls)
+        self.assertEqual({"reference":1,"diagnostic":2}, result["valid_in_completed_pairs"])
+        calls, result = self.exercise(["pass","invalid"], entry=True, wait_causes=True)
+        self.assertEqual(["reference","diagnostic"], calls)
+        self.assertEqual(("stopped",0), (result["status"],result["replacements"]))
 
     def test_entry_single_runs_only_the_named_arm(self):
         for arm in runner.ENTRY_ORDER[0]:

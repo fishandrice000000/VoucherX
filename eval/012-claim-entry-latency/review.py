@@ -11,6 +11,9 @@ sys.path[:0] = [str(HERE.parent / "011-ordinary-pool"), str(HERE.parent / "009-c
 import entry_review
 from chain_os import trace_events
 from database import Inserts, commit_chain
+from diagnosis import timed_sample
+from group_review import rebuild, match_commit, overlaps_with_condition
+from java_waits import read_waits, match_waits
 from entry_capture import check_receipt, peak_windows
 from scheduler import Scheduler
 
@@ -100,6 +103,10 @@ def augment(result, arms, locations, mysql, records, focus=None):
     selected.update(row["same_request_other_arm"]["id"] for row in result["requests"]
                     if row["arm"] == "reference" and row["same_request_other_arm"])
     inserts = Inserts(records, mysql["coverage_gaps"])
+    wait_causes = config["observation"].get("wait_causes", False)
+    waits = read_waits(work / "claim-waits.jfr") if wait_causes else {}
+    commits = {(s["server"]["session"], s["server"]["event"]):timed_sample(s) for s in mysql["samples"]
+               if wait_causes and s["status"] == "paired" and s["client"]["stage"] == "CLAIM_WRITE"}
     peaks = []
     for peak,(left,right) in enumerate(windows,1):
         folder = work / "entry-windows" / f"peak-{peak}"
@@ -112,15 +119,43 @@ def augment(result, arms, locations, mysql, records, focus=None):
                     meta["scheduled_duration_s"]) != (work.parent.parent.name, work.name, anchor, anchor+left*10**9, right-left):
                 raise ValueError("内核记录身份或时间窗不符")
             tids = {r["pre_detail"]["native_tid"] for r in items if r["pre_detail"].get("status") == "measured"}
+            if wait_causes:
+                tids.update(int(r["probe"]["tid"]) for r in items if r.get("probe"))
             scheduler = Scheduler(meta, trace_events(folder), tids)
             status.update(scheduler="complete", offset_ns=scheduler.offset)
         except (OSError, KeyError, ValueError) as exc:
             status.update(scheduler="unavailable", reason=str(exc))
+        if wait_causes and scheduler:
+            index, status["group_event_counts"] = rebuild(trace_events(folder), meta)
+            before = {(v["container_tid"], v["host_tid"], v["start_ticks"]) for v in meta["map_before"]}
+            host = {v["container_tid"]:v["host_tid"] for v in meta["map_after"]
+                    if (v["container_tid"], v["host_tid"], v["start_ticks"]) in before}
         for r in items:
             insert = inserts.split(r)
             r["root_detail"] = dict(insert=insert, scheduler=scheduler_parts(r,scheduler,insert),
                                     dependencies=r.get("dependency_spans",[]),
                                     edges_ns={k:r[k] for k in ("arrived_ns","reserved_ns","insert_ns","confirmed_ns") if k in r})
+            if wait_causes:
+                root, post = r["root_detail"], r["post_detail"]
+                tid = int(r["probe"]["tid"]) if r.get("probe") else None
+                labels = r.get("log_threads", {})
+                probe_thread = labels.get("claim_entry_probe")
+                root["wait_thread_labels"] = labels
+                spans = {}
+                if tid and tid > 0 and probe_thread and probe_thread == labels.get("claim_entry_outcome") and "reserved_ns" in r:
+                    spans["pre_reservation"] = (r["arrived_ns"], r["reserved_ns"])
+                if (tid and tid > 0 and probe_thread and probe_thread == labels.get("claim_acceptance_confirmed")
+                        and "end_ns" in post and "confirmed_ns" in r):
+                    spans["commit_to_confirm"] = (post["end_ns"], r["confirmed_ns"])
+                root["java_waits"] = {k:match_waits(waits, scheduler, tid, a, b)
+                                      for k,(a,b) in spans.items() if a < b}
+                sample = commits.get((post.get("session"), post.get("server_event")))
+                if scheduler and sample and sample.get("server_start_epoch_bounds_ns"):
+                    root["group_commit"] = match_commit(index, host.get(sample["server"].get("os_tid")), sample, scheduler.offset)
+                    root["group_commit"]["condition_file_overlaps"] = overlaps_with_condition(
+                        root["group_commit"], post["children"], scheduler.offset)
+                else:
+                    root["group_commit"] = dict(status="missing_server_or_kernel_identity")
         targets = {r["id"] for r in items if r["tail"] and r["phase"] == "post" and r["post_detail"]["status"] == "paired"
                    and (not focus or r["id"] == focus)}
         status["commit_chain"] = commit_chain(work, folder, anchor, (left,right), mysql, inserts.clocks, targets)
@@ -156,7 +191,7 @@ def augment(result, arms, locations, mysql, records, focus=None):
             for name in row["root_comparison"].get("majority", ()):
                 counts[(r["phase"], name)] += 1
     result["repeated_stage_explanation_for_both"] = result.pop("repeated_explanation_for_both")
-    result.update(experiment="012-2", peak_evidence=peaks,
+    result.update(experiment="012-3" if wait_causes else "012-2", peak_evidence=peaks,
                   detail_status_counts=[dict(phase=p, probe=k, status=s, count=n) for (p,k,s),n in sorted(statuses.items())],
                   diagnostic_counts={phase:{k:n for (p,k),n in counts.items() if p == phase} for phase in ("pre","post")})
 
@@ -168,10 +203,14 @@ def main():
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--focus", help="复核指定写后尾部申请所在的并发提交簇")
+    parser.add_argument("--diagnostic-round", type=int, choices=(1, 2), help="012-3 组内的诊断轮")
     args = parser.parse_args()
+    if args.diagnostic_round and args.db.exists():
+        parser.error("012-3 每次复核须指定全新 DuckDB，避免两轮同名数据混用")
     def extend(result, arms, locations, mysql, records):
         augment(result, arms, locations, mysql, records, args.focus)
-    result = entry_review.review(args.pair, args.db, args.supplement, experiment="012-2", augment=extend)
+    result = entry_review.review(args.pair, args.db, args.supplement, experiment="012-3" if args.diagnostic_round else "012-2",
+                                 diagnostic_round=args.diagnostic_round, augment=extend)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x") as stream:
         json.dump(result, stream, ensure_ascii=False, allow_nan=False)

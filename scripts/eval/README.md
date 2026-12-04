@@ -20,6 +20,7 @@
 | [012-1 普通连接池上限配对](../../eval/012-claim-entry-latency/012-1.md) | 生成 32/40 两档输入，发流前核实两池配置和逐桶库存，逐场核验并记录有效配对 |
 | [011-2 抢券入口诊断](../../eval/011-ordinary-pool/011-2-plan.md) | `claim_entry_details` 记录采样抢券的线程、借连接和提交边界，一对 40 档试次后逐笔复核 |
 | [012-2 抢券入口根因诊断](../../eval/012-claim-entry-latency/012-2.md) | 三峰窗口、独立 MySQL 采集进程、同会话 INSERT 和内核唤醒链的离线复核 |
+| [012-3 等待原因诊断](../../eval/012-claim-entry-latency/012-3.md) | `wait_causes` 配合独立采集器，在两轮探针记录 JFR 和 MySQL 提交组，每轮与同一参照比较 |
 
 下面保留原有 SPEC 06 场景和不含 `[measurement]` 的容量配置说明。新稳态实验的完整操作以[使用说明](usage.md)为准。
 

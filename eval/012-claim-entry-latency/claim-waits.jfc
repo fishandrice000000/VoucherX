@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration version="2.0" label="VoucherX claim waits" description="Monitor contention and parks of at least 5 ms" provider="VoucherX">
+  <event name="jdk.JavaMonitorEnter">
+    <setting name="enabled">true</setting>
+    <setting name="threshold">5 ms</setting>
+    <setting name="stackTrace">true</setting>
+  </event>
+  <event name="jdk.ThreadPark">
+    <setting name="enabled">true</setting>
+    <setting name="threshold">5 ms</setting>
+    <setting name="stackTrace">true</setting>
+  </event>
+  <event name="jdk.DataLoss">
+    <setting name="enabled">true</setting>
+  </event>
+</configuration>

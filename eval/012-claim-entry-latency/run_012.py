@@ -1,4 +1,4 @@
-"""准备或执行 012-2 三峰抢券入口根因诊断。"""
+"""准备或执行 012 三峰抢券入口根因诊断。"""
 
 import argparse
 import os
@@ -18,12 +18,15 @@ def main():
     mode.add_argument("--prepare", type=Path, metavar="NEW_DIRECTORY", help="离线展开并冻结两臂")
     mode.add_argument("--run", action="store_true", help="从持锁的 WSL 任务运行一对")
     parser.add_argument("--arm", choices=ENTRY_ORDER[0], help="只执行显式指定的补跑单轮")
+    parser.add_argument("--wait-causes", action="store_true", help="012-3 一轮参照和两轮相同的等待原因诊断")
     args = parser.parse_args()
+    if args.wait_causes and args.arm:
+        parser.error("012-3 需要完整的一参照两诊断")
     if args.prepare:
-        prepare(args.prepare, entry_pair=True, entry_arm=args.arm, isolated_mysql=True)
+        prepare(args.prepare, entry_pair=True, entry_arm=args.arm, isolated_mysql=True, wait_causes=args.wait_causes)
         return
     out = Path(os.environ["VOUCHERX_RESULT_DIR"])
-    schedule = prepare(out / "inputs", entry_pair=True, entry_arm=args.arm, isolated_mysql=True)
+    schedule = prepare(out / "inputs", entry_pair=True, entry_arm=args.arm, isolated_mysql=True, wait_causes=args.wait_causes)
     run_pairs(out, schedule, check_collector=check_receipt)
 
 

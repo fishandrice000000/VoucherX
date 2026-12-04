@@ -219,7 +219,7 @@ def observe_settings(common, per_round, load, source):
     """保存记录采样和重启恢复的时间上限，单位与配置名一致。"""
     allowed = set(OBSERVATION) | {"probes", "driver_gc_disabled", "application_interval_ms",
                                   "lock_interval_ms", "broker_interval_ms", "commit_pairing_scope", "group_commit_chain",
-                                  "group_commit_window_start_s", "redo_lsn", "verify_trial_inputs", "isolated_mysql"}
+                                  "group_commit_window_start_s", "redo_lsn", "verify_trial_inputs", "isolated_mysql", "wait_causes"}
     common = fields(common, allowed, "observation")
     per_round = fields(per_round, allowed, source + ".observation")
     result = {**OBSERVATION, **{key: value for key, value in common.items() if key != "probes"},
@@ -228,6 +228,10 @@ def observe_settings(common, per_round, load, source):
         raise ValueError(f"{source}.observation.driver_gc_disabled 须为布尔值")
     if "verify_trial_inputs" in result and type(result["verify_trial_inputs"]) is not bool:
         raise ValueError(f"{source}.observation.verify_trial_inputs 须为布尔值")
+    if "wait_causes" in result and type(result["wait_causes"]) is not bool:
+        raise ValueError(f"{source}.observation.wait_causes 须为布尔值")
+    if result.get("wait_causes") and not result.get("isolated_mysql"):
+        raise ValueError(f"{source}.observation.wait_causes 需要独立采集器")
     if "isolated_mysql" in result and type(result["isolated_mysql"]) is not bool:
         raise ValueError(f"{source}.observation.isolated_mysql 须为布尔值")
     if "group_commit_chain" in result and type(result["group_commit_chain"]) is not bool:

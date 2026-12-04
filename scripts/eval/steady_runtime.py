@@ -241,6 +241,7 @@ def configure_runtime(options, runner):
             self.pool_probe = probes["pool_leases"]
             self.commit_probe = probes["commit_details"]
             self.claim_entry_details = entry_details
+            self.wait_causes = settings.observation.get("wait_causes", False) and entry_details
             self.commit_wait_clock = clocks["WAIT_CLOCK"] if clocks else None
             self.group_commit_chain = None if isolated else chain
             self.group_commit_window_start_s = settings.observation.get("group_commit_window_start_s", 115)

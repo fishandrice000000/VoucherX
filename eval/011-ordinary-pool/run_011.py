@@ -10,7 +10,7 @@ import time
 import tomllib
 from zipfile import ZipFile
 
-from evidence_011 import BASELINE, COMMON_APP, HERE, ORDINARY_MAX, ReconciliationError, audit, trial_metrics
+from evidence_011 import BASELINE, COMMON_APP, HERE, ORDINARY_MAX, ReconciliationError, audit, trial_metrics, verify_runtime
 from evidence_010 import PLAN_DIGESTS, archive, read
 from batch import CORRECTNESS, describe_plan
 from run import arguments, command
@@ -18,6 +18,7 @@ from run import arguments, command
 ORDERS = ((32, 40), (40, 32), (32, 40))
 ENTRY_ORDER = (("reference", "diagnostic"),)
 WAIT_ORDER = (("reference", "diagnostic", "diagnostic"),)
+VERSION_ORDERS = (("a", "b", "c"),) * 3
 COOLDOWN = 60
 MAX_REPLACEMENTS = 1
 save, digest = archive["save"], archive["digest"]
@@ -25,7 +26,7 @@ prior = run_path(str(HERE.parent / "010-stock-buckets/run.py"))
 run_batch, clock_preflight = prior["run_batch"], prior["clock_preflight"]
 
 
-def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False, wait_causes=False):
+def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False, wait_causes=False, version_jars=None):
     """冻结原有三对池容量，或只生成同为 40 档的参照、诊断各一场。"""
     if wait_causes and (not isolated_mysql or not entry_pair or entry_arm is not None):
         raise ValueError("012-3 需要完整的一参照两诊断")
@@ -33,10 +34,12 @@ def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False, wait
         raise ValueError("独立采集需要一对入口诊断或指定单轮")
     out.mkdir(parents=True, exist_ok=False)
     source = tomllib.loads(BASELINE.read_text())
+    jars = tuple(version_jars.values()) if version_jars else (source["jar"],)
     if entry_pair or entry_arm:
-        with ZipFile(source["jar"]) as jar:
-            if "BOOT-INF/classes/com/voucherx/common/ClaimEntryProbe.class" not in jar.namelist():
-                raise ValueError("入口配对需要含入口探针的应用 JAR，请先构建当前源码")
+        for path in jars:
+            with ZipFile(path) as jar:
+                if "BOOT-INF/classes/com/voucherx/common/ClaimEntryProbe.class" not in jar.namelist():
+                    raise ValueError("入口配对需要含入口探针的应用 JAR")
     source["fixtures"]["buckets"] = 128
     source["app"].update(COMMON_APP)
     source["observation"]["verify_trial_inputs"] = True
@@ -51,17 +54,25 @@ def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False, wait
     if wait_causes:
         experiment, orders = "012-3", WAIT_ORDER
         source["observation"]["wait_causes"] = True
+    if version_jars:
+        if not wait_causes or set(version_jars) != set(VERSION_ORDERS[0]) or len(set(jars)) != 3:
+            raise ValueError("012-4 需要三份不同的 JAR 和相同的等待原因探针")
+        experiment, orders = "012-4", VERSION_ORDERS
     schedule = {"experiment": experiment, "orders": orders,
                 "max_replacements": 0 if entry_pair else MAX_REPLACEMENTS,
                 "cooldown_seconds": COOLDOWN, "baseline_sha256": digest(BASELINE), "inputs": {},
-                "artifacts": {path: digest(path) for path in (source["jar"], source["environment"]["otel"]["agent"])}}
+                "artifacts": {path: digest(path) for path in (*jars, source["environment"]["otel"]["agent"])}}
+    if version_jars and len({schedule["artifacts"][path] for path in jars}) != 3:
+        raise ValueError("012-4 的三个 JAR 摘要相同或重复")
     common_preview = None
     for arm in dict.fromkeys(orders[0]):
         maximum = 40 if entry_pair else arm
+        if version_jars:
+            source["jar"] = version_jars[arm]
+        diagnostic = bool(version_jars) or arm == "diagnostic"
         source["app"][ORDINARY_MAX] = maximum
         if entry_pair:
-            source["observation"]["probes"].update(commit_details=arm == "diagnostic",
-                                                  claim_entry_details=arm == "diagnostic")
+            source["observation"]["probes"].update(commit_details=diagnostic, claim_entry_details=diagnostic)
         path = out / (f"{arm}.toml" if entry_pair else f"pool-{maximum}.toml")
         path.write_text(archive["toml_text"](source))
         options = arguments(["--config", str(path.resolve()), "--out", str(out / "preview-only"), "--dry-run"])
@@ -78,7 +89,7 @@ def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False, wait
                 raise ValueError("012-3 需要 5% OTel 和冻结的等待原因配置")
         if entry_pair:
             flags = dict(config["probes"])
-            if [flags.pop(key) for key in ("claim_entry_details", "commit_details")] != [arm == "diagnostic"] * 2:
+            if [flags.pop(key) for key in ("claim_entry_details", "commit_details")] != [diagnostic] * 2:
                 raise ValueError(f"{arm} 入口或提交探针开关不符")
             common = dict(config, probes=flags)
             if common_preview is not None and common_preview != common:
@@ -136,7 +147,7 @@ def prepare_wait_probe_retry(out, parent):
     return schedule
 
 
-def score(folder, code, maximum, artifacts):
+def score(folder, code, maximum, artifacts, *, version_jar=None):
     """对照父子进程退出码、冻结评分和独立核账，保留部分或失败的逐场回执。"""
     result = {"batch_exit": code, "worker_exit": None, "invalid": [], "correctness": None,
               "scenario_match": None, "business_passed": None}
@@ -166,19 +177,27 @@ def score(folder, code, maximum, artifacts):
         preflight = work / "fixture-preflight.json"
         if preflight.is_file():
             result["invalid"].extend(f"preflight:{key}" for key, passed in read(preflight)["checks"].items() if not passed)
+        env = read(work.parent / "environment.json")
+        if (env["jar_sha256"] != artifacts[env["arguments"]["jar"]]
+                or env["agent_sha256"] != artifacts[env["arguments"]["agent"]]
+                or (version_jar is not None and env["arguments"]["jar"] != version_jar)):
+            result["invalid"].append("artifact_mismatch")
+        if version_jar is not None:
+            summary = read(work / "steady-summary.json")
+            result["runtime"] = verify_runtime(work, maximum, historical=False)
+            result["drain_seconds"] = summary["drain_confirmed_upper_s"]
+            result["generator_omissions"] = summary["generator_omissions"]
+            result["invalid"].extend(summary["invalid"])
         audited = audit(work, maximum)
         save(folder / "reconciliation.json", audited[0])
         if result["correctness"] is not False:
             result["correctness"] = True
-        metrics = trial_metrics(work, maximum, audited)
-        save(folder / "metrics.json", metrics)
+        metrics = summary if version_jar is not None else trial_metrics(work, maximum, audited)
+        if version_jar is None:
+            save(folder / "metrics.json", metrics)
         for field in ("business_passed", "scenario_match"):
             if result[field] != metrics[field]:
                 result["invalid"].append("score_receipt:" + field)
-        env = read(work.parent / "environment.json")
-        if (env["jar_sha256"] != artifacts[env["arguments"]["jar"]]
-                or env["agent_sha256"] != artifacts[env["arguments"]["agent"]]):
-            result["invalid"].append("artifact_mismatch")
         result["invalid"].extend(metrics["measurement_invalid"])
     except ReconciliationError as error:
         result.update(correctness=False, reconciliation_error=str(error))
@@ -201,12 +220,17 @@ def deployments():
 def run_pairs(out, schedule, *, check_collector=None):
     orders = schedule.get("orders", ORDERS)
     budget = schedule.get("max_replacements", MAX_REPLACEMENTS)
-    entry_pair = schedule.get("experiment") in ("011-2", "012-2", "012-3")
+    version_comparison = schedule.get("experiment") == "012-4"
+    entry_pair = schedule.get("experiment") in ("011-2", "012-2", "012-3", "012-4")
     standalone = False
     if entry_pair:
         arm = schedule.get("entry_arm")
         standalone = arm in ENTRY_ORDER[0]
         expected = [[arm]] if standalone else [list(ENTRY_ORDER[0])]
+        if version_comparison:
+            if check_collector is None or arm is not None:
+                raise ValueError("012-4 需要完整的三组和采集回执")
+            expected = [list(order) for order in VERSION_ORDERS]
         if schedule["experiment"] == "012-3":
             retry = schedule.get("retry_trial")
             if check_collector is None or (arm is not None and (arm != "diagnostic" or not retry)):
@@ -259,19 +283,21 @@ def run_pairs(out, schedule, *, check_collector=None):
                     trial["cleaned_at"] = None if remaining else time.time()
                     progress["status"] = "checking_evidence"
                     save(out / "pairs.json", progress)
-                    trial.update(score(folder, code, maximum, schedule["artifacts"]))
+                    version = {"version_jar": tomllib.loads(config.read_text())["jar"]} if version_comparison else {}
+                    trial.update(score(folder, code, maximum, schedule["artifacts"], **version))
                     if entry_pair and trial.get("worker"):
                         try:
                             work = folder / trial["worker"] / "report/repeated-burst"
                             actual = read(work / "app-config.json")
-                            if schedule["experiment"] == "012-3" and actual["observation"].get("wait_causes") is not True:
+                            diagnostic = version_comparison or arm == "diagnostic"
+                            if (version_comparison or schedule["experiment"] == "012-3") and actual["observation"].get("wait_causes") is not True:
                                 raise ValueError("实际配置缺少等待原因观测")
                             if check_collector:
-                                trial["entry_collector"] = check_collector(work, actual, arm)
+                                trial["entry_collector"] = check_collector(work, actual, "diagnostic" if diagnostic else arm)
                             for flag, setting in (("claim_entry_details", "claim-entry-details"),
                                                   ("commit_details", "pool-commit-details")):
-                                if (actual["probes"].get(flag, False) is not (arm == "diagnostic")
-                                        or actual["app"].get("voucherx.observation." + setting, False) is not (arm == "diagnostic")):
+                                if (actual["probes"].get(flag, False) is not diagnostic
+                                        or actual["app"].get("voucherx.observation." + setting, False) is not diagnostic):
                                     trial["invalid"].append("probe_configuration:" + flag)
                         except (OSError, ValueError, KeyError, TypeError) as error:
                             trial["invalid"].append(f"probe_receipt:{error}")
@@ -287,7 +313,13 @@ def run_pairs(out, schedule, *, check_collector=None):
                         raise RuntimeError(f"cleanup_failed: {remaining}")
                     if trial["invalid"]:
                         attempt["status"] = "invalid"
-                        break
+                        if not version_comparison:
+                            break
+                        if trial.get("drain_seconds") is None or "artifact_mismatch" in trial["invalid"]:
+                            raise RuntimeError("012-4 试次缺少排空或制品核验失败")
+                if version_comparison and attempt["status"] == "invalid":
+                    save(out / "pairs.json", progress)
+                    break
                 if attempt["status"] != "invalid":
                     attempt["status"] = "completed"
                     if not standalone:
@@ -301,8 +333,12 @@ def run_pairs(out, schedule, *, check_collector=None):
                 save(out / "pairs.json", progress)
                 print(f"第 {number} 对将按原顺序补跑，已使用 1/1 次额度", flush=True)
         progress["status"] = "completed"
+        if version_comparison and progress["completed_pairs"] != len(orders):
+            progress.update(status="completed_with_invalid_trials", stop_reason="measurement_invalid")
+            raise SystemExit(1)
     except BaseException as error:
-        progress.update(status="stopped", stop_reason=str(error) or type(error).__name__)
+        if progress["status"] != "completed_with_invalid_trials":
+            progress.update(status="stopped", stop_reason=str(error) or type(error).__name__)
         raise
     finally:
         selected = [t for a in progress["attempts"] if a["status"] == "completed" for t in a["trials"]]

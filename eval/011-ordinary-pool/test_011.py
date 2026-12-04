@@ -16,7 +16,7 @@ from probes import NS, business_leases, probe_window, slow_windows
 
 class PairScheduleTest(unittest.TestCase):
 
-    def exercise(self, outcomes, resources=None, entry=False, entry_arm=None, wait_causes=False):
+    def exercise(self, outcomes, resources=None, entry=False, entry_arm=None, wait_causes=False, versions=False):
         calls, clock = [], [0.0]
         with TemporaryDirectory() as temp, ExitStack() as mocks:
             out = Path(temp)
@@ -29,22 +29,28 @@ class PairScheduleTest(unittest.TestCase):
                 schedule.update(experiment="012-3", orders=runner.WAIT_ORDER)
             if entry_arm:
                 schedule.update(orders=((entry_arm,),), entry_arm=entry_arm)
-            for n in runner.ENTRY_ORDER[0] if entry else (32, 40):
+            arms = runner.ENTRY_ORDER[0] if entry else (32, 40)
+            if versions:
+                schedule.update(experiment="012-4", orders=runner.VERSION_ORDERS, max_replacements=0)
+                arms = runner.VERSION_ORDERS[0]
+            for n in arms:
                 path = inputs / f"pool-{n}.toml"
-                path.write_text(str(n))
+                path.write_text(f'jar = "{n}.jar"\n' if versions else str(n))
                 schedule["inputs"][str(n)] = {"file": path.name, "sha256": runner.digest(path)}
 
             def batch(folder):
                 value = (folder / "input.toml").read_text()
-                calls.append(value if entry else int(value))
+                calls.append(runner.tomllib.loads(value)["jar"] if versions else (value if entry else int(value)))
                 clock[0] += 5
                 return 0
 
-            def score(*_):
+            def score(*_, **kwargs):
                 outcome = outcomes[len(calls) - 1]
                 clock[0] += 7
+                if versions:
+                    self.assertEqual(calls[-1], kwargs["version_jar"])
                 return {"invalid": ["driver"] if "invalid" in outcome else [], "correctness": "wrong" not in outcome,
-                        "business_passed": outcome == "pass", "scenario_match": outcome == "pass"}
+                        "business_passed": outcome == "pass", "scenario_match": outcome == "pass", "drain_seconds": 1}
 
             def sleep(seconds):
                 clock[0] += seconds
@@ -55,9 +61,11 @@ class PairScheduleTest(unittest.TestCase):
             mocks.enter_context(patch.object(runner.time, "monotonic", lambda: clock[0]))
             mocks.enter_context(patch.object(runner.time, "sleep", sleep))
             try:
-                runner.run_pairs(out, schedule, check_collector=(lambda *_: {}) if wait_causes else None)
+                runner.run_pairs(out, schedule, check_collector=(lambda *_: {}) if wait_causes or versions else None)
             except RuntimeError:
                 pass
+            except SystemExit as error:
+                self.assertEqual(1, error.code)
             result = runner.read(out / "pairs.json")
             trials = [t for attempt in result["attempts"] for t in attempt["trials"]]
             self.assertTrue(all((out / t["directory"] / "execution.json").is_file() for t in trials))
@@ -81,6 +89,13 @@ class PairScheduleTest(unittest.TestCase):
         calls, result = self.exercise(["pass","invalid"], entry=True, wait_causes=True)
         self.assertEqual(["reference","diagnostic"], calls)
         self.assertEqual(("stopped",0), (result["status"],result["replacements"]))
+
+    def test_three_version_groups_preserve_nine_attempts_without_retries(self):
+        for outcomes, expected in ((["pass"] * 9, "completed"),
+                                   (["pass", "invalid"] + ["pass"] * 7, "completed_with_invalid_trials")):
+            calls, result = self.exercise(outcomes, versions=True)
+            self.assertEqual(["a.jar", "b.jar", "c.jar"] * 3, calls)
+            self.assertEqual((expected, 0), (result["status"], result["replacements"]))
 
     def test_entry_single_runs_only_the_named_arm(self):
         for arm in runner.ENTRY_ORDER[0]:

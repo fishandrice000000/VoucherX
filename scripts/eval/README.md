@@ -90,7 +90,7 @@ python3 scripts/eval/run.py --config scripts/eval/consumer-compare.toml --out ev
 
 `[fixtures]` 支持 `activity_count`、`buckets`、`quantity_per_activity`、`max_users`。省略库存时按计划分配充足库存，显式库存可用于售罄。省略 `hot_activity_share` 时新原号按活动轮转，指定后按比例向第一场活动分配新原号。 `user_distribution` 默认 `unique`，每个新原号一个用户。使用 `round-robin` 或 `uniform` 时须指定 `claim_users`，可让同一用户在同场活动提交不同原号。核销预发券使用独立账号，合计账号须在 `max_users` 内。
 
-`plan.json` 的逻辑哈希在写入每轮实际活动 ID 前计算。应用凭据由仅本次进程可读的临时配置提供，JAR 完成启动后即清理。实际账号数和最后一个抢券账号的查询验证记入 `observed-config.json`，凭据查找计时见 `meters.json` 的 `voucherx.auth.token.lookup`。
+`plan.json` 的逻辑哈希在写入每轮实际活动 ID 前计算。应用凭据由仅本次进程可读的临时配置提供，JAR 完成启动后即清理。连接事件的后台汇总与队列满计数见[观察配置](usage.md)。实际账号数和最后一个抢券账号的查询验证记入 `observed-config.json`，凭据查找计时见 `meters.json` 的 `voucherx.auth.token.lookup`。
 
 ### 运行环境、观察和门槛
 

@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import org.aopalliance.intercept.MethodInterceptor;
@@ -31,6 +32,7 @@ import org.springframework.stereotype.Component;
 import com.zaxxer.hikari.HikariDataSource;
 
 import io.opentelemetry.api.trace.SpanContext;
+import io.opentelemetry.context.Context;
 import jakarta.annotation.PreDestroy;
 
 /** 评测时记录逻辑连接的借用、持有、提交和库存更新。 */
@@ -58,6 +60,12 @@ public final class PoolLeaseProbe {
     /** 与 OTel 日志上下文对齐的长持有事件。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(PoolLeaseProbe.class);
 
+    /** 在业务线程外维护借还、分秒计数和采样明细。 */
+    private final PoolLeaseRecorder recorder = new PoolLeaseRecorder();
+    /** 在借用线程立即分配回传给入口探针的唯一租约号。 */
+    private final AtomicLong leaseIds = new AtomicLong();
+    /** 已处理事件中最晚的单调时刻，用于给读取回执确定一致的时间边界。 */
+    private long latestEvent;
     /** 校准 UTC 时间和单调时间的映射。 */
     private final long epochOffset = System.currentTimeMillis() * 1_000_000L - System.nanoTime();
     /** 从进程开始累积的借还计数和分秒连接占用。 */
@@ -77,8 +85,8 @@ public final class PoolLeaseProbe {
     private final Map<Long, CommitSecond> commitSeconds = new TreeMap<>();
     /** 与业务稳态时间线对齐的整秒起点，设定前归到开压前计数。 */
     private long anchor;
-    /** 本进程成功借出后递增的序号。 */
-    private long next;
+    /** 已由汇总线程登记的成功借用次数。 */
+    private long borrowed;
     /** 本进程完成归还的次数。 */
     private long returned;
     /** 对齐之前借出并归还的次数。 */
@@ -98,10 +106,11 @@ public final class PoolLeaseProbe {
         enabled = true;
     }
 
-    /** 关闭评测进程时清空申请号透传开关。 */
+    /** 关闭评测进程时停止申请号透传，并等待剩余统计事件处理完毕。 */
     @PreDestroy
     void disable() {
         enabled = false;
+        recorder.close();
     }
 
     /**
@@ -148,9 +157,7 @@ public final class PoolLeaseProbe {
             try {
                 connection = (Connection) call.proceed();
             } catch (SQLException failure) {
-                synchronized (this) {
-                    borrowFailures++;
-                }
+                recorder.record(() -> borrowFailures++);
                 throw failure;
             }
             long acquired = System.nanoTime();
@@ -202,9 +209,20 @@ public final class PoolLeaseProbe {
      * 以 API 的稳态起点对齐分秒统计。此前借出的未归还连接仍参与秒内占用。
      * @param steadyStartNs 对照轮的稳态开始 UTC 纳秒
      * @return JVM 当前 UTC 纳秒和换算后的分秒起点
+     * @throws IllegalStateException 已经设置过原点或先前汇总失败
      */
     @WriteOperation
-    public synchronized Map<String, Long> start(long steadyStartNs) {
+    public Map<String, Long> start(long steadyStartNs) {
+        return recorder.afterEvents(() -> setAnchor(steadyStartNs));
+    }
+
+    /**
+     * 在汇总线程按事件顺序设置稳态时间原点。
+     * @param steadyStartNs 评测端给出的 UTC 纳秒
+     * @return 时间原点和设置时刻
+     * @throws IllegalStateException 已经设置过原点
+     */
+    private Map<String, Long> setAnchor(long steadyStartNs) {
         if (anchor != 0) {
             throw new IllegalStateException("连接探针已记录时间原点");
         }
@@ -217,8 +235,17 @@ public final class PoolLeaseProbe {
      * @return 可对齐业务回执的连接统计
      */
     @ReadOperation
-    public synchronized Map<String, Object> read() {
-        long now = System.nanoTime();
+    public Map<String, Object> read() {
+        long requested = System.nanoTime();
+        return recorder.afterEvents(() -> snapshot(Math.max(requested, latestEvent)));
+    }
+
+    /**
+     * 复制已处理事件的计数，对未归还租约只补计到读取边界的占用。
+     * @param now 读取发起时刻与此前已处理事件时刻的较晚者
+     * @return 与后续消息更新相互独立的回执
+     */
+    private Map<String, Object> snapshot(long now) {
         Map<Long, EnumMap<Stage, Row>> snapshot = new TreeMap<>();
         seconds.forEach((second, stages) -> {
             EnumMap<Stage, Row> rows = new EnumMap<>(Stage.class);
@@ -234,9 +261,10 @@ public final class PoolLeaseProbe {
         tails.forEach((second, rows) -> samples.put(second, List.copyOf(rows)));
         Map<String, Object> result = new LinkedHashMap<>(Map.of(
                 "steadyStartNs", anchor == 0 ? 0 : anchor + epochOffset, "readAtNs", now + epochOffset,
-                "borrowed", next, "returned", returned, "active", active.size(), "preAnchorReturns", beforeAnchor,
+                "borrowed", borrowed, "returned", returned, "active", active.size(), "preAnchorReturns", beforeAnchor,
                 "borrowFailures", borrowFailures, "holdBucketsMs", HOLD_BUCKET_MS, "seconds", snapshot, "tails",
                 samples));
+        result.put("recordingQueueCapacityWaits", recorder.capacityWaits());
         if (commitDetails) {
             var commits = new TreeMap<Long, Map<String, Object>>();
             commitSeconds.forEach((second, row) -> commits.put(second, Map.of(
@@ -279,15 +307,25 @@ public final class PoolLeaseProbe {
      * @param session MySQL 会话编号，未知时为负数
      * @return 本次借用记录
      */
-    private synchronized Lease borrowed(Stage stage, long requested, long acquired, long session) {
-        Lease lease = new Lease(++next, stage, requested, acquired, session, REQUEST.get());
+    private Lease borrowed(Stage stage, long requested, long acquired, long session) {
+        Lease lease = new Lease(leaseIds.incrementAndGet(), stage, requested, acquired, session, REQUEST.get());
+        recorder.record(() -> recordBorrow(lease));
+        return lease;
+    }
+
+    /**
+     * 登记已借出的租约。借用线程可以在此事件处理前继续执行 JDBC 调用。
+     * @param lease 携带原始请求身份和借用边界的租约
+     */
+    private void recordBorrow(Lease lease) {
+        latestEvent = Math.max(latestEvent, lease.acquired);
+        borrowed++;
         active.put(lease.id, lease);
         if (anchor != 0) {
-            Row row = row(seconds, second(acquired), stage);
+            Row row = row(seconds, second(lease.acquired), lease.stage);
             row.borrowed++;
-            row.waitNs += acquired - requested;
+            row.waitNs += lease.acquired - lease.requested;
         }
-        return lease;
     }
 
     /**
@@ -310,7 +348,9 @@ public final class PoolLeaseProbe {
             try {
                 return invoke(connection, method, args);
             } finally {
-                finished(lease, System.nanoTime());
+                long released = System.nanoTime();
+                Context logContext = released - lease.acquired >= 100_000_000L ? Context.current() : null;
+                recorder.record(() -> finished(lease, released, logContext));
             }
         }
         if (name.equals("commit")) {
@@ -322,14 +362,11 @@ public final class PoolLeaseProbe {
                 return result;
             } finally {
                 Interval commit = new Interval(start, System.nanoTime());
-                lease.commits.add(commit);
-                if (commitDetails) {
-                    SpanContext http = entry != null && lease.stage == Stage.CLAIM_WRITE
-                            && entry == ClaimEntryProbe.current()
-                                    ? entry.contextFor(lease.request)
-                                    : null;
-                    recordCommit(lease, commit, succeeded, http);
-                }
+                boolean success = succeeded;
+                SpanContext http = commitDetails && entry != null && lease.stage == Stage.CLAIM_WRITE
+                        && entry == ClaimEntryProbe.current() ? entry.contextFor(lease.request) : null;
+                String thread = Thread.currentThread().getName();
+                recorder.record(() -> recordCommit(lease, commit, success, http, thread));
             }
         }
         Object result = invoke(connection, method, args);
@@ -345,7 +382,8 @@ public final class PoolLeaseProbe {
                         try {
                             return invoke(result, op, values);
                         } finally {
-                            lease.stock.add(new Interval(start, System.nanoTime()));
+                            Interval update = new Interval(start, System.nanoTime());
+                            recorder.record(() -> lease.stock.add(update));
                         }
                     });
         }
@@ -377,48 +415,46 @@ public final class PoolLeaseProbe {
      * 完成归还统计，每个逻辑连接最多结算一次。
      * @param lease 成功借出的连接
      * @param released 归还完成的单调时刻
+     * @param logContext 长持有连接归还时的 OTel 上下文，短持有为空
      */
-    private void finished(Lease lease, long released) {
-        boolean retained;
-        synchronized (this) {
-            if (active.remove(lease.id) == null) {
-                return;
-            }
-            returned++;
-            if (anchor == 0) {
-                beforeAnchor++;
-                return;
-            }
-            Row closed = row(seconds, second(released), lease.stage);
-            closed.returned++;
-            long hold = released - lease.acquired;
-            int index = 0;
-            while (index < HOLD_BUCKET_MS.length && hold > HOLD_BUCKET_MS[index] * 1_000_000L) {
-                index++;
-            }
-            closed.histogram[index]++;
-            closed.completedHoldNs += hold;
-            addOverlap(seconds, lease.stage, lease.acquired, released);
-            for (Interval interval : lease.commits) {
-                addOperation(lease.stage, interval, true);
-            }
-            for (Interval interval : lease.stock) {
-                addOperation(lease.stage, interval, false);
-            }
-            var list = tails.computeIfAbsent(second(released), second -> new ArrayList<>());
-            retained = hold >= 100_000_000L && list.size() < 12;
-            if (retained) {
-                list.add(Map.of("lease", lease.id, "stage", lease.stage, "session", lease.session, "requestId",
-                        lease.request == null ? "" : lease.request.toString(), "requestedNs",
-                        lease.requested + epochOffset,
-                        "acquiredNs", lease.acquired + epochOffset, "returnedNs", released + epochOffset,
-                        "commits", utc(lease.commits), "stock", utc(lease.stock)));
-            }
+    private void finished(Lease lease, long released, Context logContext) {
+        if (active.remove(lease.id) == null) {
+            return;
         }
-        if (retained) {
-            LOGGER.atInfo().addKeyValue("event", "long_pool_lease").addKeyValue("lease", lease.id)
-                    .addKeyValue("stage", lease.stage).addKeyValue("mysql_session", lease.session)
-                    .addKeyValue("claim_request_id", lease.request).log("连接长持有归还");
+        latestEvent = Math.max(latestEvent, released);
+        returned++;
+        if (anchor == 0) {
+            beforeAnchor++;
+            return;
+        }
+        Row closed = row(seconds, second(released), lease.stage);
+        closed.returned++;
+        long hold = released - lease.acquired;
+        int index = 0;
+        while (index < HOLD_BUCKET_MS.length && hold > HOLD_BUCKET_MS[index] * 1_000_000L) {
+            index++;
+        }
+        closed.histogram[index]++;
+        closed.completedHoldNs += hold;
+        addOverlap(seconds, lease.stage, lease.acquired, released);
+        for (Interval interval : lease.commits) {
+            addOperation(lease.stage, interval, true);
+        }
+        for (Interval interval : lease.stock) {
+            addOperation(lease.stage, interval, false);
+        }
+        var list = tails.computeIfAbsent(second(released), second -> new ArrayList<>());
+        if (logContext != null && list.size() < 12) {
+            list.add(Map.of("lease", lease.id, "stage", lease.stage, "session", lease.session, "requestId",
+                    lease.request == null ? "" : lease.request.toString(), "requestedNs",
+                    lease.requested + epochOffset,
+                    "acquiredNs", lease.acquired + epochOffset, "returnedNs", released + epochOffset,
+                    "commits", utc(lease.commits), "stock", utc(lease.stock)));
+            try (var scope = logContext.makeCurrent()) {
+                LOGGER.atInfo().addKeyValue("event", "long_pool_lease").addKeyValue("lease", lease.id)
+                        .addKeyValue("stage", lease.stage).addKeyValue("mysql_session", lease.session)
+                        .addKeyValue("claim_request_id", lease.request).log("连接长持有归还");
+            }
         }
     }
 
@@ -491,9 +527,12 @@ public final class PoolLeaseProbe {
      * @param commit JDBC 调用在 JVM 单调时钟上的区间
      * @param succeeded JDBC 调用是否正常返回
      * @param http 需要独立保留的抢券入口 span，其他提交为空
+     * @param thread 执行本次 JDBC 提交的业务线程名
      */
-    private synchronized void recordCommit(Lease lease, Interval commit, boolean succeeded, SpanContext http) {
-        if (anchor == 0) {
+    private void recordCommit(Lease lease, Interval commit, boolean succeeded, SpanContext http, String thread) {
+        latestEvent = Math.max(latestEvent, commit.end);
+        lease.commits.add(commit);
+        if (!commitDetails || anchor == 0) {
             return;
         }
         CommitSecond row = commitSeconds.computeIfAbsent(second(commit.end), ignored -> new CommitSecond());
@@ -514,7 +553,7 @@ public final class PoolLeaseProbe {
         Map<String, Object> sample = Map.of("lease", lease.id, "ordinal", lease.commits.size(), "stage", lease.stage,
                 "session", lease.session, "requestId", lease.request == null ? "" : lease.request.toString(),
                 "startNs", commit.start + epochOffset, "endNs", commit.end + epochOffset,
-                "succeeded", succeeded, "slow", slow, "thread", Thread.currentThread().getName());
+                "succeeded", succeeded, "slow", slow, "thread", thread);
         if (http != null) {
             sample = new LinkedHashMap<>(sample);
             sample.put("entryTrace", http.getTraceId());
@@ -549,7 +588,7 @@ public final class PoolLeaseProbe {
     }
 
     /**
-     * 一次逻辑连接借用，JDBC 调用区间归属同一个连接。
+     * 一次逻辑连接借用，JDBC 区间列表只由汇总线程写入和读取。
      * @param id 本轮借用序号
      * @param stage 业务阶段
      * @param requested 发起借用时刻

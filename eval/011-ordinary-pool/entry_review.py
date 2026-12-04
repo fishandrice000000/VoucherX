@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts/eval"))
 from evidence import KEY_VALUE, epoch_seconds, percentile
-from run_011 import ENTRY_ORDER, WAIT_ORDER, PLAN_DIGESTS, read
+from run_011 import ENTRY_ORDER, WAIT_ORDER, PLAN_DIGESTS, read, wait_probe_retry_schedule
 
 NS = 1_000_000_000
 MS = 1_000_000
@@ -361,15 +361,29 @@ def select_trials(pair, supplements, *, experiment="011-2", diagnostic_round=Non
     progress = read(pair/"pairs.json")
     if experiment == "012-3":
         if (schedule["experiment"] != experiment or schedule["orders"] != [list(WAIT_ORDER[0])]
-                or schedule["max_replacements"] != 0 or progress["status"] != "completed"
-                or progress["completed_pairs"] != 1 or len(progress["attempts"]) != 1
-                or supplements or diagnostic_round not in (1, 2)):
+                or schedule["max_replacements"] != 0 or len(progress["attempts"]) != 1
+                or len(supplements) > 1 or diagnostic_round not in (1, 2)):
             raise ValueError("012-3 需要完整的一参照两诊断及指定的诊断轮序")
         trials = progress["attempts"][0]["trials"]
-        if ([t["arm"] for t in trials] != list(WAIT_ORDER[0]) or len({t["directory"] for t in trials}) != 3
-                or any(not t["correctness"] or t["invalid"] or not t.get("cleaned_at") for t in trials)):
+        chosen = [(pair, trial) for trial in trials]
+        if supplements:
+            supplement, = supplements
+            expected = wait_probe_retry_schedule(pair)
+            extra = read(supplement / "inputs/schedule.json")
+            receipt = read(supplement / "pairs.json")
+            if (extra != expected or receipt["status"] != "completed" or len(receipt["attempts"]) != 1
+                    or receipt["completed_single_arm"] != "diagnostic"
+                    or receipt["valid_in_completed_pairs"] != {"diagnostic": 1}):
+                raise ValueError("012-3 探针二补跑回执或冻结输入不符")
+            retry, = receipt["attempts"][0]["trials"]
+            chosen[-1] = (supplement, retry)
+        elif progress["status"] != "completed" or progress["completed_pairs"] != 1:
+            raise ValueError("012-3 缺少完整三轮或有效的探针二补跑")
+        if ([t["arm"] for _, t in chosen] != list(WAIT_ORDER[0])
+                or len({root / t["directory"] for root, t in chosen}) != 3
+                or any(not t["correctness"] or t["invalid"] or not t.get("cleaned_at") for _, t in chosen)):
             raise ValueError("012-3 轮序、计量、正确性或清理回执不完整")
-        return [(pair, trials[0]), (pair, trials[diagnostic_round])]
+        return [chosen[0], chosen[diagnostic_round]]
     if diagnostic_round is not None:
         raise ValueError("指定诊断轮序需要 012-3")
     if (schedule["experiment"] != experiment or schedule["orders"] != [list(ENTRY_ORDER[0])]

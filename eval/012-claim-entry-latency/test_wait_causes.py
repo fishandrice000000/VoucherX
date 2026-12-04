@@ -96,6 +96,54 @@ class TrialSelection(unittest.TestCase):
                 review.entry_review.select_trials(root, [], experiment="012-3", diagnostic_round=1)
 
 
+    def test_retry_replaces_only_the_omitted_probe_with_original_inputs(self):
+        import json
+        import review
+        from run_011 import digest, prepare_wait_probe_retry
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            parent, extra = root / "original", root / "retry"
+            inputs = parent / "inputs"
+            inputs.mkdir(parents=True)
+            order = ["reference", "diagnostic", "diagnostic"]
+            schedule = dict(experiment="012-3", orders=[order], max_replacements=0, inputs={})
+            for arm in ("reference", "diagnostic"):
+                path = inputs / f"{arm}.toml"
+                path.write_text(f'arm = "{arm}"\n')
+                (inputs / f"preview-{arm}.json").write_text("{}")
+                schedule["inputs"][arm] = dict(file=path.name, sha256=digest(path))
+            (inputs / "schedule.json").write_text(json.dumps(schedule))
+            trials = [dict(arm=arm, directory=f"pair-01-attempt-1/trial-{n}-{arm}-pool-40",
+                           correctness=True, invalid=[], cleaned_at=1)
+                      for n,arm in enumerate(order, 1)]
+            failed = trials[-1]
+            failed.update(correctness=None, invalid=["driver", "stage:burst-2:driver"],
+                          entry_collector={"status":"complete"}, worker="worker")
+            progress = dict(status="stopped", stop_reason="pair_retry_budget_exhausted", attempts=[dict(trials=trials)])
+            (parent / "pairs.json").write_text(json.dumps(progress))
+            work = parent / failed["directory"] / "worker/report/repeated-burst"
+            work.mkdir(parents=True)
+            source = inputs / "diagnostic.toml"
+            (parent / failed["directory"] / "input.toml").write_bytes(source.read_bytes())
+            report = work / "steady-summary.json"
+            report.write_text('{"generator_omissions":{"claim":156}}')
+            prepare_wait_probe_retry(extra / "inputs", parent)
+            self.assertEqual(source.read_bytes(), (extra / "inputs/diagnostic.toml").read_bytes())
+            retry = dict(trials[1], directory="pair-01-attempt-1/trial-1-diagnostic-pool-40")
+            receipt = dict(status="completed", completed_single_arm="diagnostic",
+                           valid_in_completed_pairs={"diagnostic":1}, attempts=[dict(trials=[retry])])
+            (extra / "pairs.json").write_text(json.dumps(receipt))
+            for n, want in ((1, (parent, trials[1])), (2, (extra, retry))):
+                reference, diagnostic = review.entry_review.select_trials(
+                    parent, [extra], experiment="012-3", diagnostic_round=n)
+                self.assertEqual((parent, trials[0]), reference)
+                self.assertEqual(want, diagnostic)
+            report.write_text('{"generator_omissions":{}}')
+            with self.assertRaises(ValueError):
+                review.entry_review.select_trials(parent, [extra], experiment="012-3", diagnostic_round=2)
+
+
 class JavaEvidence(unittest.TestCase):
     def test_real_recording_with_owner_stack_and_park(self):
         source = """

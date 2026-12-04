@@ -93,6 +93,49 @@ def prepare(out, *, entry_pair=False, entry_arm=None, isolated_mysql=False, wait
     return schedule
 
 
+def wait_probe_retry_schedule(parent):
+    """确认前三轮中只有探针二因发生器少发无效，生成单轮补跑安排。"""
+    schedule = read(parent / "inputs/schedule.json")
+    progress = read(parent / "pairs.json")
+    if (schedule["experiment"] != "012-3" or schedule["orders"] != [list(WAIT_ORDER[0])]
+            or schedule["max_replacements"] != 0 or progress["status"] != "stopped"
+            or progress["stop_reason"] != "pair_retry_budget_exhausted" or len(progress["attempts"]) != 1):
+        raise ValueError("需要 012-3 因少发停止的原始三轮回执")
+    trials = progress["attempts"][0]["trials"]
+    if ([trial["arm"] for trial in trials] != list(WAIT_ORDER[0])
+            or len({trial["directory"] for trial in trials}) != 3
+            or any(not trial["correctness"] or trial["invalid"] or not trial["cleaned_at"] for trial in trials[:2])):
+        raise ValueError("原组三轮顺序、对照或探针一回执不符")
+    failed = trials[-1]
+    failures = set(failed["invalid"])
+    if (failed["correctness"] is False or not failed.get("cleaned_at") or not failed.get("entry_collector")
+            or "driver" not in failures
+            or any(reason not in {"driver", "scenario_driver", "evidence:KeyError:'status'"}
+                   and not (reason.startswith("stage:") and reason.endswith(":driver")) for reason in failures)):
+        raise ValueError("探针二须因发生器少发无效且已清理")
+    folder = parent / failed["directory"]
+    report = read(folder / failed["worker"] / "report/repeated-burst/steady-summary.json")
+    if not any(report["generator_omissions"].values()):
+        raise ValueError("探针二没有发生器少发回执")
+    item = schedule["inputs"]["diagnostic"]
+    if digest(folder / "input.toml") != item["sha256"]:
+        raise ValueError("探针二原始输入摘要不符")
+    return dict(schedule, orders=[["diagnostic"]], entry_arm="diagnostic", retry_trial=failed["directory"])
+
+
+def prepare_wait_probe_retry(out, parent):
+    schedule = wait_probe_retry_schedule(parent)
+    out.mkdir(parents=True, exist_ok=False)
+    for arm, item in schedule["inputs"].items():
+        source = parent / "inputs" / item["file"]
+        if digest(source) != item["sha256"]:
+            raise ValueError(f"{arm} 原始冻结输入摘要不符")
+        shutil.copyfile(source, out / item["file"])
+        shutil.copyfile(parent / "inputs" / f"preview-{arm}.json", out / f"preview-{arm}.json")
+    save(out / "schedule.json", schedule)
+    return schedule
+
+
 def score(folder, code, maximum, artifacts):
     """对照父子进程退出码、冻结评分和独立核账，保留部分或失败的逐场回执。"""
     result = {"batch_exit": code, "worker_exit": None, "invalid": [], "correctness": None,
@@ -165,9 +208,13 @@ def run_pairs(out, schedule, *, check_collector=None):
         standalone = arm in ENTRY_ORDER[0]
         expected = [[arm]] if standalone else [list(ENTRY_ORDER[0])]
         if schedule["experiment"] == "012-3":
-            if arm is not None or check_collector is None:
-                raise ValueError("012-3 需要整组运行并核对采集回执")
-            expected = [list(WAIT_ORDER[0])]
+            retry = schedule.get("retry_trial")
+            if check_collector is None or (arm is not None and (arm != "diagnostic" or not retry)):
+                raise ValueError("012-3 需要核对采集回执，仅允许补跑少发的探针二")
+            if arm is None:
+                expected = [list(WAIT_ORDER[0])]
+            elif retry != "pair-01-attempt-1/trial-3-diagnostic-pool-40":
+                raise ValueError("012-3 补跑目标须为原组第三轮")
         if [list(order) for order in orders] != expected or budget != 0 or (arm and arm not in ENTRY_ORDER[0]):
             raise ValueError("入口诊断每次只允许一对或显式指定的一轮，均不自动重试")
     progress = {"completed_pairs": 0, "replacements": 0, "attempts": [], "status": "ready", "stop_reason": None}

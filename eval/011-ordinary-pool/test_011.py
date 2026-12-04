@@ -148,6 +148,38 @@ class PairScheduleTest(unittest.TestCase):
             self.assertIs(trial["correctness"], False)
             self.assertIn("driver", trial["invalid"])
 
+    def test_version_acceptance_uses_frozen_summary_without_recomputing_cases(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            report = folder / "report"
+            worker = report / "attempt-1"
+            work = worker / "report/repeated-burst"
+            runner.save(folder / "exit.status", 0)
+            runner.save(worker / "exit.status", 0)
+            runner.save(report / "batch-summary.json", {
+                "stop_reason": None, "status": "completed",
+                "attempts": [{"directory": "attempt-1", "template": "repeated-burst", "invalid": [],
+                              "failures": [], "exit_status": 0, "frozen_input_error": None,
+                              "business_passed": True, "scenario_match": True}],
+            })
+            runner.save(work.parent / "environment.json", {
+                "arguments": {"jar": "/build/a.jar", "agent": "/build/agent.jar"},
+                "jar_sha256": "application", "agent_sha256": "agent",
+            })
+            runner.save(work / "steady-summary.json", {
+                "drain_confirmed_upper_s": 0.1, "generator_omissions": {},
+                "invalid": [], "scenario_match": True, "business_passed": True,
+            })
+            artifacts = {"/build/a.jar": "application", "/build/agent.jar": "agent"}
+            with patch.object(runner, "audit", return_value=({"passed": True},)), \
+                    patch.object(runner, "verify_runtime", return_value={}), \
+                    patch.object(runner, "trial_metrics") as metrics:
+                trial = runner.score(folder, 0, 40, artifacts, version_jar="/build/a.jar")
+                metrics.assert_not_called()
+            self.assertEqual([], trial["invalid"])
+            self.assertTrue(trial["correctness"])
+            self.assertEqual(0.1, trial["drain_seconds"])
+
 
 def sample(second, active, pending, queued, full_ns=0):
     pools = {name: {"active": value, "idle": idle, "pending": waiting, "acquireCount": second * 10,

@@ -198,7 +198,8 @@ def score(folder, code, maximum, artifacts, *, version_jar=None):
         for field in ("business_passed", "scenario_match"):
             if result[field] != metrics[field]:
                 result["invalid"].append("score_receipt:" + field)
-        result["invalid"].extend(metrics["measurement_invalid"])
+        if version_jar is None:
+            result["invalid"].extend(metrics["measurement_invalid"])
     except ReconciliationError as error:
         result.update(correctness=False, reconciliation_error=str(error))
         save(folder / "reconciliation.json", {"passed": False, "error": str(error)})

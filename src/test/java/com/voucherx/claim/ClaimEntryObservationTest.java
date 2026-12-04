@@ -45,7 +45,7 @@ final class ClaimEntryObservationTest {
     }
 
     /**
-     * 以同一账号执行两个采样请求和一个未采样请求，检查凭据排位、读连接边界和提交归属。
+     * 以同一账号执行两个采样请求和一个未采样请求，检查索引候选数、身份、读连接边界和提交归属。
      * @throws Exception 内存过滤器、事务代理或测试夹具初始化失败
      */
     @Test
@@ -101,7 +101,8 @@ final class ClaimEntryObservationTest {
                         Object probe = request.getAttribute(ClaimEntryProbe.class.getName());
                         assertEquals(sampled, probe != null);
                         if (sampled) {
-                            assertEquals(3, ReflectionTestUtils.getField(probe, "comparisons"));
+                            assertEquals(1, ReflectionTestUtils.getField(probe, "comparisons"));
+                            assertEquals(2L, ReflectionTestUtils.getField(probe, "authenticatedUser"));
                             assertNotNull(ReflectionTestUtils.getField(probe, "firstJdbc"));
                             assertTrue((long) ReflectionTestUtils.getField(probe, "readLease") > 0);
                         }

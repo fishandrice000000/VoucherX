@@ -28,7 +28,7 @@
 | [evidence_011.py](evidence_011.py) | 按档核验输入、逐笔对账、复算三峰主指标并核对冻结评分 |
 | [probes.py](probes.py) | 按阶段统计两个池、分业务取连接、消费满载和排队、慢 JDBC 提交与逐笔终态的时间重叠 |
 | [test_011.py](test_011.py) | 用合成回执验证轮序、停止条件、计数分母和阶段边界 |
-| [entry_review.py](entry_review.py) | 逐笔复核 011-2 的同峰对照、线程计数、物理会话、MySQL 提交与校时界限 |
+| [entry_review.py](entry_review.py) | 逐笔复核同峰对照、线程计数、物理会话及提交时钟。历史扫描按凭据排位核对，索引查找按命中账号核对 |
 | [test_entry_review.py](test_entry_review.py) | 用合成线程快照、JDBC、数据库时钟和 trace 检查归因与缺证分支 |
 
 ## 设施验证

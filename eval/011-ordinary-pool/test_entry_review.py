@@ -69,6 +69,10 @@ class EntryReviewTest(unittest.TestCase):
         probe["compared"] = "3"
         self.assertEqual("credential_position_mismatch", review.pre_detail(r, [], "missing_file")["status"])
         probe["compared"] = "2"
+        probe.update(auth_lookup="indexed", auth_user="1", compared="1")
+        self.assertEqual("indexed", review.pre_detail(r, [], "parsed")["auth_lookup"])
+        probe["auth_user"] = "8"
+        self.assertEqual("credential_identity_mismatch", review.pre_detail(r, [], "parsed")["status"])
         probe["entry_span"] = "sibling"
         self.assertEqual("identity_mismatch", review.pre_detail(r, [], "parsed")["status"])
 

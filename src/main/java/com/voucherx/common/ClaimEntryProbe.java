@@ -17,7 +17,7 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.context.Scope;
 
-/** 评测时为采样抢券记录同一请求线程在过滤器、凭据扫描和第一次读连接上的计时。 */
+/** 评测时为采样抢券记录同一请求线程在过滤器、凭据查找和第一次读连接上的计时。 */
 public final class ClaimEntryProbe {
     /** 仅在本次同步 HTTP 调用的 OTel 上下文中传递采样记录。 */
     private static final ContextKey<ClaimEntryProbe> KEY = ContextKey.named("voucherx.claim-entry");
@@ -33,12 +33,14 @@ public final class ClaimEntryProbe {
     private final Thread owner = Thread.currentThread();
     /** 过滤器刚记录到达时刻后的首次计数。 */
     private final Tick filter = Tick.read();
-    /** 凭据循环前的读数。 */
-    private Tick scanStart;
-    /** 凭据循环完成后的读数。 */
-    private Tick scanEnd;
-    /** 实际逐项比较次数。 */
+    /** 查找令牌索引前的读数。 */
+    private Tick lookupStart;
+    /** 完成索引查询和候选核对后的读数。 */
+    private Tick lookupEnd;
+    /** 实际执行的候选令牌字节核对次数。 */
     private int comparisons;
+    /** 候选核对通过后读取的用户编号，未绑定用户时为空。 */
+    private Long authenticatedUser;
     /** 本次业务线程调用抢券服务时携带的申请号。 */
     private UUID request;
     /** 第一次业务借连接前的读数。 */
@@ -93,18 +95,20 @@ public final class ClaimEntryProbe {
         return entry != null && entry.owner == Thread.currentThread() ? entry : null;
     }
 
-    /** 在已解析 Bearer 凭据、即将比较第一项时读取计数。 */
-    public void startScan() {
-        scanStart = Tick.read();
+    /** 在收到 Bearer 令牌、即将编码并查索引时读取计数。 */
+    public void startLookup() {
+        lookupStart = Tick.read();
     }
 
     /**
-     * 结束凭据扫描并保存实际比对次数。
-     * @param compared 已比较的凭据项数，命中时就是从一开始的排位
+     * 记录索引查找与字节核对的结束边界，保存本次用于核对的候选数和身份。
+     * @param compared 是否对索引返回的候选执行了字节核对
+     * @param userId 核对成功的用户编号，未命中或商家时为空
      */
-    public void endScan(int compared) {
-        scanEnd = Tick.read();
-        comparisons = compared;
+    public void endLookup(boolean compared, Long userId) {
+        lookupEnd = Tick.read();
+        comparisons = compared ? 1 : 0;
+        authenticatedUser = userId;
     }
 
     /**
@@ -171,7 +175,8 @@ public final class ClaimEntryProbe {
                 .addKeyValue("arrived_at", arrived).addKeyValue("tid", nativeThreadId())
                 .addKeyValue("clock_at", utc).addKeyValue("clock_before_ns", beforeClock)
                 .addKeyValue("clock_after_ns", afterClock)
-                .addKeyValue("filter", filter).addKeyValue("scan_start", scanStart).addKeyValue("scan_end", scanEnd)
+                .addKeyValue("filter", filter).addKeyValue("scan_start", lookupStart).addKeyValue("scan_end", lookupEnd)
+                .addKeyValue("auth_lookup", "indexed").addKeyValue("auth_user", authenticatedUser)
                 .addKeyValue("compared", comparisons).addKeyValue("borrow_start", borrowStart)
                 .addKeyValue("borrow_end", borrowEnd).addKeyValue("requested_ns", requested)
                 .addKeyValue("acquired_ns", acquired).addKeyValue("read_lease", readLease)

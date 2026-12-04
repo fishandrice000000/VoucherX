@@ -172,8 +172,15 @@ def pre_detail(r, pauses, pause_status):
         return {"status": "incomplete_trace", "line": p["line"]}
     if (p["entry_trace"], p["entry_span"], epoch(p["arrived_at"])) != (r["trace"], r["entry_span"], r["arrived_ns"]):
         return {"status": "identity_mismatch"}
-    if int(p["compared"]) != r["user"] + 1:
-        return {"status": "credential_position_mismatch", "line": p["line"]}
+    lookup = p.get("auth_lookup", "scan")
+    if lookup == "scan":
+        if int(p["compared"]) != r["user"] + 1:
+            return {"status": "credential_position_mismatch", "line": p["line"]}
+    elif lookup == "indexed":
+        if p.get("compared") != "1" or p.get("auth_user") != str(r["user"]):
+            return {"status": "credential_identity_mismatch", "line": p["line"]}
+    else:
+        return {"status": "unknown_credential_lookup", "line": p["line"]}
     if int(p["read_lease"]) <= 0:
         return {"status": "missing_first_read", "line": p["line"]}
     try:
@@ -206,7 +213,7 @@ def pre_detail(r, pauses, pause_status):
     if pause_status in ("parsed", "no_safepoint_rows"):
         pause_upper = min(hi - lo, sum(max(0, min(b-a, min(hi, b+MS) - max(lo, a-MS))) for a,b in pauses)) / MS
     return dict(status="measured" if compatible else "clock_mismatch", line=p["line"], native_tid=int(p["tid"]),
-                compared=int(p["compared"]), read_lease=int(p["read_lease"]), method=p["first_method"],
+                auth_lookup=lookup, compared=int(p["compared"]), read_lease=int(p["read_lease"]), method=p["first_method"],
                 first_span=r["first_span"], first_operation=r["first_operation"], first_ms=r["first_ms"],
                 filter_to_jdbc=whole, parts=parts, borrow_ms=(acquired-requested)/MS,
                 filter_to_first_tick_ms=[v/MS for v in leading], jdbc_hook_to_span_ms=[v/MS for v in after],

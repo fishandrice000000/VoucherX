@@ -2,7 +2,11 @@ package com.voucherx.identity;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -30,19 +34,28 @@ final class PublicationAuthentication implements HandlerInterceptor {
     /** Authorization 请求头中的 Bearer 方案前缀。 */
     private static final String BEARER = "Bearer ";
 
-    /** 当前环境允许使用的服务端凭据列表。 */
-    private final List<Credential> credentials;
+    /** 从当前环境已启用的凭据建立的只读索引，键为令牌 UTF-8 字节的 SHA-256 摘要。 */
+    private final Map<String, Credential> byDigest;
     /** 记录受保护入口查找凭据的用时。 */
     private final Timer tokenLookup;
 
     /**
-     * 保存当前环境允许认证的凭据。列表为空时发布入口会要求有效认证。
+     * 启动时为当前环境启用的令牌各计算一次摘要并绑定身份，随后由所有请求共享只读索引。
      *
      * @param credentials 开发或测试环境中启用的令牌和角色绑定
      * @param tokenLookup 记录身份查找成功和失败的用时
+     * @throws IllegalArgumentException 两条凭据的令牌摘要相同
      */
     PublicationAuthentication(List<Credential> credentials, Timer tokenLookup) {
-        this.credentials = credentials;
+        var index = HashMap.<String, Credential>newHashMap(credentials.size());
+        MessageDigest digest = sha256();
+        for (Credential credential : credentials) {
+            byte[] token = credential.token().getBytes(StandardCharsets.UTF_8);
+            if (index.putIfAbsent(digestKey(digest, token), credential) != null) {
+                throw new IllegalArgumentException("开发凭据的令牌摘要必须唯一");
+            }
+        }
+        this.byDigest = Map.copyOf(index);
         this.tokenLookup = tokenLookup;
     }
 
@@ -80,7 +93,7 @@ final class PublicationAuthentication implements HandlerInterceptor {
     }
 
     /**
-     * 将 Authorization 中的令牌与当前环境已启用的凭据逐一核对。
+     * 按令牌摘要定位候选凭据，再核对原始字节并返回服务端绑定的身份。
      *
      * @param authorization 当前请求的 Authorization 头，可为空
      * @param entry 已采样抢券的计时记录，其他入口为空
@@ -89,24 +102,43 @@ final class PublicationAuthentication implements HandlerInterceptor {
      */
     private Credential authenticate(String authorization, ClaimEntryProbe entry) {
         if (authorization != null && authorization.regionMatches(true, 0, BEARER, 0, BEARER.length())) {
-            byte[] supplied = authorization.substring(BEARER.length()).getBytes(StandardCharsets.UTF_8);
-            var items = credentials.listIterator();
             if (entry != null) {
-                entry.startScan();
+                entry.startLookup();
             }
-            try {
-                while (items.hasNext()) {
-                    Credential credential = items.next();
-                    if (MessageDigest.isEqual(credential.token().getBytes(StandardCharsets.UTF_8), supplied)) {
-                        return credential;
-                    }
-                }
-            } finally {
-                if (entry != null) {
-                    entry.endScan(items.nextIndex());
-                }
+            byte[] supplied = authorization.substring(BEARER.length()).getBytes(StandardCharsets.UTF_8);
+            Credential candidate = byDigest.get(digestKey(sha256(), supplied));
+            boolean matches = candidate != null
+                    && MessageDigest.isEqual(candidate.token().getBytes(StandardCharsets.UTF_8), supplied);
+            if (entry != null) {
+                entry.endLookup(candidate != null, matches ? candidate.userId() : null);
+            }
+            if (matches) {
+                return candidate;
             }
         }
         throw new ApiProblemException(HttpStatus.UNAUTHORIZED, ApiProblem.Code.UNAUTHENTICATED);
+    }
+
+    /**
+     * 创建本次索引构建或请求专用的摘要计算器。
+     * @return 使用 SHA-256 的独立计算器
+     * @throws IllegalStateException 当前 Java 运行时缺少 SHA-256 实现
+     */
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException missing) {
+            throw new IllegalStateException("当前 Java 运行时缺少 SHA-256", missing);
+        }
+    }
+
+    /**
+     * 将令牌转换成启动建表和请求查表共用的固定长度键。
+     * @param digest 当前调用方独占的摘要计算器，每次 digest 后可重新使用
+     * @param token 本次令牌的 UTF-8 字节
+     * @return 摘要的十六进制字符串
+     */
+    private static String digestKey(MessageDigest digest, byte[] token) {
+        return HexFormat.of().formatHex(digest.digest(token));
     }
 }

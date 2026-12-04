@@ -33,7 +33,7 @@ collector_cpus = "10-11"
 
 [environment.jvm]
 heap_initial_mib = 256
-heap_max_mib = 512
+heap_max_mib = 768
 active_processors = 4
 
 [environment.redis]

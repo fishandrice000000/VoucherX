@@ -19,7 +19,7 @@
 | [010](010-stock-buckets/README.md) | 热门抢券活动 32、64、128、192 桶 | 已结项，单个热门活动[选定 128 桶](010-stock-buckets/README.md#最终选型)，消费并发 18。相对 64 桶，[三号场景五对](010-stock-buckets/analysis.md)的高峰发券 P99 降幅中位数为 8.18%，[一号场景三轮](010-stock-buckets/010-5.md#一号场景结果分析)的稳态 P99 均值降低 2.77%。其余两档见 [192 桶](010-stock-buckets/010-3.md)和 [32 桶](010-stock-buckets/010-4.md)。 |
 | [011](011-ordinary-pool/README.md) | 抢券入口两段延迟定位 | [011-2](011-ordinary-pool/011-2.md) 已完成一对有效试次。原 011-1 上限配对归入 012-1 |
 | [012](012-claim-entry-latency/README.md) | 三峰抢券 HTTP 入口尾延迟根因 | [012-1](012-claim-entry-latency/012-1.md) 收录普通池 32 / 40 的三对六场。[012-2 逐笔分析](012-claim-entry-latency/012-2-analysis.md) 量出服务线程调度、普通池借用、MySQL INSERT 与组提交、提交返回后确认的差额。[012-3 逐笔分析](012-claim-entry-latency/012-3-analysis.md) 定位到 HTTP 线程就绪排队、普通池与统计锁等待，以及相邻 MySQL 提交组之间的锁等待和唤醒。[012-4 版本对照分析](012-claim-entry-latency/012-4-analysis.md) 核实了连接统计锁等待、鉴权索引收益和改动后仍可见的 MySQL 提交等待 |
-| [013](013-admission-rate/README.md) | 固定限速与发券积压 | 013-1 已准备固定补充速率 175、205、245/s 的长峰标定设施，待实测 |
+| [013](013-admission-rate/README.md) | 固定限速与发券积压 | [013-1](013-admission-rate/013-1.md) 九轮计量有效，175、205 档各通过 3/3，245 档通过 2/3 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

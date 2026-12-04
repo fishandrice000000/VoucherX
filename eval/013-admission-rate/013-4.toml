@@ -64,7 +64,7 @@ bsp_schedule_delay_ms = 200
 
 [app]
 "voucherx.claim.redis.token-capacity" = 100
-"voucherx.claim.redis.tokens-per-second" = 275
+"voucherx.claim.redis.tokens-per-second" = 250
 "voucherx.claim.admission.protection-limit" = 500
 "voucherx.claim.admission.resume-limit" = 60
 "voucherx.claim.admission.warning-limit" = 120
@@ -110,19 +110,20 @@ drain_seconds_max = 10
 [batch]
 strategy = "sequence"
 repeat = 1
+sequence = ["fixed-250", "aimd-250", "aimd-250", "fixed-250", "fixed-250", "aimd-250"]
 cooldown_seconds = 60
 retry_invalid_per_round = 0
 retry_invalid_total = 0
 
 [[rounds]]
-name = "fixed-275"
+name = "fixed-250"
 
 [rounds.app]
 "voucherx.claim.admission.adaptive" = false
 
 [rounds.scenario]
-description = "固定与 AIMD 配对摸底，发券消费在高峰中段限速后恢复"
-minimum_valid_trials = 1
+description = "固定与 AIMD 三对对照，发券消费在高峰中段限速后恢复"
+minimum_valid_trials = 3
 frozen = false
 require_overload = false
 
@@ -159,14 +160,14 @@ claim_rate = 100
 redemption_rate = 10
 
 [[rounds]]
-name = "aimd-275"
+name = "aimd-250"
 
 [rounds.app]
 "voucherx.claim.admission.adaptive" = true
 
 [rounds.scenario]
-description = "固定与 AIMD 配对摸底，发券消费在高峰中段限速后恢复"
-minimum_valid_trials = 1
+description = "固定与 AIMD 三对对照，发券消费在高峰中段限速后恢复"
+minimum_valid_trials = 3
 frozen = false
 require_overload = false
 

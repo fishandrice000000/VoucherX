@@ -1,0 +1,128 @@
+version = 1
+mode = "capacity"
+
+[load]
+kind = "mixed"
+claim_rate = 100
+redemption_rate = 10
+concurrency = 128
+request_timeout_seconds = 4
+drain_timeout_seconds = 30
+seed = 20261129
+replay_share = 0.0
+
+[fixtures]
+activity_count = 1
+buckets = 128
+quantity_per_activity = 100000
+user_distribution = "round-robin"
+claim_users = 70000
+max_users = 75100
+
+[measurement]
+warmup_seconds = 90
+warmup_low_rate_seconds = 45
+warmup_claim_rate_ratio = 0.5
+pending_window_seconds = 30
+segment_seconds = 30
+
+[environment.cpu]
+service_cpus = "4-7"
+driver_cpus = "8-9"
+collector_cpus = "10-11"
+
+[environment.jvm]
+heap_initial_mib = 256
+heap_max_mib = 512
+active_processors = 4
+
+[environment.redis]
+appendonly = false
+appendfsync = "everysec"
+rdb_save = []
+
+[environment.rocketmq]
+read_queues = 8
+write_queues = 8
+
+[environment.mysql]
+events_statements_history_long_size = 30000
+events_waits_history_long_size = 50000
+
+[environment.otel]
+enabled = true
+agent = "/home/fishandrice/voucherx-runner/state/opentelemetry-javaagent-2.28.1.jar"
+service_name = "voucherx-013"
+sampler = "parentbased_traceidratio"
+sampler_arg = 0.05
+traces_exporter = "otlp"
+metrics_exporter = "none"
+logs_exporter = "none"
+protocol = "http/protobuf"
+endpoint = "http://127.0.0.1:14318"
+bsp_schedule_delay_ms = 200
+
+[app]
+"voucherx.claim.redis.token-capacity" = 100
+"voucherx.claim.redis.tokens-per-second" = 275
+"voucherx.claim.admission.adaptive" = false
+"voucherx.claim.admission.protection-limit" = 500
+"voucherx.claim.admission.resume-limit" = 300
+"voucherx.claim.delivery.consumer-concurrency" = 18
+"spring.datasource.hikari.minimum-idle" = 32
+"spring.datasource.hikari.maximum-pool-size" = 40
+"voucherx.redemption.database.minimum-idle" = 0
+"voucherx.redemption.database.maximum-pool-size" = 4
+"voucherx.redemption.database.shared" = false
+
+[observation]
+sample_interval_ms = 1000
+application_interval_ms = 250
+lock_interval_ms = 1000
+broker_interval_ms = 1000
+driver_gc_disabled = true
+verify_trial_inputs = true
+
+[observation.probes]
+grant = true
+pool_leases = true
+jvm_pauses = true
+
+[thresholds]
+relative_tolerance = 0
+throughput_ratio_min = 0
+entry_p99_ms_max = 150
+terminal_p99_ms_max = 500
+redemption_success_min = 0.99
+redemption_p99_ms_max = 150
+drain_seconds_max = 10
+
+[batch]
+strategy = "sequence"
+repeat = 1
+retry_invalid_per_round = 0
+retry_invalid_total = 0
+
+[[rounds]]
+name = "fixed-275"
+
+[rounds.scenario]
+description = "275/s 单次摸底，降流恢复用主库申请和逐笔终态复核"
+minimum_valid_trials = 1
+frozen = false
+require_overload = false
+
+[[rounds.stages]]
+name = "pressure"
+role = "burst"
+seconds = 180
+claim_rate = 300
+redemption_rate = 10
+grant_rate_min = 0
+
+[[rounds.stages]]
+name = "recovery"
+role = "recovery"
+seconds = 60
+claim_rate = 100
+redemption_rate = 10

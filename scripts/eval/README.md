@@ -22,6 +22,8 @@
 | [012-2 抢券入口根因诊断](../../eval/012-claim-entry-latency/012-2.md) | 三峰窗口、独立 MySQL 采集进程、同会话 INSERT 和内核唤醒链的离线复核 |
 | [012-3 等待原因诊断](../../eval/012-claim-entry-latency/012-3.md) | `wait_causes` 配合独立采集器，在两轮探针记录 JFR 和 MySQL 提交组，每轮与同一参照比较 |
 
+[013-1 固定速率标定](../../eval/013-admission-rate/README.md)使用 `fixed_rate_steps` 逐档收齐有效轮，在显式标记的 180 秒长峰计算六窗积压和净增量，档内失败时停止升档。配置预览、回执字段和归档复算见该实验目录。离线回归用例见[固定速率评分与停档测试](test_fixed_rate.py)。
+
 下面保留原有 SPEC 06 场景和不含 `[measurement]` 的容量配置说明。新稳态实验的完整操作以[使用说明](usage.md)为准。
 
 新容量场景使用 `[[rounds]]` 的名称作为 ID，可通过 `--list-scenarios` 查看、可重复的 `--scenario ID` 选择组合，或用 `--all-scenarios` 选择全部。选择保留 `batch.repeat`、静置和无效处理预算。`[[rounds.stages]]` 声明稳态、峰值及恢复阶段，按阶段与活动记录结果；候选未冻结或恢复参考未确定时，不标记正式基线达标。007 当前默认仅选择四个新候选、每场景一次探索，正式五轮确认尚未执行。

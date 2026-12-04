@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from config import configure, round_archive
+from config import RATE, configure, round_archive
 from evidence import write_json
 
 
@@ -60,8 +60,11 @@ def describe_plan(options):
         rounds[name] = archive
     batch = dict(options.batch)
     sequence = batch.get("sequence") or list(options.rounds)
-    if batch.get("strategy", "sequence") == "sequence":
-        sequence = sequence * batch.get("repeat", 1)
+    if batch.get("strategy") != "cpu_band":
+        if batch.get("strategy") == "fixed_rate_steps":
+            sequence = [name for name in sequence for _ in range(batch["repeat"])]
+        else:
+            sequence = sequence * batch.get("repeat", 1)
         seconds = sum(options.rounds[name].options.seconds for name in sequence)
         seconds += max(0, len(sequence) - 1) * batch["cooldown_seconds"]
     else:
@@ -71,6 +74,8 @@ def describe_plan(options):
         "mode": "steady_capacity", "config": str(options.config), "batch": batch,
         "selected_scenarios": getattr(options, "selected_scenarios", None),
         "sequence": sequence, "minimum_load_and_cooldown_seconds": seconds,
+        **({"sequence_condition": "前档全过且实际受理随升档增加时才继续；时长按全档完成估算"}
+           if batch.get("strategy") == "fixed_rate_steps" else {}),
         "rounds": rounds, "cpu": options.cpu.requested if options.cpu else None,
         "jar": str(options.jar), "agent": str(options.agent) if options.agent else None,
         "note": "预估仅含请求窗口和轮间静置；服务准备、排空、回收和重试另计",
@@ -80,6 +85,27 @@ def describe_plan(options):
 def validate_batch_plan(options):
     """预览和正式执行共用补档预算检查，资源创建前验证所有可能的请求规模。"""
     settings = options.batch
+    if settings.get("strategy") == "fixed_rate_steps":
+        previous_rate, reference = 0, None
+        for name in settings["sequence"]:
+            trial = options.rounds[name]
+            plan = deepcopy(round_archive(trial))
+            stages = [s for s in plan.get("stages", []) if s.get("fixed_rate_calibration")]
+            rate = trial.options.rate
+            if (rate <= previous_rate or len(stages) != 1 or stages[0]["claim_rate"] <= rate
+                    or trial.options.effective_app["voucherx.claim.admission.adaptive"]
+                    or plan["scenario"]["minimum_valid_trials"] != settings["repeat"]):
+                raise ValueError(f"{name} 须逐档提高固定速率，长峰输入须超过令牌速率，轮数须一致")
+            floor = stages[0].pop("grant_rate_min", None)
+            expected = rate * trial.options.steady_thresholds["throughput_ratio_min"]
+            if floor is None or not math.isclose(floor, expected):
+                raise ValueError(f"{name} 吞吐门槛须以本档令牌速率为参照")
+            for section in ("app_overrides", "effective_app"):
+                plan[section].pop(RATE, None)
+            plan["scenario"].pop("description", None)
+            if reference is not None and plan != reference:
+                raise ValueError(f"{name} 与首档的工作负载、参数或采集条件不一致")
+            previous_rate, reference = rate, plan
     if settings.get("strategy") == "cpu_band":
         rates = set(range(settings["min_rate"], settings["max_rate"] + 1, 5))
         rates.update(settings["initial_rates"])
@@ -369,6 +395,26 @@ class Batch:
             if observed_plan is not None else None,
             "frozen_input_error": frozen_error,
         }
+        if phase == "calibrate":
+            peaks = [s for s in result.get("stage_results", []) if "fixed_rate" in s]
+            if len(peaks) == 1:
+                peak = peaks[0]
+                row["fixed_rate"] = peak["fixed_rate"]
+                row["pressure"] = {key: peak[key] for key in (
+                    "sent", "accepted_cohort", "overload_rejections", "grant_tps", "current_cohort_grant_tps",
+                    "carry_in_grants", "entry_p99_ms", "accepted_entry_p99_ms", "rejection_p99_ms",
+                    "terminal_p99_ms", "redemption_p99_ms", "redemption_success", "pending_peak",
+                    "oldest_pending_peak_s")}
+                sent = peak["sent"].get("claim", 0)
+                row["pressure"]["overload_share"] = peak["overload_rejections"] / sent if sent else None
+                row["recovery"] = [{k: s["recovery"].get(k) for k in (
+                    "confirmed", "reason", "started_after_drop_seconds", "confirmed_after_drop_seconds")}
+                    for s in result["stage_results"] if s["role"] == "recovery"]
+                row["drain_seconds"] = result.get("drain_confirmed_upper_s")
+                row["reconciliation"] = result["reconciliation"]
+            else:
+                row["invalid"].append("missing_fixed_rate_report")
+                row["business_passed"] = False
         metadata = getattr(trial.options, "scenario", None)
         if metadata:
             if getattr(trial.options, "stages", None):
@@ -383,7 +429,7 @@ class Batch:
         self.attempts.append(row)
         with (self.options.out / "attempts.jsonl").open("a") as journal:
             journal.write(json.dumps(row, ensure_ascii=False) + "\n")
-        self.consecutive_invalid = self.consecutive_invalid + 1 if invalid else 0
+        self.consecutive_invalid = self.consecutive_invalid + 1 if row["invalid"] else 0
         self.save()
         print(f"结束试次 {ordinal}：exit={code} CPU={cpu} invalid={row['invalid']} failures={row['failures']}", flush=True)
         return row
@@ -397,12 +443,19 @@ class Batch:
             if set(row["failures"]) & CORRECTNESS:
                 self.stopped = "business_correctness"
                 return None
+            if self.settings.get("strategy") == "fixed_rate_steps" and (
+                    {"drained_with_evidence", "missing_fixed_rate_report"} & set(row["invalid"])):
+                self.stopped = "missing_drain_or_calibration_evidence"
+                return None
             if not row["invalid"]:
                 return row
             if self.consecutive_invalid >= self.settings["stop_after_consecutive_invalid"]:
                 self.stopped = "consecutive_invalid"
                 return None
-            if retry >= retries or self.retry_count >= self.settings["retry_invalid_total"]:
+            step_exhausted = ("retry_invalid_per_step" in self.settings and
+                              sum(r["retry"] > 0 for r in self.attempts if r["template"] == template)
+                              >= self.settings["retry_invalid_per_step"])
+            if retry >= retries or self.retry_count >= self.settings["retry_invalid_total"] or step_exhausted:
                 self.stopped = "invalid_retry_budget"
                 return None
             if set(row["invalid"]) & {"missing_steady_report", "worker_exit", "cpu_missing", "logical_plan_mismatch",
@@ -451,6 +504,38 @@ class Batch:
             if self.slot("confirm", settings["confirm_round"], rate) is None:
                 return
 
+    def calibrate_rates(self):
+        """收齐每档有效轮再比较，正确性和排空缺证由 slot 即时停止。"""
+        previous = None
+        for name in self.settings["sequence"]:
+            members = []
+            for _ in range(self.settings["repeat"]):
+                row = self.slot("calibrate", name)
+                if row is None:
+                    return
+                members.append(row)
+            accepted = [r["fixed_rate"]["accepted_per_second"] for r in members]
+            grants = [r["pressure"]["grant_tps"] for r in members]
+            median = statistics.median(accepted)
+            reasons = {}
+            for row in members:
+                for reason in row["failures"]:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            self.decisions.append({
+                "kind": "fixed_rate_step", "template": name, "valid": len(members),
+                "passed": sum(r["business_passed"] and r["scenario_match"] is True for r in members),
+                "failure_counts": reasons, "accepted_tps_median": median, "accepted_tps_range": [min(accepted), max(accepted)],
+                "grant_tps_median": statistics.median(grants), "grant_tps_range": [min(grants), max(grants)],
+            })
+            if any(not r["business_passed"] or r["scenario_match"] is not True for r in members):
+                self.stopped = "fixed_rate_step_failed"
+                return
+            if previous is not None and median <= previous:
+                self.stopped = "accepted_rate_did_not_increase"
+                return
+            previous = median
+            self.save()
+
     def run(self):
         validate_batch_plan(self.options)
         self.options.out.mkdir(parents=True, exist_ok=False)
@@ -460,6 +545,8 @@ class Batch:
         try:
             if self.settings.get("strategy", "fixed") == "cpu_band":
                 self.explore()
+            elif self.settings["strategy"] == "fixed_rate_steps":
+                self.calibrate_rates()
             else:
                 sequence = (self.settings.get("sequence") or list(self.options.rounds)) * self.settings.get("repeat", 1)
                 for template in sequence:

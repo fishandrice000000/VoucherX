@@ -12,7 +12,7 @@ SCENARIO = {
 }
 STAGE_FIELDS = {
     "name", "role", "seconds", "claim_rate", "redemption_rate", "activity_rates",
-    "grant_rate_min", "recovery_start_seconds", "recovery_stable_seconds",
+    "grant_rate_min", "recovery_start_seconds", "recovery_stable_seconds", "fixed_rate_calibration",
 }
 STAGE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
 
@@ -66,6 +66,13 @@ def stage_settings(value, fixtures, kind, source):
             raise ValueError(f"{label}.role 须为 steady、burst 或 recovery")
         if not positive_integer(stage.get("seconds")):
             raise ValueError(f"{label}.seconds 须为正整数")
+        if "fixed_rate_calibration" in stage:
+            if type(stage["fixed_rate_calibration"]) is not bool:
+                raise ValueError(f"{label}.fixed_rate_calibration 须为布尔值")
+            if stage["fixed_rate_calibration"] and (stage["role"] != "burst" or stage["seconds"] != 180):
+                raise ValueError(f"{label} 的固定速率标定需要 180 秒 burst")
+            if stage["fixed_rate_calibration"] and fixtures["activity_count"] != 1:
+                raise ValueError(f"{label} 的固定速率标定使用单个抢券活动对账")
         for key in ("claim_rate", "redemption_rate"):
             rate = stage.get(key)
             if type(rate) is not int or not 0 <= rate <= 2**31 - 1:

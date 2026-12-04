@@ -190,12 +190,13 @@ CPU 目标可省略，此时只记录资源数据。声明后必须同时给出 
 
 | `batch` 键 | 默认值 | 含义与约束 |
 | --- | --- | --- |
-| `strategy` | `sequence` | `sequence` 按明确顺序执行；`cpu_band` 按 CPU 目标筛查并确认 |
+| `strategy` | `sequence` | `sequence` 按声明顺序运行，`cpu_band` 按 CPU 目标筛查，`fixed_rate_steps` 按令牌速率从低到高逐档标定 |
 | `sequence` | 所有模板的声明顺序 | 已声明模板名组成的非空数组，可重复引用 |
-| `repeat` | 1 | 完整序列重复次数，正整数，适用于 `sequence` |
+| `repeat` | 1 | 正整数。`sequence` 重复完整序列，`fixed_rate_steps` 在每一档收齐此数量的有效轮 |
 | `cooldown_seconds` | 0 | 每次尝试退出并清理后到下一次启动前的静置秒数，非负数 |
 | `retry_invalid_per_round` | 0 | 一个计划位置允许的无效补测次数，非负整数 |
 | `retry_invalid_total` | 0 | 全批无效补测总上限，非负整数 |
+| `retry_invalid_per_step` | 1 | 仅适用于 `fixed_rate_steps`，限制一档内所有试次合计的无效替补数 |
 | `stop_after_consecutive_invalid` | 2 | 连续无效达到该次数后停止，正整数 |
 
 单档重复可以使用：
@@ -352,6 +353,7 @@ redemption_rate = 10
 | `grant_rate_min` | 未指定 | 本阶段确认发券 TPS 下限，非负有限数且不大于输入抢券速率；峰值参考由实验显式确定 |
 | `recovery_start_seconds` | 10 | 降档后允许找到稳定窗口起点的最晚秒数，非负有限数，仅适用于 `recovery` |
 | `recovery_stable_seconds` | 30 | 连续稳定观察时长，正有限秒数，仅适用于 `recovery` |
+| `fixed_rate_calibration` | false | 对单活动 180 秒 `burst` 启用六窗积压、实际速率、保护暂停和逐笔对账检查。逐档重复、停档条件及样例见 [013-1](../../eval/013-admission-rate/README.md) |
 
 恢复起点上限与连续稳定时长之和不能超过恢复阶段长度。例如 10＋30 配合 60 s 恢复阶段，表示从降档后的 0–10 s 内寻找一个完整连续 30 s 窗口。该窗口用原始请求重算 P99、吞吐，要求所有有效采样的 PENDING 不超过冻结参考且无暂停；缺少参考时 `recovery_confirmed` 为未确认。恢复前段允许明确的抢券拒绝或保护暂停，但核销在整个恢复阶段仍需成功率 ≥99%、P99 ≤150 ms，不采用抢券恢复宽限。
 

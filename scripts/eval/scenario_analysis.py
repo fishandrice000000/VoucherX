@@ -1,5 +1,6 @@
 """从逐笔回执评估分阶段负载，保留跨阶段终态、拒绝归因和恢复证据。"""
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from decimal import Decimal
 from fractions import Fraction
@@ -7,8 +8,9 @@ import json
 import math
 from statistics import mean
 
-from evidence import (accepted_ids, activity_rejections, confirmation_pairs, epoch_seconds,
-                      events, grant_window, percentile, reply_code, unresolved_claims)
+from evidence import (ReconciliationError, accepted_ids, activity_rejections, confirmation_times, epoch_seconds,
+                      events, grant_window, inspect_receipts, pair_confirmation_times, percentile,
+                      reconcile_business, reply_code, unresolved_claims)
 
 
 # 变速场景使用各阶段的业务门槛；正确性、最终排空和所有原计量项继续保留。
@@ -81,10 +83,8 @@ class Evidence:
         self.records = list(events(work / "app.log"))
         self.ids = {row["request_id"] for row in self.responses if row["kind"] == "claim"}
         self.accepted = accepted_ids(self.snapshot, self.ids)
-        self.pairs = confirmation_pairs(self.records, self.accepted)
-        self.terminals = {row["claim_request_id"]: epoch_seconds(row["confirmed_at"])
-                          for row in self.records if row["event"] == "claim_terminal_confirmed"
-                          and row.get("first_completion") == "true"}
+        self.acceptances, self.terminals = confirmation_times(self.records, self.accepted)
+        self.pairs = pair_confirmation_times(self.acceptances, self.terminals, self.accepted)
         self.unknown = unresolved_claims(self.responses)
         self.first_sent = {}
         for row in sorted(self.sent, key=lambda item: item["start_s"]):
@@ -224,6 +224,71 @@ class Evidence:
             "cpu": cpu, "start_lag_p99_ms": dispatch_lag, "checks": checks, "invalid": sorted(set(invalid)),
         }
 
+    def score_fixed_rate(self, stage, row):
+        """按确认时刻统计长峰六窗净流入，允许正常令牌拒绝，同时检查硬保护和实际速率。"""
+        start, end = stage["start_seconds"], stage["end_seconds"]
+        accepts = sorted(self.acceptances.values())
+        terminals = sorted(self.terminals.values())
+        windows, means = [], []
+        samples, _ = coverage(self.admission, start, end, self.interval, observed=True)
+        observed_rates = sorted({p["rate"] for p in samples if type(p.get("rate")) in (float, int)
+                                 and math.isfinite(p["rate"])})
+        if not samples or any(p.get("rate") != self.options.rate for p in samples):
+            row["invalid"].append("fixed_token_rate")
+        for left in range(start, end, 30):
+            # 样本已按完整高峰过滤，内部窗口按取样起点归属，每个有效样本恰好计一次。
+            points, observed = coverage(samples, left, left + 30, self.interval)
+            pending = [p["pending"] for p in points if type(p.get("pending")) in (int, float)
+                       and math.isfinite(p["pending"]) and p["pending"] >= 0]
+            if not observed["valid"] or len(pending) != len(points):
+                row["invalid"].append(f"fixed_window_samples:{left - start}")
+            average = mean(map(Fraction, pending)) if pending else None
+            means.append(average)
+            begin = self.origin + left
+            accepted_count = bisect_left(accepts, begin + 30) - bisect_left(accepts, begin)
+            terminal_count = bisect_left(terminals, begin + 30) - bisect_left(terminals, begin)
+            windows.append({"start_after_burst_s": left - start, "samples": len(points),
+                            "pending_mean": float(average) if average is not None else None,
+                            "accepted": accepted_count, "terminal": terminal_count, "net": accepted_count - terminal_count})
+        limit = Fraction(str(self.thresholds["pending_growth_max"]))
+        growth = means[-1] - means[0] if None not in means else None
+        if row["invalid"] or len(self.pairs["paired_ms"]) != len(self.accepted):
+            trend = "unverified"
+        elif growth <= limit:
+            trend = "within_limit"
+        elif means[3] < means[4] < means[5] and all(w["net"] > 0 for w in windows[3:]):
+            trend = "sustained_growth"
+        else:
+            trend = "growth_over_limit"
+        paused = [p for p in samples if p.get("paused")]
+        last_net = sum(w["net"] for w in windows[3:])
+        accepted = sum(w["accepted"] for w in windows)
+        row["fixed_rate"] = {
+            "configured_rate": self.options.rate, "observed_rates": observed_rates,
+            "windows": windows, "pending_trend": trend,
+            "pending_last_minus_first": float(growth) if growth is not None else None,
+            "last_90s_net": last_net, "last_90s_net_per_second": last_net / 90,
+            "pending_at_start": bisect_left(accepts, self.origin + start) - bisect_left(terminals, self.origin + start),
+            "accepted_in_window": accepted, "accepted_per_second": accepted / stage["seconds"],
+            "paused_samples": len(paused), "first_pause_after_burst_s": paused[0]["at_s"] - start if paused else None,
+        }
+        if paused:
+            cutoff = paused[0]["at_s"]
+            following = next((p for p in samples if p["at_s"] > cutoff and p["paused"] == 0), None)
+            row["fixed_rate"]["first_resume_after_burst_s"] = following["at_s"] - start if following else None
+            if cutoff > start:
+                stop = self.origin + Decimal(str(cutoff))
+                grants = grant_window(self.snapshot, self.ids, self.records, self.origin + start, stop, self.unknown)
+                row["fixed_rate"]["before_first_pause"] = {
+                    "seconds": cutoff - start,
+                    "accepted_per_second": (bisect_left(accepts, stop) - bisect_left(accepts, self.origin + start))
+                                           / (cutoff - start),
+                    "grant_tps": grants["actual_grants_per_second"],
+                }
+        row["checks"].update(pending_growth=None if growth is None else growth <= limit,
+                             hard_protection=not paused, oldest_pending=row["oldest_pending_peak_s"] is not None
+                             and row["oldest_pending_peak_s"] <= self.thresholds["oldest_pending_seconds_max"])
+
     def recovery(self, stage, pending_max):
         """在降档后的时限内寻找开始点，验证一个完整连续窗口的全部恢复条件。"""
         if pending_max is None:
@@ -350,6 +415,8 @@ def evaluate_scenario(work, trial, whole, result, observe):
                        pending_mean_by_segment=segments)
             row["checks"]["pending_growth"] = growth is not None and growth <= options.steady_thresholds.get("pending_growth_max", 2)
         elif stage["role"] == "burst":
+            if stage.get("fixed_rate_calibration"):
+                evidence.score_fixed_rate(stage, row)
             width = min(5, stage["seconds"] / 2)
             begin, end = stage["start_seconds"], stage["end_seconds"]
             head = [p["pending"] for p in evidence.admission if begin <= p["at_s"] < begin + width
@@ -384,6 +451,22 @@ def evaluate_scenario(work, trial, whole, result, observe):
         failures.update(f"stage:{stage['name']}:{key}" for key in row["failures"])
         invalid.update(f"stage:{stage['name']}:{key}" for key in row["invalid"])
         stages.append(row)
+    if any(stage.get("fixed_rate_calibration") for stage in options.stages):
+        plan = read(work / "plan.json")
+        activity, = {r["activity"] for r in plan["rows"] if r["kind"] == "claim"}
+        hot = {k: v for k, v in read(work / "buckets-before.json").items() if k.startswith(f"{activity}/")}
+        rechecks = read(work / "unknown-rechecks.json")
+        try:
+            errors = inspect_receipts([*evidence.responses, *rechecks], evidence.snapshot)
+            if errors:
+                raise ReconciliationError(f"客户端回执与主库不符 {list(errors.items())[:5]}")
+            accepted, used, redeemed = reconcile_business(work, plan, activity, hot, evidence.responses,
+                                                         evidence.snapshot, rechecks=rechecks)
+            result["reconciliation"] = {"passed": True, "accepted": len(accepted), "stock_used": sum(used.values()),
+                                        "redeemed": redeemed}
+        except ReconciliationError as error:
+            result["reconciliation"] = {"passed": False, "reason": str(error)}
+            failures.add("correctness")
     # 整轮原有检查包含预热；追加完整确认配对和所有起发的延迟，不能用阶段切分掩盖缺证。
     if len(evidence.pairs["paired_ms"]) != len(evidence.accepted):
         invalid.add("scenario_confirmation_pairs")

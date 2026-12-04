@@ -493,6 +493,10 @@ def configure(cli, root, document_override=None):
             for stage in stages or []:
                 require(stage["seconds"] * 1000 / observation["sample_interval_ms"] >= 2,
                         f"{name}.{stage['name']} 的阶段窗口与 sample_interval_ms 无法提供至少 2 个 CPU 样本")
+                if stage.get("fixed_rate_calibration"):
+                    require(not effective[ADMISSION + "adaptive"] and stage["claim_rate"] > effective[RATE]
+                            and stage.get("grant_rate_min", 0) > 0,
+                            f"{name} 标定须关闭 AIMD、以超出令牌速率的输入施压并声明吞吐门槛")
                 if stage["role"] == "steady":
                     require(2 * measurement["pending_window_seconds"] <= stage["seconds"],
                             f"{name}.{stage['name']} 的稳态阶段积压首尾窗口不能重叠")

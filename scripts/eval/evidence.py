@@ -90,7 +90,8 @@ def accepted_ids(snapshot, ids):
             and row["status"] in ACCEPTED_STATES and row.get("accepted_at", "legacy") is not None}
 
 
-def confirmation_pairs(records, ids):
+def confirmation_times(records, ids):
+    """按主库受理原号保留首次受理和首次终态确认时刻。"""
     accepted, completed = {}, {}
     for record in records:
         request_id = record.get("claim_request_id")
@@ -100,6 +101,14 @@ def confirmation_pairs(records, ids):
             accepted.setdefault(request_id, epoch_seconds(record["confirmed_at"]))
         elif record["event"] == "claim_terminal_confirmed" and record.get("first_completion") == "true":
             completed.setdefault(request_id, epoch_seconds(record["confirmed_at"]))
+    return accepted, completed
+
+
+def confirmation_pairs(records, ids):
+    return pair_confirmation_times(*confirmation_times(records, ids), ids)
+
+
+def pair_confirmation_times(accepted, completed, ids):
     paired = {}
     reversed_clocks = []
     for request_id in accepted.keys() & completed.keys():
@@ -239,6 +248,44 @@ def inspect_receipts(replies, snapshot):
             if not matches_time:
                 errors[original] = "redemption receipt timestamp disagrees with MySQL"
     return errors
+
+
+class ReconciliationError(ValueError):
+    """主库或客户端回执中已发现业务正确性差异。"""
+
+
+def reconcile_business(work, plan, activity, hot, responses, db, *, rechecks=None):
+    """独立核对受理、发券归属、库存扣减及按原号查回的核销结果。"""
+    accepted = accepted_ids(db, {r["request_id"] for r in responses if r["sent"] and r["kind"] == "claim"})
+    if any(key not in db["stock_buckets"] for key in hot):
+        raise ReconciliationError(f"{work} 主库期末缺少库存桶")
+    used = {key: initial - db["stock_buckets"][key] for key, initial in hot.items()}
+    redeemed = {row["request_no"]: row["coupon"] for row in responses
+                if row["kind"] == "redeem" and row.get("status") == 200}
+    stored = {key: row["coupon"] for key, row in db["redemptions"].items()}
+    if rechecks is not None:
+        # 客户端超时后事务仍可能提交。核对原号与券号，业务成功率仍按首次 HTTP 回执评分。
+        for row in responses:
+            if (row["kind"] == "redeem" and row["sent"] and row["request_no"] in stored
+                    and (row["status"] is None or reply_code(row) == "OUTCOME_UNKNOWN")):
+                redeemed[row["request_no"]] = row["coupon"]
+        redeemed.update({row["request_no"]: row["coupon"] for row in rechecks
+                         if row["kind"] == "redeem" and row.get("status") == 200})
+    claims = {row["request_id"]: row for row in plan["rows"] if row["kind"] == "claim"}
+    coupons = set()
+    for request_id in accepted:
+        claim = db["claims"][request_id]
+        if (claim["status"] != "SUCCEEDED" or not claim["coupon"] or claim["coupon"] in coupons
+                or (claim["coupon_source"] or "").lower() != request_id.replace("-", "")
+                or claim["activity"] != activity or claim["coupon_activity"] != activity
+                or claim["user"] != claims[request_id]["user"] or claim["coupon_user"] != claim["user"]):
+            raise ReconciliationError(f"{work} 申请与券归属对账失败 {request_id}")
+        coupons.add(claim["coupon"])
+    if (any(db["violations"].values()) or sum(used.values()) != len(coupons)
+            or not all(0 <= debit <= hot[key] for key, debit in used.items())
+            or redeemed != stored):
+        raise ReconciliationError(f"{work} 库存或核销对账失败")
+    return accepted, used, len(redeemed)
 
 
 def load_counts(plan, replies):

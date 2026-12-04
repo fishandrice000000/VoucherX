@@ -176,10 +176,16 @@ def effective_performance_limits(gates, stages, scenario, targets):
 
 def batch_settings(value, rounds):
     """展开声明式顺序的边界，CPU 搜索只校验固定模板与有限预算。"""
-    raw = fields(value, set(BATCH) | SEARCH | {"sequence"}, "batch")
+    raw = fields(value, set(BATCH) | SEARCH | {"sequence", "retry_invalid_per_step"}, "batch")
     batch = {**BATCH, **raw}
-    if batch["strategy"] not in ("sequence", "cpu_band"):
-        raise ValueError("batch.strategy 须为 sequence 或 cpu_band")
+    if batch["strategy"] not in ("sequence", "cpu_band", "fixed_rate_steps"):
+        raise ValueError("batch.strategy 须为 sequence、fixed_rate_steps 或 cpu_band")
+    if batch["strategy"] == "fixed_rate_steps":
+        budget = batch.setdefault("retry_invalid_per_step", 1)
+        if type(budget) is not int or budget < 0:
+            raise ValueError("batch.retry_invalid_per_step 须为非负整数")
+    elif "retry_invalid_per_step" in raw:
+        raise ValueError("batch.retry_invalid_per_step 仅适用于 fixed_rate_steps")
     for key in ("repeat", "stop_after_consecutive_invalid"):
         if not positive_integer(batch[key]):
             raise ValueError(f"batch.{key} 须为正整数")
@@ -188,7 +194,7 @@ def batch_settings(value, rounds):
             raise ValueError(f"batch.{key} 须为非负整数")
     if not finite_number(batch["cooldown_seconds"], inclusive=True):
         raise ValueError("batch.cooldown_seconds 须为非负有限数")
-    if batch["strategy"] == "sequence":
+    if batch["strategy"] != "cpu_band":
         if SEARCH & raw.keys():
             raise ValueError("sequence 批次不能声明 CPU 搜索字段")
         sequence = batch.setdefault("sequence", list(rounds))

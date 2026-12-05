@@ -291,3 +291,47 @@ role = "recovery"
 seconds = 60
 claim_rate = 100
 redemption_rate = 10
+
+[[rounds]]
+name = "fixed-230"
+
+[rounds.app]
+"voucherx.claim.redis.tokens-per-second" = 230
+
+[rounds.scenario]
+description = "高峰中段按 220 次/s 限制发券交付，固定限流 230 令牌/s"
+minimum_valid_trials = 2
+frozen = false
+require_overload = false
+
+[[rounds.stages]]
+name = "pressure-1"
+role = "burst"
+seconds = 60
+claim_rate = 350
+redemption_rate = 10
+grant_rate_min = 0
+
+[[rounds.stages]]
+name = "pressure-2"
+role = "burst"
+seconds = 60
+claim_rate = 350
+redemption_rate = 10
+grant_rate_min = 0
+grant_pacing_rate = 220
+
+[[rounds.stages]]
+name = "pressure-3"
+role = "burst"
+seconds = 60
+claim_rate = 350
+redemption_rate = 10
+grant_rate_min = 0
+
+[[rounds.stages]]
+name = "valley"
+role = "recovery"
+seconds = 60
+claim_rate = 100
+redemption_rate = 10

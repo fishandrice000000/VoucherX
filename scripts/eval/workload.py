@@ -17,10 +17,10 @@ class Workload:
     logical_sha256: str
 
 
-def capacity_workload(load, fixtures, kind, name, measurement=None, stages=None):
+def capacity_workload(load, fixtures, kind, name, measurement=None, stages=None, claim_offsets=None):
     """以本轮固定种子安排行为，并在生成请求前核对所需账号预算。"""
     if stages is not None:
-        return staged_workload(load, fixtures, kind, name, measurement, stages)
+        return staged_workload(load, fixtures, kind, name, measurement, stages, claim_offsets)
     seconds = load["seconds"]
     claim_slots = range(seconds * load["claim_rate"]) if kind != "redeem" else range(0)
     if measurement is not None:
@@ -106,7 +106,7 @@ def capacity_workload(load, fixtures, kind, name, measurement=None, stages=None)
     return Workload(tuple(rows), claim_users, redemptions, quantity, digest)
 
 
-def staged_workload(load, fixtures, kind, name, measurement, stages):
+def staged_workload(load, fixtures, kind, name, measurement, stages, claim_offsets=None):
     """按各活动绝对速率生成阶段请求，整轮共享账号和券的实际预算。"""
     if measurement is None:
         raise ValueError(f"{name} 的阶段请求需要 measurement")
@@ -128,7 +128,10 @@ def staged_workload(load, fixtures, kind, name, measurement, stages):
     for stage in stages:
         start, duration = stage["start_seconds"], stage["seconds"]
         rates = stage.get("activity_rates")
-        if rates is None:
+        if claim_offsets is not None:
+            claim_slots.extend((start + us / 1_000_000, stage["name"], stage["role"], None)
+                               for us in claim_offsets[stage["name"]])
+        elif rates is None:
             rate = stage["claim_rate"]
             claim_slots.extend((start + index / rate, stage["name"], stage["role"], None)
                                for index in range(duration * rate))

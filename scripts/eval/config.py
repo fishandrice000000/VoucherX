@@ -16,6 +16,7 @@ from capacity_config import (apply_cli, batch_settings, measurement_settings, pr
                              effective_performance_limits, target_settings)
 from scenario_config import (offset_stages, scenario_settings, stage_measurement, stage_settings,
                              validate_stage_limits)
+from arrival_replay import read_arrivals, regular_offsets
 from workload import capacity_workload
 
 RATE = "voucherx.claim.redis.tokens-per-second"
@@ -225,7 +226,7 @@ def round_tables(doc):
     rounds = {}
     for entry in values:
         table(entry, {"name", "load", "fixtures", "app", "environment", "observation", "thresholds",
-                      "measurement", "targets", "scenario", "stages"}, "rounds")
+                      "measurement", "targets", "scenario", "stages", "arrivals"}, "rounds")
         name = entry.get("name")
         require(isinstance(name, str) and ROUND_NAME.fullmatch(name), "轮名须为 1–48 个字母、数字、下划线或连字符")
         collision = name.replace("-", "_").lower()
@@ -408,11 +409,21 @@ def configure(cli, root, document_override=None):
         local_app = {}
         local_load = unique_app(local_app, definition, defaults, name)
         load, kind = resolve_load(mode, (common_load, local_load), cli, flags.get("kind", "mixed"), name)
-        require(measured or not ({"measurement", "targets", "scenario", "stages"} & definition.keys()),
+        require(measured or not ({"measurement", "targets", "scenario", "stages", "arrivals"} & definition.keys()),
                 f"{name} 的稳态覆盖需要公共 measurement")
         fixtures = resolve_fixtures(mode, common_fixtures, definition.get("fixtures", {}), cli,
                                     flags.get("forced_buckets"), name)
-        stages = stage_settings(definition["stages"], fixtures, kind, name) if "stages" in definition else None
+        arrivals = None
+        raw_stages = definition.get("stages")
+        claim_offsets = None
+        if "arrivals" in definition:
+            require("stages" not in definition and kind == "mixed",
+                    f"{name} 的 arrivals 需要 mixed 轮且自带阶段")
+            arrivals = read_arrivals(definition["arrivals"], cli.get("config"), load["seed"])
+            raw_stages = arrivals["stages"]
+            claim_offsets = arrivals["claim_offsets_us"]
+        stages = (stage_settings(raw_stages, fixtures, kind, name, claim_offsets)
+                  if raw_stages is not None else None)
         scenario = (scenario_settings(definition.get("scenario", {}), stages or [], name)
                     if stages or "scenario" in definition else None)
         local_measurement = definition.get("measurement", {})
@@ -515,14 +526,23 @@ def configure(cli, root, document_override=None):
             else:
                 require(kind == "redeem" or load["claim_rate"] <= effective[RATE],
                         f"{name} 的抢券速率超过入口令牌速率，请显式对齐限流配置")
+        workload = None
+        if mode == "capacity":
+            workload = capacity_workload(load, fixtures, kind, name, measurement, stages, claim_offsets)
+        if arrivals:
+            require(workload.logical_sha256 == arrivals["logical_sha256"]
+                    and regular_offsets(workload) == arrivals["regular_offsets_us"],
+                    f"{name} 的整轮逐笔请求与冻结计划不符")
         options = Namespace(**{arg: load[key] for key, arg in LOAD_CLI.items()},
                             jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
                             bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
-                            workload=capacity_workload(load, fixtures, kind, name, measurement, stages) if mode == "capacity" else None,
+                            workload=workload,
                             environment={**environment, "redis": redis}, observation=observation, thresholds=gates, declared_thresholds=declared_gates,
                             measurement=measurement, probes=probes, targets=targets, stages=stages, scenario=scenario,
                             steady_thresholds=steady_limits,
                             rate=effective[RATE], capacity=effective[CAPACITY])
+        if arrivals:
+            options.arrivals = {**definition["arrivals"], "segments": arrivals["segments"]}
         rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
                              environment["otel"]["enabled"])
 
@@ -560,6 +580,8 @@ def round_archive(trial):
     if getattr(options, "measurement", None) is not None:
         result.update(measurement=options.measurement, probes=options.probes, targets=options.targets,
                       steady_thresholds=options.steady_thresholds)
+    if getattr(options, "arrivals", None):
+        result["arrivals"] = options.arrivals
     if getattr(options, "stages", None):
         result["stages"] = options.stages
     if getattr(options, "scenario", None) is not None:

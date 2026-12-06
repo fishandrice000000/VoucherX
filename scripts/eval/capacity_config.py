@@ -33,7 +33,7 @@ def apply_cli(document, cli):
     definitions = result.get("rounds", [])
     if not isinstance(definitions, list) or any(not isinstance(row, dict) for row in definitions):
         raise ValueError("rounds 须使用 [[rounds]] 声明轮次")
-    if any("stages" in row for row in definitions):
+    if any("stages" in row or "arrivals" in row for row in definitions):
         conflicts = {"claim_rate", "redemption_rate", "burst_rate", "seconds", "steady"} & cli.keys()
         if conflicts:
             flags = ", ".join("--" + flag.replace("_", "-") for flag in sorted(conflicts))

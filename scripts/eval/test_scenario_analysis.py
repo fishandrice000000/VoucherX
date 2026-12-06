@@ -125,10 +125,12 @@ class ScenarioAnalysisTest(unittest.TestCase):
             key = next(row["request_id"] for row in fixture.rows if row["kind"] == "claim" and row["offset"] == 19.5)
             for event in fixture.records:
                 if event.get("claim_request_id") == key and event["event"] == "claim_terminal_confirmed":
-                    event["confirmed_at"] = stamp(20.01)
+                    event["confirmed_at"] = stamp(20.03)
             fixture.claims[key]["completed_at"] = str(ORIGIN + Decimal("20.009"))
             result = fixture.evaluate()
             peak, after = result["stage_results"]
+            self.assertEqual(peak["terminal_over_500_ms_count"], 1)
+            self.assertEqual(peak["terminal_over_500_ms_share"], 1 / 40)
             self.assertEqual(peak["accepted_cohort"], 40)
             self.assertEqual(peak["paired_terminals"], 40)
             self.assertEqual(peak["cohort_confirmed_after_window"], 1)

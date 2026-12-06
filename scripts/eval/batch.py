@@ -235,6 +235,8 @@ class Batch:
         sources = list((ROOT / "scripts/eval").glob("*.py"))
         sources += list((ROOT / "eval").glob("*/*.py"))
         sources += [ROOT / "eval/002-otel-impact/collector.yaml"]
+        sources += sorted({(options.config.parent / trial.options.arrivals["file"]).resolve()
+                           for trial in options.rounds.values() if getattr(trial.options, "arrivals", None)})
         self.hashes.update({str(path): frozen_hash(path) for path in sources})
 
     def save(self, status="running"):

@@ -140,6 +140,7 @@ class Evidence:
         rejected_p99 = percentile([(row["done_s"] - row["start_s"]) * 1000 for row in overload])
         red_p99 = percentile([(row["done_s"] - row["start_s"]) * 1000 for row in redeems])
         terminal_p99 = percentile(paired)
+        slow_terminals = sum(ms > 500 for ms in paired)
         success = mean(row.get("status") == 200 for row in redeems) if redeems else None
         samples, sample_coverage = coverage(self.admission, start, end, self.interval, observed=True)
         max_age = min(5, self.options.observation.get("admission_sample_validity_seconds", 5))
@@ -207,6 +208,8 @@ class Evidence:
             "planned": dict(Counter(row["kind"] for row in planned)), "sent": dict(Counter(row["kind"] for row in sent)),
             "actual_start_crossed_stage_boundary": sum(row.get("phase") != stage["name"] for row in sent),
             "accepted_cohort": len(cohort), "paired_terminals": len(paired),
+            "terminal_over_500_ms_count": slow_terminals,
+            "terminal_over_500_ms_share": slow_terminals / len(cohort) if cohort and len(cohort) == len(paired) else None,
             "entry_p99_ms": entry_p99, "terminal_p99_ms": terminal_p99,
             "accepted_entry_p99_ms": accepted_entry_p99,
             "redemption_p99_ms": red_p99, "redemption_success": success,
@@ -380,6 +383,8 @@ def evaluate_scenario(work, trial, whole, result, observe):
                       if stage["start_seconds"] <= item["offset"] < stage["end_seconds"]]
         expected_counts = {kind: stage[key] * stage["seconds"]
                            for kind, key in (("claim", "claim_rate"), ("redeem", "redemption_rate"))}
+        if "planned_claims" in stage:
+            expected_counts["claim"] = stage["planned_claims"]
         actual_planned = Counter(item["kind"] for item in stage_plan)
         actual_sent = Counter(item["kind"] for item in evidence.sent
                               if stage["start_seconds"] <= item["start_s"] < stage["end_seconds"])

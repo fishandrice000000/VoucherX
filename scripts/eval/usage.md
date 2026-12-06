@@ -332,6 +332,8 @@ redemption_rate = 10
 
 `measurement.warmup_seconds` 仍控制预热，预热速率来自公共或轮次 `load`，前段抢券比例由 `warmup_claim_rate_ratio` 指定。声明阶段时，正式测量时长由各阶段秒数求和；通常省略 `measurement.steady_seconds` 与 `load.seconds`，显式填写时必须与阶段总长及预热总长一致。发生器为每个请求保留阶段、活动和原申请号，阶段之间不清空正在处理的业务。
 
+六号场景在 `[rounds.arrivals]` 指定相对 TOML 的 `file` 和解压内容的 `sha256`，阶段和逐笔抢券时刻来自同一文件。`--dry-run` 展示八段流量、各观察窗口的实际计划笔数和整轮逻辑摘要。健康场与降级场共用窗口边界，降级场额外指定 `pacing_stage` 和 `pacing_rate`。回放前会核对规则生成的预热抢券、全程核销时间戳和全部逻辑请求摘要。阶段结果中的 `terminal_over_500_ms_count` 统计受理至终态超过 500 ms 的已配对申请数，比例以窗口内实发且已受理的申请为分母。分母为空或配对缺失时比例留空。[六号场景冻结计划](../../eval/013-admission-rate/scenario-6/README.md)
+
 | `rounds.scenario` 键 | 默认值 | 含义与约束 |
 | --- | --- | --- |
 | `description` | 空字符串 | 场景说明 |

@@ -48,7 +48,7 @@ def scenario_settings(value, stages, source):
     return result
 
 
-def stage_settings(value, fixtures, kind, source):
+def stage_settings(value, fixtures, kind, source, claim_offsets=None):
     """校验正式阶段及活动绝对速率，时间边界暂相对正式测量起点。"""
     if not isinstance(value, list) or not value:
         raise ValueError(f"{source}.stages 须为非空的 [[rounds.stages]] 数组")
@@ -73,7 +73,14 @@ def stage_settings(value, fixtures, kind, source):
                 raise ValueError(f"{label} 的固定速率标定需要 180 秒 burst")
             if stage["fixed_rate_calibration"] and fixtures["activity_count"] != 1:
                 raise ValueError(f"{label} 的固定速率标定使用单个抢券活动对账")
-        for key in ("claim_rate", "redemption_rate"):
+        rate_keys = ("claim_rate", "redemption_rate")
+        if claim_offsets is not None:
+            if "activity_rates" in stage or "claim_rate" in stage:
+                raise ValueError(f"{label} 的抢券速率由逐笔计划决定")
+            stage["planned_claims"] = len(claim_offsets[name])
+            stage["claim_rate"] = stage["planned_claims"] / stage["seconds"]
+            rate_keys = ("redemption_rate",)
+        for key in rate_keys:
             rate = stage.get(key)
             if type(rate) is not int or not 0 <= rate <= 2**31 - 1:
                 raise ValueError(f"{label}.{key} 须为非负整数")

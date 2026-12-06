@@ -26,6 +26,8 @@ def catalog(document):
                      "frozen": metadata.get("frozen", False),
                      "minimum_valid_trials": metadata.get("minimum_valid_trials", 5),
                      "stages": stages})
+        if "arrivals" in definition:
+            rows[-1]["arrivals"] = definition["arrivals"]
     batch = document.get("batch", {})
     if not isinstance(batch, dict):
         raise ValueError("batch 须为表")

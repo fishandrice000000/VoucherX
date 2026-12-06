@@ -18,6 +18,7 @@
 | [009-1 目标窗提交诊断](../../eval/009-commit-latency/009-1.md) | 逐对配对 JDBC 与 MySQL 提交，证据充足即止，最多三对 |
 | [009-2 组提交探针](../../eval/009-commit-latency/chain_mysql.py) | 通过 `observation.group_commit_chain` 采集组提交等待、持锁会话与线程号，配置见[使用说明](usage.md) |
 | [009-3 redo 水位采集](../../eval/009-commit-latency/redo_lsn.py) | 通过 `observation.redo_lsn` 在已配置的组提交窗口跟踪 checkpoint、当前 LSN 和活跃文件边界 |
+| [六号场景计划生成](freeze_scenario_six.py) · [冻结回放](arrival_replay.py) | [013-17 配置](../../eval/013-admission-rate/013-17.toml)使用三份已冻结逐笔计划。[输入索引](../../eval/013-admission-rate/scenario-6/README.md)列出离线复建与预览命令 |
 | [发券减速与恢复](grant_pacing.py) | [013-4 配对配置](../../eval/013-admission-rate/013-4.toml)按阶段对发券消费统一限速，记录实际边界和实发券量，附[离线回归](test_grant_pacing.py) |
 | [容量指标手册](../../eval/metrics.md) | 计量有效性、业务验收和资源指标口径 |
 | [012-1 普通连接池上限配对](../../eval/012-claim-entry-latency/012-1.md) | 生成 32/40 两档输入，发流前核实两池配置和逐桶库存，逐场核验并记录有效配对 |

@@ -1,9 +1,10 @@
 # 014 热点库存换桶预算
 
-本目录用于判断 `voucherx.claim.max-bucket-attempts` 的默认值 16 是否值得调整。首对顺序为 16 → 2。出现可归因的重试或交付差异时，可另行启动 2 → 16 确认。当前交付为实验设施。
+本目录用于判断 `voucherx.claim.max-bucket-attempts` 的默认值 16 是否值得调整。首对顺序为 16 → 2。首对出现明显的重试与尾部等待差异，随后完成 2 → 16 确认。两对四场有效，保留默认值 16。[实测报告](analysis.md)
 
 | 文件 | 用途 |
 | --- | --- |
+| [analysis.md](analysis.md) | 四场回执、逐笔对账和默认值选型 |
 | [experiment_014.py](experiment_014.py) | 预览两档配置、建立独立环境、准备和计量、生成逐对差值，支持回收后离线复算 |
 | [tail_window.py](tail_window.py) | 生成确定性账号和请求时刻，按原申请号复算等待、库存与数据库成本 |
 | [test_tail_window.py](test_tail_window.py) | 用合成回执验证账号分布、尾券时刻、SQL 窗界、少受理、售罄和证据缺失 |

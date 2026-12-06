@@ -17,6 +17,7 @@ BUCKETS = 128
 QUANTITY = 2048
 TAIL = 256
 ACCOUNTS = QUANTITY + TAIL
+RANDOM_ACCOUNTS = 8192
 SEED = 1401
 ATTEMPTS = "voucherx.claim.max-bucket-attempts"
 
@@ -25,15 +26,20 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def make_plan():
+def make_plan(random_accounts=False):
     """账号均为正 int 范围，Java Long.hashCode 在该范围等于账号本身。"""
     rng = random.Random(SEED)
-    prepare = [user for user in range(1, QUANTITY + 1)
-               if user % BUCKETS < 64 or user <= 12 * BUCKETS]
-    tail = list(range(QUANTITY + 1, ACCOUNTS + 1))
+    if random_accounts:
+        users = rng.sample(range(1, RANDOM_ACCOUNTS + 1), QUANTITY)
+        prepare, tail = users[:-TAIL], users[-TAIL:]
+    else:
+        prepare = [user for user in range(1, QUANTITY + 1)
+                   if user % BUCKETS < 64 or user <= 12 * BUCKETS]
+        tail = list(range(QUANTITY + 1, ACCOUNTS + 1))
     rows = []
     for phase, users in (("prepare", prepare), ("tail", tail)):
-        rng.shuffle(users)
+        if not random_accounts:
+            rng.shuffle(users)
         for i, user in enumerate(users):
             offset = i / 128 if phase == "prepare" else (i // 16) / 10
             rows.append({"phase": phase, "kind": "claim", "activity": 1, "user": user,
@@ -46,15 +52,23 @@ def digest(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def tail_balances(activity):
-    return {f"{activity}/{i}": 0 if i < 64 else 4 for i in range(BUCKETS)}
+def tail_balances(activity, rows):
+    """从发布余额按准备请求及环形换桶规则推算计量起点，供两场独立核对。"""
+    balances = [QUANTITY // BUCKETS] * BUCKETS
+    for row in rows:
+        if row["phase"] == "prepare":
+            bucket = row["first_bucket"]
+            while balances[bucket] == 0:
+                bucket = (bucket + 1) % BUCKETS
+            balances[bucket] -= 1
+    return {f"{activity}/{i}": quantity for i, quantity in enumerate(balances)}
 
 
 def score(work, budget):
     """从本场原始证据复算。计量无效、业务违规和未获得足够受理分别报告。"""
     plan = read(work / "plan.json")
     activity = plan["activity"]
-    canonical = make_plan()
+    canonical = make_plan(plan.get("random_accounts", False))
     expected = [{**r, "activity": activity} for r in canonical if r["phase"] == "tail"]
     replies = read(work / "tail-responses.json")
     db = read(work / "database-after.json")
@@ -80,7 +94,9 @@ def score(work, budget):
     sent = [r for r in replies if r["sent"]]
     ids = accepted_ids(db, {r["request_id"] for r in sent})
     grants = {k for k in ids if db["claims"][k]["status"] == "SUCCEEDED"}
-    empty_success = sum(r["first_bucket"] < 64 and r["request_id"] in grants for r in expected)
+    starting_stock = tail_balances(activity, canonical)
+    empty_success = sum(starting_stock[f"{activity}/{r['first_bucket']}"] == 0
+                        and r["request_id"] in grants for r in expected)
     pending = sorted(k for k in ids if db["claims"][k]["status"] == "PENDING")
     failed = Counter(db["claims"][k]["failure_reason"] for k in ids if db["claims"][k]["status"] == "FAILED")
     checks = read(work / "unknown-rechecks.json")
@@ -94,7 +110,7 @@ def score(work, budget):
         if (r["status"], reply_code(r)) not in {(503, "BUSY"), (409, "NO_QUOTA_AVAILABLE")} or r["request_id"] in ids:
             failures.append("unexpected_response")
             break
-    if before["stock_buckets"] != tail_balances(activity):
+    if before["stock_buckets"] != starting_stock:
         invalid.append("starting_stock")
     try:
         reconcile_business(work, plan, activity, before["stock_buckets"], sent, db, rechecks=checks)

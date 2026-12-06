@@ -12,7 +12,8 @@ import threading
 import time
 import tomllib
 
-from tail_window import ACCOUNTS, ATTEMPTS, BUCKETS, QUANTITY, SEED, TAIL, digest, make_plan, read, score, tail_balances
+from tail_window import (ACCOUNTS, ATTEMPTS, BUCKETS, QUANTITY, RANDOM_ACCOUNTS, SEED, TAIL, digest,
+                         make_plan, read, score, tail_balances)
 import run
 from config import configure
 from evidence import ReconciliationError, fixture_preflight, inspect_receipts, reconcile_business, write_json
@@ -23,18 +24,20 @@ BASE = HERE.parent / "013-admission-rate/013-18.toml"
 sys.path.insert(0, str(HERE.parent / "002-otel-impact"))
 from observe import bucket_snapshot
 
-def configure_pair(out, jar, rows):
+def configure_pair(out, jar, rows, random_accounts):
     base = tomllib.loads(BASE.read_text())
     environment = {k: base["environment"][k] for k in ("jvm", "redis", "rocketmq", "cpu")}
+    accounts = RANDOM_ACCOUNTS if random_accounts else ACCOUNTS
     document = {"version": 1, "mode": "capacity", "environment": environment, "app": base["app"],
                 "load": {"kind": "claim", "seconds": 16, "claim_rate": 128, "concurrency": 64,
                          "drain_timeout_seconds": 30, "seed": SEED},
                 "fixtures": {"activity_count": 1, "buckets": BUCKETS, "quantity_per_activity": QUANTITY,
-                             "max_users": ACCOUNTS, "user_distribution": "round-robin", "claim_users": ACCOUNTS},
+                             "max_users": accounts, "user_distribution": "uniform" if random_accounts else "round-robin",
+                             "claim_users": accounts},
                 "rounds": [{"name": f"budget-{n}", "app": {ATTEMPTS: n}} for n in (16, 2)]}
     args = configure({"out": out, "jar": jar}, run.ROOT, document_override=document)
     for trial in args.rounds.values():
-        trial.options.workload = Workload(tuple(rows), ACCOUNTS, 0, QUANTITY, digest(rows))
+        trial.options.workload = Workload(tuple(rows), accounts, 0, QUANTITY, digest(rows))
     return args
 
 
@@ -117,23 +120,25 @@ def replay(app, phase, rows, duration):
     return replies, window
 
 
-def run_trial(db, trial, rows):
+def run_trial(db, trial, rows, random_accounts):
     opts, work = trial.options, db.out
+    accounts = opts.workload.claim_users
     route = run.round_route("bucket_tail")
     db.initialize_broker(*route, opts.environment["rocketmq"])
-    with run.Application(db, work, trial, ACCOUNTS, "app", route=route) as app:
+    with run.Application(db, work, trial, accounts, "app", route=route) as app:
         activity, = run.seed_fixtures(db, app, rows, BUCKETS, "bucket-tail")
         run_id = app.await_entry([activity])
         rows = [{**r, "activity": activity} for r in rows]
-        plan = {"activity": activity, "logical_sha256": opts.workload.logical_sha256, "rows": rows}
+        plan = {"activity": activity, "random_accounts": random_accounts,
+                "logical_sha256": opts.workload.logical_sha256, "rows": rows}
         write_json(work / "plan.json", plan)
         expected_consumer = opts.effective_app[run.DELIVERY + "consumer-concurrency"]
         run.eventually(lambda: app.gauge("voucherx.claim.delivery.consumer.concurrency") == expected_consumer, 20)
         consumer = app.gauge("voucherx.claim.delivery.consumer.concurrency")
-        status, _ = app.request("/api/claims/00000000-0000-4000-8000-000000000000", ACCOUNTS)
+        status, _ = app.request("/api/claims/00000000-0000-4000-8000-000000000000", accounts)
         observed = {"pools": run.metric_snapshot(app)["pools"], "grant_consumer_concurrency": consumer,
                     "fixture_accounts": int(db.sql("SELECT COUNT(*) FROM `user`")[0][0]),
-                    "last_claim_account_checked": ACCOUNTS if status == 404 else None,
+                    "last_claim_account_checked": accounts if status == 404 else None,
                     "rocketmq_queues": db.topic_queues(route[0])}
         initial = bucket_snapshot(db)
         preflight = fixture_preflight(opts, observed, initial, [activity])
@@ -148,7 +153,7 @@ def run_trial(db, trial, rows):
         accepted, _, _ = reconcile_business(work, plan, activity, initial, prepare, before)
         if (not drained or len(accepted) != QUANTITY - TAIL or inspect_receipts(prepare, before)
                 or any(r.get("status") not in (200, 202) for r in prepare) or set(before["claims"]) != accepted
-                or before["stock_buckets"] != tail_balances(activity)):
+                or before["stock_buckets"] != tail_balances(activity, rows)):
             raise ReconciliationError("准备段申请或逐桶余额不符")
         try:
             entry = run.eventually(lambda: ready_entry(app, activity, run_id), 15)
@@ -191,7 +196,7 @@ def pair_report(results):
     return {"order": list(results), "full_tail_comparable": comparable, "rounds": rows, "delta_2_minus_16": delta}
 
 
-def execute(args, order, rows):
+def execute(args, order, rows, random_accounts):
     cpus = run.bind_driver(args.cpu)
     run.require_cpu_mask(cpus, args.cpu.driver, "Python")
     args.out.mkdir(parents=True, exist_ok=False)
@@ -200,7 +205,8 @@ def execute(args, order, rows):
     write_json(args.out / "environment.json", {"commit": run.command("git", "rev-parse", "HEAD").stdout.strip(),
                "worktree_dirty": bool(run.command("git", "status", "--porcelain").stdout), "order": order,
                "jar_sha256": jar_hash, "cpu": args.cpu.requested, "effective_driver": run.cpu_list(cpus),
-               "baseline_sha256": hashlib.sha256(BASE.read_bytes()).hexdigest(), "logical_sha256": digest(rows)})
+               "baseline_sha256": hashlib.sha256(BASE.read_bytes()).hexdigest(), "logical_sha256": digest(rows),
+               "random_accounts": random_accounts})
     results = {}
     for index, budget in enumerate(order):
         if index:
@@ -215,7 +221,7 @@ def execute(args, order, rows):
             for name, mask in masks.items():
                 for value in mask.values():
                     run.require_cpu_mask(run.parse_cpu_list(value, name), args.cpu.service, name)
-            results[budget] = run_trial(db, trial, rows)
+            results[budget] = run_trial(db, trial, rows, random_accounts)
         report = pair_report(results)
         write_json(args.out / "pair.json", report)
         if results[budget]["invalid"] or any(
@@ -227,10 +233,10 @@ def execute(args, order, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "pilot", "reverse", "review"))
+    parser.add_argument("--random-accounts", action="store_true", help="从满库存起用同一组均匀抽样的不重复账号回放两场")
     parser.add_argument("--out", type=Path, help="执行的全新目录；复算时指定已有配对目录")
     parser.add_argument("--jar", type=Path, default=run.ROOT / "target/voucherx-0.1.0-SNAPSHOT.jar")
     cli = parser.parse_args()
-    rows = make_plan()
     if cli.action == "review":
         if not cli.out:
             parser.error("review 需要 --out 指定回收目录")
@@ -239,19 +245,22 @@ def main():
                    if (cli.out / f"budget-{n}/database-after.json").is_file()}
         report = {**pair_report(results), "missing_rounds": [n for n in order if n not in results]}
     else:
+        rows = make_plan(cli.random_accounts)
         out = cli.out
         if out is None and "VOUCHERX_RESULT_DIR" in os.environ:
             out = Path(os.environ["VOUCHERX_RESULT_DIR"]) / "report"
         if out is None and cli.action != "plan":
             parser.error("执行需要 --out 或远程任务的 VOUCHERX_RESULT_DIR")
-        args = configure_pair(out or Path(f"/tmp/voucherx-014-preview-{os.getpid()}"), cli.jar, rows)
+        args = configure_pair(out or Path(f"/tmp/voucherx-014-preview-{os.getpid()}"), cli.jar, rows, cli.random_accounts)
         if cli.action == "plan":
+            balances = tail_balances(1, rows)
             report = {"pilot": [16, 2], "reverse": [2, 16], "logical_sha256": digest(rows), "prepare": QUANTITY - TAIL,
-                      "tail": TAIL, "empty_first": sum(r["first_bucket"] < 64 for r in rows if r["phase"] == "tail"),
+                      "tail": TAIL, "empty_first": sum(balances[f"1/{r['first_bucket']}"] == 0
+                                                       for r in rows if r["phase"] == "tail"),
                       "tail_batches": 16, "batch_size": 16, "spacing_ms": 100, "cpu": args.cpu.requested,
                       "effective_app": {k: t.options.app for k, t in args.rounds.items()}}
         else:
-            report = execute(args, [16, 2] if cli.action == "pilot" else [2, 16], rows)
+            report = execute(args, [16, 2] if cli.action == "pilot" else [2, 16], rows, cli.random_accounts)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

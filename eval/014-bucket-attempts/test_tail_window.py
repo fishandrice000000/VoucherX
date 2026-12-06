@@ -33,6 +33,20 @@ class TailWindowTest(unittest.TestCase):
         self.assertEqual(Counter({i: 2 for i in range(128)}), Counter(r["user"] % 128 for r in tail))
         self.assertEqual(Counter({i / 10: 16 for i in range(16)}), Counter(r["offset"] for r in tail))
 
+    def test_random_accounts_and_natural_balances(self):
+        rows = make_plan(True)
+        self.assertEqual(rows, make_plan(True))
+        self.assertEqual(2048, len({r["user"] for r in rows}))
+        self.assertEqual(2048, len({r["request_id"] for r in rows}))
+        tail = [r for r in rows if r["phase"] == "tail"]
+        self.assertEqual(256, len(tail))
+        self.assertEqual(Counter({i / 10: 16 for i in range(16)}), Counter(r["offset"] for r in tail))
+        self.assertGreater(len(set(Counter(r["first_bucket"] for r in tail).values())), 1)
+        stock = tail_balances(1, rows)
+        self.assertEqual(256, sum(stock.values()))
+        self.assertEqual(stock, tail_balances(1, reversed(rows)))
+        self.assertNotEqual(stock, tail_balances(1, make_plan()))
+
     def archive(self, work, *, rejected=0, omit_confirmation=False):
         activity = 11
         logical = make_plan()
@@ -55,7 +69,7 @@ class TailWindowTest(unittest.TestCase):
             if not (i == 0 and omit_confirmation):
                 logs.append(f'log event="claim_terminal_confirmed" claim_request_id="{key}" first_completion="true" '
                             f'granted="true" confirmed_at="{stamp(1630 + i)}"')
-        start = tail_balances(activity)
+        start = tail_balances(activity, logical)
         after = {k: 0 for k in start}
         after["11/127"] = rejected
         end_counts = {"grant_contention": 3, "first_acceptance": 1792 + len(claims),

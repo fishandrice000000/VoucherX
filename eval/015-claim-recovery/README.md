@@ -9,6 +9,7 @@
 | [history.json](history.json) | 从 013-18 的 verified.json 冻结的六场健康正式段数据和来源 SHA-256 |
 | [TopicEvidence.java](TopicEvidence.java) | 使用本场客户端库按八个队列读取完整 Broker 消息历史 |
 | [test_recovery.py](test_recovery.py) | 合成回执、位点缺口、中断边界和健康重试规则的离线验证 |
+| [015-1](015-1.md) | 5 秒基线实测、三场停机逐笔恢复及计量核对 |
 
 ## 健康门槛和中断时点
 

@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from evidence_010 import archive, commit_clusters, read, trial_result
-from evidence import KEY_VALUE, epoch_seconds, percentile
+from evidence import KEY_VALUE, epoch_seconds, percentile, stock_debit_work
 
 SECOND_NS = 1_000_000_000
 
@@ -123,15 +123,10 @@ def latency_evidence(work, trial, summary):
 def stock_digests(work):
     counters = read(work / "database-counters.json")
     before, after = counters["before"], counters["after"]
-    decrement, = [k for k in after if k.startswith("UPDATE `stock_bucket`") and "`remaining_quantity` -" in k]
-    calls, _, affected, timer_ps = [b - a for a, b in zip(before.get(decrement, [0] * 4), after[decrement], strict=True)]
     batch, = [v for k, v in before.items() if k.startswith("INSERT INTO `stock_bucket`") and "/* , ... */" in k]
     restore, = [v for k, v in before.items() if k.startswith("SELECT COUNT ( * ) AS BUCKETS")]
-    candidates = sum(v[0] - before.get(k, [0])[0] for k, v in after.items()
-                     if k.startswith("SELECT `bucket_no` FROM `stock_bucket`") and "`remaining_quantity` >" in k)
-    return {"decrement_calls": calls, "decrement_affected": affected, "decrement_ms": timer_ps / 1e9,
-            "fixture_inserts": batch[0], "fixture_insert_ms": batch[3] / 1e9, "restore_examined": restore[1],
-            "positive_bucket_queries": candidates}
+    return {**stock_debit_work(before, after), "fixture_inserts": batch[0],
+            "fixture_insert_ms": batch[3] / 1e9, "restore_examined": restore[1]}
 
 
 def compare(raw):

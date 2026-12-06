@@ -301,6 +301,30 @@ def load_counts(plan, replies):
     }
 
 
+def stock_debit_work(before, after):
+    """从 MySQL 语句摘要的两次采样复算扣桶与正余额候选查询。"""
+    def debit(key):
+        return key.startswith("UPDATE `stock_bucket`") and "`remaining_quantity` -" in key
+
+    def candidates(key):
+        return key.startswith("SELECT `bucket_no` FROM `stock_bucket`") and "`remaining_quantity` >" in key
+
+    def delta(key):
+        if key not in after:
+            raise ValueError(f"库存 SQL 摘要在计量期间丢失 {key}")
+        changes = [b - a for a, b in zip(before.get(key, [0] * 4), after[key], strict=True)]
+        if len(changes) != 4 or min(changes) < 0:
+            raise ValueError(f"库存 SQL 摘要计数不完整或回退 {key}")
+        return changes
+
+    keys = before.keys() | after.keys()
+    decrement, = [key for key in keys if debit(key)]
+    calls, _, affected, timer = delta(decrement)
+    queries = sum(delta(key)[0] for key in keys if candidates(key))
+    return {"decrement_calls": calls, "decrement_affected": affected,
+            "decrement_ms": timer / 1e9, "positive_bucket_queries": queries}
+
+
 def database_work(before, after, sent):
     """从窗口前后 MySQL 摘要差计算业务点读、写入和核账成本。"""
     values = Counter()

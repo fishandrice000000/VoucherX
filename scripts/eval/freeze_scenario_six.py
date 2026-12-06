@@ -69,11 +69,13 @@ def freeze(seed, config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="写入三个冻结计划的新目录")
+    parser.add_argument("output", type=Path, help="写入冻结计划的新目录")
+    parser.add_argument("--seed", type=int, nargs="+", default=SEEDS,
+                        help="指定一个或多个种子，默认复建 013-17 的三个种子")
     args = parser.parse_args()
     config = tomllib.loads(CONFIG.read_text())
     args.output.mkdir(parents=True, exist_ok=False)
-    for seed in SEEDS:
+    for seed in args.seed:
         plan = freeze(seed, config)
         raw = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
         path = args.output / f"{seed}.json.gz"

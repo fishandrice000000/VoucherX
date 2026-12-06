@@ -14,6 +14,16 @@ from evidence import (accepted_ids, confirmation_times, database_work, epoch_sec
 NAME = "healthy-131704-aimd"
 BASE = HERE.parent / "013-admission-rate/013-18.toml"
 FAULT_SEEDS = (15001, 15002, 15003)
+TARGET_CUTS = {"spike-1": ("spike", 34), "busy-1": ("busy", 16),
+               "spike-2": ("spike", 125), "busy-2": ("busy", 76),
+               "spike-3": ("spike", 36), "busy-3": ("busy", 26)}
+
+
+def target_segment(name, segments):
+    band, second = TARGET_CUTS[name]
+    segment, = [s for s in segments if s["band"] == band
+                and s["start_seconds"] <= second < s["start_seconds"] + s["seconds"]]
+    return {**segment, "name": name, "formal_offset_ms": second * 1000}
 
 
 def read(path):
@@ -212,7 +222,27 @@ def score(work, segments, fault=False):
     event = read(work / "interruption.json")
     pending = event["boundary"]["pending"]
     result["outside_cut_pending"] = delivery_summary(ids - pending.keys(), retries, deliveries)
-    if abs(event["kill_lag_ms"]) > 100 or event["formal_offset_ms"] != offset_ms(event["seed"]):
+    if "target_cut" in event:
+        target = target_segment(event["target_cut"], segments)
+        window = read(work / "load-window.json")
+        kill = epoch_seconds(event["kill_at"])
+        formal_time = kill - epoch_seconds(window["window_start_at"]) - 90
+        start = target["start_seconds"]
+        hit = start <= formal_time < start + target["seconds"]
+        if not hit or abs(formal_time * 1000 - target["formal_offset_ms"]) > 100:
+            errors.append("target_segment")
+        sent = [r for r in replies if r["sent"] and r["kind"] == "claim"
+                and kill - 1 <= epoch_seconds(r["sent_at"]) < kill]
+        registered = sum(kill - 1 <= Decimal(db["claims"][i]["accepted_at"]) < kill for i in stored)
+        result["cut_load"] = {**target, "actual_formal_s": float(formal_time), "hit": hit,
+                              "preceding_second_sent": len(sent), "preceding_second_db_registered": registered,
+                              "preceding_second_sent_accepted": len(accepted_ids(db, {r["request_id"] for r in sent})),
+                              "omitted_before_cut": sum(not r["sent"] and r["offset"] < float(formal_time) + 90
+                                                        for r in replies)}
+        expected_offset = target["formal_offset_ms"]
+    else:
+        expected_offset = offset_ms(event["seed"])
+    if abs(event["kill_lag_ms"]) > 100 or event["formal_offset_ms"] != expected_offset:
         errors.append("interruption_timing")
     if not read(work / "fixture-preflight.json")["passed"]:
         errors.append("fixture_preflight")
@@ -256,6 +286,8 @@ def score(work, segments, fault=False):
                    "accepted_to_terminal_ms": elapsed(confirmed.get(i), final),
                    "launch_to_retry_ms": elapsed(launched, first_retry), "retry_to_terminal_ms": elapsed(first_retry, final),
                    "exit_to_terminal_ms": elapsed(killed, final), "launch_to_terminal_ms": elapsed(launched, final)}
+        if "target_cut" in event:
+            rows[i]["due_to_first_scan_ms"] = elapsed(Decimal(claim["due"]), min(scans, default=None))
     groups = Counter(r["group"] for r in rows.values())
     recovery = [r["launch_to_terminal_ms"] for r in rows.values() if r["group"] == "needs_recovery"]
     if any(v is None for v in recovery):

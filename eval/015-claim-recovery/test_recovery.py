@@ -19,6 +19,28 @@ SCAN = "SELECT `request_id` FROM `claim_request` WHERE STATUS = ? AND `next_retr
 
 
 class RecoveryTest(unittest.TestCase):
+    def test_targeted_batch_uses_six_in_band_cuts_even_after_dispatch_failure(self):
+        plan = experiment.plan(targeted=True)
+        cuts = plan["interruptions"]
+        self.assertEqual([c["formal_offset_ms"] for c in cuts], [34000, 16000, 125000, 76000, 36000, 26000])
+        self.assertEqual([c["band"] for c in cuts], ["spike", "busy"] * 3)
+        visited = []
+
+        def worker(command, **kwargs):
+            name = command[command.index("--cut") + 1]
+            visited.append(name)
+            dest = Path(command[command.index("--out") + 1])
+            write_json(dest / "result.json", {"errors": ["dispatch"], "missing_first": 0})
+            return SimpleNamespace(returncode=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "report"
+            with patch.object(experiment, "sha", return_value=experiment.HEALTHY_JAR_SHA256), \
+                    patch.object(experiment.time, "sleep"), patch.object(experiment.subprocess, "run", worker):
+                self.assertEqual(experiment.batch(dest, Path(tmp) / "test.jar", targeted=True), 1)
+            self.assertEqual(visited, [c["name"] for c in cuts])
+            self.assertEqual([f["missing_first"] for f in read(dest / "batch.json")["faults"]], [0] * 6)
+
     def test_retries_only_until_qualified_then_exactly_three_faults(self):
         names = []
         def attempt(name, seed):
@@ -185,5 +207,20 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual((zero["cut_pending"], zero["needs_recovery"], zero["errors"]), (0, 0, []))
             self.assertIsNone(zero["all_recovered_after_launch_ms"])
             self.assertEqual(zero["outside_cut_pending"]["rescheduled_count"], 1)
+            event.update(target_cut="spike-1", formal_offset_ms=34000, kill_at="1970-01-01T00:01:42Z")
+            write_json(w/"interruption.json", event)
+            window = read(w/"load-window.json")
+            window["window_start_at"] = "1969-12-31T23:59:38Z"
+            write_json(w/"load-window.json", window)
+            responses = read(w/"responses.json")
+            responses[0]["sent_at"] = "1970-01-01T00:01:41.500Z"
+            write_json(w/"responses.json", responses)
+            cut = score(w, experiment.segments(), True)
+            self.assertEqual(cut["errors"], [])
+            self.assertEqual(cut["cut_load"]["preceding_second_sent"], 1)
+            self.assertEqual(cut["cut_load"]["preceding_second_db_registered"], 0)
+            event["kill_at"] = "1970-01-01T00:01:48Z"
+            write_json(w/"interruption.json", event)
+            self.assertIn("target_segment", score(w, experiment.segments(), True)["errors"])
             (w/"broker-messages.tsv").write_text(prefix)
-            self.assertIsNone(score(w, [], True)["missing_first"])
+            self.assertIsNone(score(w, experiment.segments(), True)["missing_first"])

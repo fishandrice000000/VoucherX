@@ -15,13 +15,14 @@ import threading
 import time
 from zipfile import ZipFile
 
-from recovery import BASE, FAULT_SEEDS, HERE, NAME, history_ranges, offset_ms, read, score
+from recovery import BASE, FAULT_SEEDS, HERE, NAME, TARGET_CUTS, history_ranges, offset_ms, read, score, target_segment
 import run
 from evidence import reply_code, write_json
 from steady_runtime import components, configure_runtime, evaluate_trial
 
 JAR = run.ROOT / "target/voucherx-0.1.0-SNAPSHOT.jar"
 ARRIVALS = BASE.parent / "scenario-6/131704.json.gz"
+HEALTHY_JAR_SHA256 = "84ccd4d4c32ca82d95d58c2ff9254f665550c6053a68bdfa1cffceec81054537"
 
 
 def segments():
@@ -34,8 +35,13 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def plan():
+def plan(targeted=False):
     history = read(HERE / "history.json")
+    if targeted:
+        profile = segments()
+        return {"template": NAME, "baseline": "015-1/healthy-1", "baseline_jar_sha256": HEALTHY_JAR_SHA256,
+                "interruptions": [target_segment(name, profile) for name in TARGET_CUTS],
+                "arrivals_sha256": sha(ARRIVALS), "config_sha256": sha(BASE)}
     return {"template": NAME, "healthy_attempt_limit": 3, "interruptions": [
         {"seed": seed, "formal_offset_ms": offset_ms(seed)} for seed in FAULT_SEEDS],
         "gate": history_ranges(history, "aimd"), "fixed_reference": history_ranges(history, "fixed"),
@@ -96,7 +102,7 @@ def tagged_applications(measured):
     return GenerationApplication
 
 
-def interrupted_round(db, trial, resources, seed):
+def interrupted_round(db, trial, resources, seed, cut=None):
     def measure(old, rows, activities, seconds):
         before = db.database_counters()
         work = old.work
@@ -104,10 +110,14 @@ def interrupted_round(db, trial, resources, seed):
         restored_work.mkdir()
         restored = run.Application(db, restored_work, trial, old.users, "app", generation="new",
                                    ports=(old.http_port, old.management_port), route=run.round_route(trial.name))
-        event = {"seed": seed, "formal_offset_ms": offset_ms(seed), "old_pid": old.process.pid}
+        if cut is None:
+            event = {"seed": seed, "formal_offset_ms": offset_ms(seed)}
+        else:
+            event = {"target_cut": cut, "formal_offset_ms": target_segment(cut, segments())["formal_offset_ms"]}
+        event["old_pid"] = old.process.pid
 
         def interrupt(origin, cancel):
-            target = origin + 90 + offset_ms(seed)/1000
+            target = origin + 90 + event["formal_offset_ms"] / 1000
             if cancel.wait(max(0, target-time.monotonic())):
                 return
             event.update(kill_at=run.iso(timespec="microseconds"), kill_lag_ms=(time.monotonic()-target)*1000)
@@ -191,7 +201,8 @@ def observe_markers(load):
     return observe
 
 
-def worker(out, jar, seed):
+def worker(out, jar, seed, cut=None):
+    fault = seed is not None or cut is not None
     report = out / "report"
     options = run.arguments(["--config", str(BASE), "--worker-round", NAME, "--jar", str(jar),
                              "--out", str(report)])
@@ -207,7 +218,7 @@ def worker(out, jar, seed):
     loaded = components(run)
     configure_runtime(options, run)
     run.Application = tagged_applications(run.Application)
-    if seed is None:
+    if not fault:
         run.run_load = observe_markers(run.run_load)
     run.require_cpu_mask(run.bind_driver(options.cpu), options.cpu.driver, "Python")
     report.mkdir()
@@ -221,16 +232,16 @@ def worker(out, jar, seed):
             for value in mask.values():
                 run.require_cpu_mask(run.parse_cpu_list(value, resource), options.cpu.service, resource)
         with loaded[1]["collector"](db, NAME), ExitStack() as resources:
-            if seed is None:
+            if not fault:
                 whole = run.run_round(db, trial)
             else:
-                interrupted_round(db, trial, resources, seed)
-        if seed is not None:
+                interrupted_round(db, trial, resources, seed, cut)
+        if fault:
             broker_archive(db, jar, work)
-    if seed is None:
+    if not fault:
         standard = evaluate_trial(report, trial, whole, loaded)
         write_json(work / "steady-summary.json", standard)
-    summary = score(work, segments(), seed is not None)
+    summary = score(work, segments(), fault)
     write_json(out / "result.json", summary)
     return 1 if summary["errors"] else 0
 
@@ -254,12 +265,14 @@ def sequence(attempt):
     return {"qualified_health": healthy, "faults": faults, "passed": all(f["valid"] for f in faults)}
 
 
-def batch(out, jar):
+def batch(out, jar, targeted=False):
     out.mkdir(parents=True, exist_ok=False)
-    frozen = plan() | {"jar_sha256": sha(jar)}
+    frozen = plan(targeted) | {"jar_sha256": sha(jar)}
+    if targeted and frozen["jar_sha256"] != HEALTHY_JAR_SHA256:
+        raise ValueError("015-2 制品与 015-1 健康场不符")
     write_json(out/"plan.json", frozen)
     attempts = []
-    def attempt(name, seed):
+    def attempt(name, seed=None):
         if attempts:
             time.sleep(60)
         if sha(jar) != frozen["jar_sha256"]:
@@ -267,7 +280,9 @@ def batch(out, jar):
         dest = out/name
         dest.mkdir()
         cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "worker", "--out", str(dest), "--jar", str(jar)]
-        if seed is not None:
+        if targeted:
+            cmd.extend(["--cut", name])
+        elif seed is not None:
             cmd.extend(["--seed", str(seed)])
         print(f"开始 {name}", flush=True)
         with (dest/"task.log").open("x") as log:
@@ -277,9 +292,19 @@ def batch(out, jar):
         attempts.append({"name": name, "status": status, "gate": result.get("health_gate") if result else None,
                          "errors": result["errors"] if result else ["worker_failed"]})
         write_json(out/"attempts.json", attempts)
+        if targeted:
+            return {**attempts[-1], "valid": status == 0 and result is not None and not result["errors"],
+                    **{k: result.get(k) if result else None for k in (
+                        "cut_load", "broker_complete", "cut_accepted", "cut_pending", "missing_first",
+                        "needs_recovery", "recovered", "launch_to_scan_ms", "all_recovered_after_launch_ms",
+                        "db_drained", "drain_ms", "retry_sql_work")}}
         return result if status == 0 else None
-    result = sequence(attempt)
-    if result["qualified_health"]:
+    if targeted:
+        faults = [attempt(name) for name in TARGET_CUTS]
+        result = {"normal_baseline": frozen["baseline"], "faults": faults, "passed": all(r["valid"] for r in faults)}
+    else:
+        result = sequence(attempt)
+    if not targeted and result["qualified_health"]:
         accepted = read(out/f"healthy-{result['qualified_health']}"/"result.json")
         history = frozen["history"]["rounds"]
         result["normal_baseline"] = {
@@ -294,18 +319,22 @@ def batch(out, jar):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("plan")
+    sub.add_parser("plan").add_argument("--targeted", action="store_true")
     for name in ("run", "worker"):
         command = sub.add_parser(name)
         command.add_argument("--jar", type=Path, default=JAR)
         command.add_argument("--out", type=Path, required=True)
         if name == "worker":
-            command.add_argument("--seed", choices=FAULT_SEEDS, type=int)
+            target = command.add_mutually_exclusive_group()
+            target.add_argument("--seed", choices=FAULT_SEEDS, type=int)
+            target.add_argument("--cut", choices=TARGET_CUTS)
+        else:
+            command.add_argument("--targeted", action="store_true")
     rec = sub.add_parser("recount")
     rec.add_argument("attempt", type=Path)
     args = parser.parse_args()
     if args.action == "plan":
-        print(json.dumps(plan(), ensure_ascii=False, indent=2))
+        print(json.dumps(plan(args.targeted), ensure_ascii=False, indent=2))
     elif args.action == "recount":
         work = args.attempt/"report"/NAME
         fault = (work/"interruption.json").exists()
@@ -313,9 +342,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return int(bool(result["errors"]))
     elif args.action == "worker":
-        return worker(args.out.resolve(), args.jar.resolve(), args.seed)
+        return worker(args.out.resolve(), args.jar.resolve(), args.seed, args.cut)
     else:
-        return batch(args.out.resolve(), args.jar.resolve())
+        return batch(args.out.resolve(), args.jar.resolve(), args.targeted)
     return 0
 
 

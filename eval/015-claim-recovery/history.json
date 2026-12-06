@@ -1,0 +1,54 @@
+{
+  "source": "eval/013-admission-rate/raw/013-18/verified.json",
+  "sha256": "c9e1fa63d7e83386e5dc397b81ec3ad44d97c9bc686679a5c6029545949dce53",
+  "rounds": [
+    {
+      "name": "healthy-131703-fixed",
+      "logical_sha256": "10cd4088ef2faa5a691863f6009e1c1873383a820bd3e310e332338fca2e3c5a",
+      "sent": 39745,
+      "accepted": 34367,
+      "entry_p99_ms": 74.07817401690409,
+      "terminal_p99_ms": 152.498693
+    },
+    {
+      "name": "healthy-131703-aimd",
+      "logical_sha256": "10cd4088ef2faa5a691863f6009e1c1873383a820bd3e310e332338fca2e3c5a",
+      "sent": 39745,
+      "accepted": 38771,
+      "entry_p99_ms": 86.01460797945037,
+      "terminal_p99_ms": 269.509033
+    },
+    {
+      "name": "healthy-131704-aimd",
+      "logical_sha256": "2cb37d7f15ea45683067810c709a217ec4fd2cf6ecdb3559b55a8ef95203785e",
+      "sent": 38366,
+      "accepted": 36340,
+      "entry_p99_ms": 92.86628299742006,
+      "terminal_p99_ms": 550.13274
+    },
+    {
+      "name": "healthy-131704-fixed",
+      "logical_sha256": "2cb37d7f15ea45683067810c709a217ec4fd2cf6ecdb3559b55a8ef95203785e",
+      "sent": 38366,
+      "accepted": 33318,
+      "entry_p99_ms": 71.40511000761762,
+      "terminal_p99_ms": 106.895127
+    },
+    {
+      "name": "healthy-131705-fixed",
+      "logical_sha256": "037714c7436105353538f04f3e7d30cd6e20abb33a7df099cecb876684d384d5",
+      "sent": 38543,
+      "accepted": 33850,
+      "entry_p99_ms": 78.87305799522437,
+      "terminal_p99_ms": 261.907579
+    },
+    {
+      "name": "healthy-131705-aimd",
+      "logical_sha256": "037714c7436105353538f04f3e7d30cd6e20abb33a7df099cecb876684d384d5",
+      "sent": 38543,
+      "accepted": 37156,
+      "entry_p99_ms": 82.26904898765497,
+      "terminal_p99_ms": 161.709588
+    }
+  ]
+}

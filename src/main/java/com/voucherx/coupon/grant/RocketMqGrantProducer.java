@@ -15,6 +15,7 @@ import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.remoting.exception.RemotingConnectException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import com.voucherx.admission.CircuitBreaker;
@@ -38,6 +39,8 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
     private final CircuitBreaker breaker;
     /** 记录实际调用及本地拒绝。 */
     private final ClaimPipelineMetrics metrics;
+    /** 中断评测给当前 JVM 分配的代次；空值时沿用正常消息属性。 */
+    private final String evaluationGeneration;
     /** 已成功启动的发送客户端。 */
     private volatile DefaultMQProducer producer;
     /** 客户端是否进入关闭阶段。 */
@@ -47,8 +50,11 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
      * 准备非阻塞首投入口和独立发送熔断器。
      * @param properties 发券发送配置
      * @param metrics 依赖指标
+     * @param evaluationGeneration 评测启动器传入的进程代次，默认空字符串
      */
-    RocketMqGrantProducer(GrantDeliveryProperties properties, ClaimPipelineMetrics metrics) {
+    RocketMqGrantProducer(GrantDeliveryProperties properties, ClaimPipelineMetrics metrics,
+            @Value("${voucherx.eval.delivery-generation:}") String evaluationGeneration) {
+        this.evaluationGeneration = evaluationGeneration;
         this.properties = properties;
         this.metrics = metrics;
         this.breaker = new DependencyCircuitBreaker(properties.breakerWindow(), properties.breakerCooldown(),
@@ -69,7 +75,7 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
             return false;
         }
         try {
-            first.execute(() -> tryAcquireSend(message).ifPresent(permit -> {
+            first.execute(() -> acquire(message, true).ifPresent(permit -> {
                 try (permit) {
                     permit.send();
                 }
@@ -88,6 +94,16 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
      */
     @Override
     public Optional<SendPermit> tryAcquireSend(CouponGrantMessage message) {
+        return acquire(message, false);
+    }
+
+    /**
+     * 取得发送许可，同时保留首投或补发的来源供评测读取。
+     * @param message 要发送的申请号
+     * @param firstAttempt 由首次受理安排的发送为真
+     * @return 本地熔断允许时绑定该次发送的许可
+     */
+    private Optional<SendPermit> acquire(CouponGrantMessage message, boolean firstAttempt) {
         if (!properties.enabled() || stopped) {
             return Optional.empty();
         }
@@ -96,7 +112,7 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
         if (permit.isEmpty()) {
             metrics.recordBreakerRejection(Operation.GRANT_MESSAGE_SEND);
         }
-        return permit.map(value -> new BrokerPermit(message, value));
+        return permit.map(value -> new BrokerPermit(message, value, firstAttempt));
     }
 
     /**
@@ -128,9 +144,10 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
     /**
      * 投递一次原申请号。Broker 返回非成功状态或无法排除已接收时保留未知结果。
      * @param message 原号消息
+     * @param firstAttempt 是否由首次受理安排发送
      * @return 依赖此次是否确认
      */
-    private SendResult sendOnce(CouponGrantMessage message) {
+    private SendResult sendOnce(CouponGrantMessage message, boolean firstAttempt) {
         DefaultMQProducer current;
         try {
             current = client();
@@ -142,6 +159,10 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
         String id = message.claimRequestId().toString();
         Message wire = new Message(properties.topic(), id.getBytes(StandardCharsets.UTF_8));
         wire.setKeys(id);
+        if (!evaluationGeneration.isEmpty()) {
+            wire.putUserProperty("VX_GENERATION", evaluationGeneration);
+            wire.putUserProperty("VX_DELIVERY", firstAttempt ? "first" : "retry");
+        }
         try {
             return current.send(wire, properties.sendTimeout().toMillis()).getSendStatus() == SendStatus.SEND_OK
                     ? SendResult.CONFIRMED
@@ -173,6 +194,8 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
         private final CouponGrantMessage message;
         /** 对应的依赖试探许可。 */
         private final CircuitBreaker.Permit permit;
+        /** 这次许可是否由首次受理触发。 */
+        private final boolean firstAttempt;
         /** 本许可已消费或归还时为真。 */
         private boolean finished;
 
@@ -180,8 +203,10 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
          * 保存发放时约定的消息和调用轮次。
          * @param message 唯一允许发送的消息
          * @param permit 底层许可
+         * @param firstAttempt 首投为真，补发为假
          */
-        private BrokerPermit(CouponGrantMessage message, CircuitBreaker.Permit permit) {
+        private BrokerPermit(CouponGrantMessage message, CircuitBreaker.Permit permit, boolean firstAttempt) {
+            this.firstAttempt = firstAttempt;
             this.message = message;
             this.permit = permit;
         }
@@ -198,7 +223,7 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
             }
             finished = true;
             long started = System.nanoTime();
-            SendResult result = sendOnce(message);
+            SendResult result = sendOnce(message, firstAttempt);
             CallOutcome outcome = switch (result) {
                 case CONFIRMED -> CallOutcome.RESPONDED;
                 case NOT_SENT -> CallOutcome.CONNECTION_FAILED;

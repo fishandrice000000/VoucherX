@@ -54,6 +54,7 @@ final class MySqlPendingClaimRetryJob implements PendingClaimRetryJob {
     @Scheduled(fixedDelayString = "${voucherx.claim.delivery.scan-delay}")
     void scan() {
         if (properties.enabled()) {
+            LOGGER.atDebug().addKeyValue("event", "claim_retry_scan").log("开始查询到期待发申请");
             retryDue(properties.retryBatch());
         }
     }

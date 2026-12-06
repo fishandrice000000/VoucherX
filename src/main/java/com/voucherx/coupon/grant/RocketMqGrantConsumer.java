@@ -172,12 +172,14 @@ final class RocketMqGrantConsumer implements CouponGrantConsumer {
             if (consume(new CouponGrantMessage(requestId)) == Acknowledgement.ACKNOWLEDGE) {
                 resolveExhaustion(requestId);
                 LOGGER.atInfo().addKeyValue("event", "claim_message_ack").addKeyValue("claim_request_id", requestId)
-                        .log("确认发券消息消费");
+                        .addKeyValue("reconsume_times", delivery.getReconsumeTimes()).log("确认发券消息消费");
                 return ConsumeConcurrentlyStatus.CONSUME_SUCCESS;
             }
         } catch (RuntimeException failure) {
             LOGGER.atWarn().addKeyValue("message_id", delivery.getMsgId()).setCause(failure).log("发券消息处理未完成");
         }
+        LOGGER.atDebug().addKeyValue("event", "claim_message_retry").addKeyValue("claim_request_id", requestId)
+                .addKeyValue("reconsume_times", delivery.getReconsumeTimes()).log("要求 Broker 重投发券消息");
         metrics.recordEvent(OperationalEvent.MESSAGE_RETRY);
         if (delivery.getReconsumeTimes() >= properties.maxRedeliveries()) {
             recordExhaustion(requestId, delivery.getMsgId());

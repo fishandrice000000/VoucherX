@@ -337,10 +337,9 @@ class Services:
 class Application:
     """使用已打包应用和指定的可选 Agent 执行一轮。"""
 
-    def __init__(self, services, work, trial, users, label, *, deliver=True, route=None):
+    def __init__(self, services, work, trial, users, label, *, deliver=True, route=None, ports=None):
         self.services, self.work, self.options, self.users = services, work, trial.options, users
-        self.http_port = port()
-        self.management_port = port()
+        self.http_port, self.management_port = ports if ports is not None else (port(), port())
         self.log = work / f"{label}.log"
         options = trial.options
         topic, consumer = route or round_route(trial.name)
@@ -394,6 +393,7 @@ class Application:
                     for key, value in credential.items():
                         payload.write(f"voucherx.dev-auth.credentials[{index}].{key}={value}\n")
             self.log.touch(exist_ok=False)
+            self.launched_at = iso(timespec="microseconds")
             self.process = subprocess.Popen(
                 [*launcher, "java", *self.flags, "-jar", str(self.options.jar), "--spring.config.location=classpath:/",
                  "--spring.config.additional-location=" + credentials.as_uri()],
@@ -704,7 +704,7 @@ def round_route(label):
     return f"VoucherX_S06_{suffix}", f"vx06_{suffix}"
 
 
-def run_round(db, trial, thresholds=None):
+def run_round(db, trial, thresholds=None, *, measure=None):
     label, args = trial.name, trial.options
     print(f"开始 {label}", flush=True)
     work = db.out / label
@@ -758,6 +758,8 @@ def run_round(db, trial, thresholds=None):
             "fixture_accounts": int(db.sql("SELECT COUNT(*) FROM `user`")[0][0]) if args.workload else None,
             "last_claim_account_checked": claim_ids if args.workload and claim_ids else None,
         })
+        if measure is not None:
+            return measure(app, template, activities, duration)
         mysql_before = db.database_counters()
         cpu_before = {"java": cpu_seconds(app.process.pid), "mysql": cpu_seconds(db.mysql_pid)}
         faults = []

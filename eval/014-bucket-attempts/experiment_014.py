@@ -1,4 +1,4 @@
-"""在 WSL 隔离环境运行一对相同尾券负载，或离线预览、复算。"""
+"""在 WSL 隔离环境回放相同尾券负载，或离线预览、复算。"""
 
 import argparse
 from contextlib import contextmanager
@@ -16,7 +16,7 @@ from tail_window import (ACCOUNTS, ATTEMPTS, BUCKETS, QUANTITY, RANDOM_ACCOUNTS,
                          make_plan, read, score, tail_balances)
 import run
 from config import configure
-from evidence import ReconciliationError, fixture_preflight, inspect_receipts, reconcile_business, write_json
+from evidence import ReconciliationError, fixture_preflight, inspect_receipts, percentile, reconcile_business, write_json
 from workload import Workload
 
 HERE = Path(__file__).resolve().parent
@@ -24,7 +24,11 @@ BASE = HERE.parent / "013-admission-rate/013-18.toml"
 sys.path.insert(0, str(HERE.parent / "002-otel-impact"))
 from observe import bucket_snapshot
 
-def configure_pair(out, jar, rows, random_accounts):
+TRIO = (24, 16, 8)
+SLA_FAILURES = {"drain_sla", "grant_sla", "entry_sla"}
+
+
+def configure_pair(out, jar, rows, random_accounts, budgets=(16, 2)):
     base = tomllib.loads(BASE.read_text())
     environment = {k: base["environment"][k] for k in ("jvm", "redis", "rocketmq", "cpu")}
     accounts = RANDOM_ACCOUNTS if random_accounts else ACCOUNTS
@@ -34,7 +38,7 @@ def configure_pair(out, jar, rows, random_accounts):
                 "fixtures": {"activity_count": 1, "buckets": BUCKETS, "quantity_per_activity": QUANTITY,
                              "max_users": accounts, "user_distribution": "uniform" if random_accounts else "round-robin",
                              "claim_users": accounts},
-                "rounds": [{"name": f"budget-{n}", "app": {ATTEMPTS: n}} for n in (16, 2)]}
+                "rounds": [{"name": f"budget-{n}", "app": {ATTEMPTS: n}} for n in budgets]}
     args = configure({"out": out, "jar": jar}, run.ROOT, document_override=document)
     for trial in args.rounds.values():
         trial.options.workload = Workload(tuple(rows), accounts, 0, QUANTITY, digest(rows))
@@ -177,7 +181,7 @@ def run_trial(db, trial, rows, random_accounts):
     return result
 
 
-def pair_report(results):
+def pair_report(results, order=(16, 2)):
     metrics = ("accepted", "granted", "remaining", "empty_first_success", "grant_p99_ms", "last_coupon_ms",
                "last_32_ms", "drain_ms", "updates_per_grant", "queries_per_grant")
     rows = {}
@@ -185,15 +189,26 @@ def pair_report(results):
         rows[budget] = {**{k: result[k] for k in metrics}, "contention": result["event_counts"]["grant_contention"],
                         "invalid": result["invalid"], "failures": result["failures"],
                         "short_of_target": result["short_of_target"]}
-    delta = {}
-    if set(rows) == {2, 16}:
-        for key in (*metrics, "contention"):
-            left, right = rows[16][key], rows[2][key]
-            delta[key] = right - left if left is not None and right is not None else None
-    comparable = (set(rows) == {2, 16} and all(not row["invalid"] and not row["short_of_target"]
-                  and all(f in {"drain_sla", "grant_sla", "entry_sla"} for f in row["failures"])
+    if tuple(order) == TRIO:
+        for budget, result in results.items():
+            waits = result["confirmation_pairs"]["paired_ms"].values()
+            rows[budget].update(confirmation_p50_ms=percentile(waits, .5),
+                                waited_at_least_5s=sum(ms >= 5000 for ms in waits))
+        metrics += ("confirmation_p50_ms", "waited_at_least_5s")
+    comparable = (set(rows) == set(order) and all(not row["invalid"] and not row["short_of_target"]
+                  and all(f in SLA_FAILURES for f in row["failures"])
                   for row in rows.values()))
-    return {"order": list(results), "full_tail_comparable": comparable, "rounds": rows, "delta_2_minus_16": delta}
+    report = {"order": list(results), "full_tail_comparable": comparable, "rounds": rows}
+    for budget in order:
+        if budget == 16:
+            continue
+        delta = {}
+        if 16 in rows and budget in rows:
+            for key in (*metrics, "contention"):
+                left, right = rows[16][key], rows[budget][key]
+                delta[key] = right - left if left is not None and right is not None else None
+        report[f"delta_{budget}_minus_16"] = delta
+    return report
 
 
 def execute(args, order, rows, random_accounts):
@@ -222,11 +237,16 @@ def execute(args, order, rows, random_accounts):
                 for value in mask.values():
                     run.require_cpu_mask(run.parse_cpu_list(value, name), args.cpu.service, name)
             results[budget] = run_trial(db, trial, rows, random_accounts)
-        report = pair_report(results)
+        report = pair_report(results, order)
         write_json(args.out / "pair.json", report)
-        if results[budget]["invalid"] or any(
-                f not in {"drain_sla", "grant_sla", "entry_sla"} for f in results[budget]["failures"]):
+        invalid = results[budget]["invalid"]
+        if tuple(order) == TRIO:
+            # SQL 摘要单独失配仍保留原标记，完成其余独立场后统一反馈。
+            invalid = [f for f in invalid if f != "stock_sql_coverage" and not f.startswith("stock_sql_counters:")]
+        if invalid or set(results[budget]["failures"]) - SLA_FAILURES:
             raise RuntimeError(f"{trial.name} 计量、正确性或排空证据异常，详见 {work}")
+    if any(r["invalid"] for r in results.values()):
+        raise RuntimeError(f"本批次已结束，库存 SQL 计数未通过校验，详见 {args.out}")
     return report
 
 
@@ -234,33 +254,41 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "pilot", "reverse", "review"))
     parser.add_argument("--random-accounts", action="store_true", help="从满库存起用同一组均匀抽样的不重复账号回放两场")
+    parser.add_argument("--random-trio", action="store_true", help="按 24、16、8 各运行一场随机账号负载")
     parser.add_argument("--out", type=Path, help="执行的全新目录；复算时指定已有配对目录")
     parser.add_argument("--jar", type=Path, default=run.ROOT / "target/voucherx-0.1.0-SNAPSHOT.jar")
     cli = parser.parse_args()
+    if cli.random_trio and cli.action not in ("plan", "pilot"):
+        parser.error("--random-trio 用于 plan 或 pilot；review 自动读取归档顺序")
     if cli.action == "review":
         if not cli.out:
             parser.error("review 需要 --out 指定回收目录")
         order = read(cli.out / "environment.json")["order"]
         results = {n: score(cli.out / f"budget-{n}", n) for n in order
                    if (cli.out / f"budget-{n}/database-after.json").is_file()}
-        report = {**pair_report(results), "missing_rounds": [n for n in order if n not in results]}
+        report = {**pair_report(results, order), "missing_rounds": [n for n in order if n not in results]}
     else:
-        rows = make_plan(cli.random_accounts)
+        random_accounts = cli.random_accounts or cli.random_trio
+        budgets = TRIO if cli.random_trio else (16, 2)
+        order = budgets[::-1] if cli.action == "reverse" else budgets
+        rows = make_plan(random_accounts)
         out = cli.out
         if out is None and "VOUCHERX_RESULT_DIR" in os.environ:
             out = Path(os.environ["VOUCHERX_RESULT_DIR"]) / "report"
         if out is None and cli.action != "plan":
             parser.error("执行需要 --out 或远程任务的 VOUCHERX_RESULT_DIR")
-        args = configure_pair(out or Path(f"/tmp/voucherx-014-preview-{os.getpid()}"), cli.jar, rows, cli.random_accounts)
+        args = configure_pair(out or Path(f"/tmp/voucherx-014-preview-{os.getpid()}"), cli.jar, rows, random_accounts, budgets)
         if cli.action == "plan":
             balances = tail_balances(1, rows)
-            report = {"pilot": [16, 2], "reverse": [2, 16], "logical_sha256": digest(rows), "prepare": QUANTITY - TAIL,
+            report = {"pilot": budgets, "logical_sha256": digest(rows), "prepare": QUANTITY - TAIL,
                       "tail": TAIL, "empty_first": sum(balances[f"1/{r['first_bucket']}"] == 0
                                                        for r in rows if r["phase"] == "tail"),
                       "tail_batches": 16, "batch_size": 16, "spacing_ms": 100, "cpu": args.cpu.requested,
                       "effective_app": {k: t.options.app for k, t in args.rounds.items()}}
+            if not cli.random_trio:
+                report["reverse"] = [2, 16]
         else:
-            report = execute(args, [16, 2] if cli.action == "pilot" else [2, 16], rows, cli.random_accounts)
+            report = execute(args, order, rows, random_accounts)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

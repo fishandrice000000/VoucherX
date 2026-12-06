@@ -126,6 +126,24 @@ class TailWindowTest(unittest.TestCase):
             self.assertIsNone(result["last_32_ms"])
             self.assertFalse(exp.pair_report({16: result, 2: result})["full_tail_comparable"])
 
+    def test_trio_uses_current_baseline_and_retains_sql_gap(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            self.archive(work)
+            baseline = score(work, 16)
+            large = {**baseline, "grant_p99_ms": baseline["grant_p99_ms"] + 20}
+            small = {**baseline, "grant_p99_ms": baseline["grant_p99_ms"] - 10, "invalid": ["stock_sql_coverage"]}
+            partial = exp.pair_report({24: large}, exp.TRIO)
+            self.assertFalse(partial["full_tail_comparable"])
+            self.assertEqual({}, partial["delta_24_minus_16"])
+            report = exp.pair_report({24: large, 16: baseline, 8: small}, exp.TRIO)
+            self.assertFalse(report["full_tail_comparable"])
+            self.assertEqual([24, 16, 8], report["order"])
+            self.assertEqual(20, report["delta_24_minus_16"]["grant_p99_ms"])
+            self.assertEqual(-10, report["delta_8_minus_16"]["grant_p99_ms"])
+            self.assertEqual(0, report["rounds"][8]["waited_at_least_5s"])
+            self.assertEqual(["stock_sql_coverage"], report["rounds"][8]["invalid"])
+
     def test_missing_terminal_and_sql_are_invalid(self):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)

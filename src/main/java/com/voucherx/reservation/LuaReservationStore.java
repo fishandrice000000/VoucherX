@@ -138,7 +138,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
                         command.requestId().toString(), redisServerId, timeKey(command.arrivedAt()),
                         Boolean.toString(allowNewReservation),
                         Integer.toString(properties.tokenCapacity()),
-                        Long.toString(properties.inspectionDelay().toMillis()));
+                        Long.toString(properties.inspectionDelay().toMillis()), command.membership().name());
                 report(permit, started, CallOutcome.RESPONDED);
                 return switch (result.split(":", 2)[0]) {
                     case "NEW" -> new ClaimReservationResult.Held(new ClaimReservation(command.activityId(),
@@ -523,6 +523,18 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     }
 
     /**
+     * 按目标实例和活动版本执行幂等停占。
+     * @param version 要停止新占的版本
+     * @param serverId Redis 运行实例
+     * @return 同一实例已封住新占时为真
+     * @throws ResultUnavailableException Redis 无法确认停占
+     */
+    @Override
+    public boolean stopNewReservations(ActivityVersion version, String serverId) throws ResultUnavailableException {
+        return "STOPPED".equals(versionCall("stop", version, serverId));
+    }
+
+    /**
      * 对照主库持久授权核实 READY 的初始名额和时段。
      * @param version 主库目标版
      * @param serverId 对应实例
@@ -579,7 +591,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
      * @return 已确认的答复
      * @throws ResultUnavailableException 连接或执行失败
      */
-    private String call(String... arguments) throws ResultUnavailableException {
+    String call(String... arguments) throws ResultUnavailableException {
         try {
             return execute(commands(), arguments);
         } catch (RedisException failure) {

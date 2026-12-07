@@ -8,7 +8,7 @@ import com.voucherx.common.ResultUnavailableException;
 public interface ActivityEntryService {
 
     /**
-     * 持有预占却确认主库售罄时，先按原版本暂停 Redis 新预占，再有条件地将同版主库行置为暂停核查。差异条目保留到恢复任务接手。
+     * 持有预占却确认主库售罄时，先按版本持久登记停占意图，再在实际 Redis 进程封住该版本，新占停止后确认主库暂停。差异条目保留到恢复任务接手。
      *
      * @param version 发现差异时的活动与原预占版本
      * @throws ResultUnavailableException 无法确认暂停或核查进度，后续按主库和原版条目继续

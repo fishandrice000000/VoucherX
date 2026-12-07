@@ -23,12 +23,81 @@ local function keys(id, v)
     local base = prefix .. 'activity:' .. id .. ':' .. v
     return base, base .. ':holders', base .. ':due', base .. ':claimed', base .. ':arrivals'
 end
+-- A filter is trusted only on the Redis process that built and published it.
+-- The two bitmap keys share a fixed size so eviction cannot masquerade as an empty filter.
+local filterBase = prefix .. 'claim-filter:'
+local bitmap, staging = filterBase .. 'bits', filterBase .. 'building'
+local published, lease = filterBase .. 'ready', filterBase .. 'owner'
+local bitCount = 16777216
+local function fullBitmap(key)
+    return redis.call('TYPE', key)['ok'] == 'string' and redis.call('STRLEN', key) == bitCount / 8
+end
+local function readyFilter()
+    return typeIs(published, 'string') and redis.call('GET', published) == server and fullBitmap(bitmap)
+end
+local function bloom(key, request, add)
+    local hash = redis.sha1hex(request)
+    local first = tonumber(string.sub(hash, 1, 6), 16)
+    local step = 2 * tonumber(string.sub(hash, 7, 12), 16) + 1
+    for i = 0, 5 do
+        local offset = (first + i * step) % bitCount
+        if add then
+            redis.call('SETBIT', key, offset, 1)
+        elseif redis.call('GETBIT', key, offset) == 0 then
+            return false
+        end
+    end
+    return true
+end
 local function globalValid()
     if not typeIs(ledger, 'hash') or not typeIs(active, 'hash') or not typeIs(directory, 'set') then
         return false
     end
     local e, count = unpack(redis.call('HMGET', ledger, 'server', 'count'))
     return e == server and count == tostring(redis.call('HLEN', active))
+end
+if op == 'index-probe' then
+    if not readyFilter() then return 'BUILD' end
+    local base = prefix .. 'activity:' .. ARGV[2]
+    local v = activity ~= '0' and typeIs(base .. ':current', 'string') and redis.call('GET', base .. ':current')
+    local route = ''
+    if v and positiveLong(v) then
+        local meta = base .. ':' .. v
+        if typeIs(meta, 'hash') and redis.call('HGET', meta, 'route-server') == server then
+            local state = redis.call('HGET', meta, 'state')
+            if state == 'ENABLED' or state == 'PAUSED' then route = v .. '|' .. state end
+        end
+    end
+    return (bloom(bitmap, ARGV[3], false) and 'MAYBE' or 'NO') .. '|' .. server .. '|' .. route
+end
+if op == 'index-begin' then
+    if readyFilter() then return 'READY' end
+    if not redis.call('SET', lease, ARGV[2], 'NX', 'PX', 10000) then return 'WAIT' end
+    redis.call('DEL', published, staging)
+    redis.call('SETBIT', staging, bitCount - 1, 0)
+    return server
+end
+if op == 'index-active' or op == 'index-add' or op == 'index-publish' then
+    if server ~= ARGV[3] or redis.call('GET', lease) ~= ARGV[2] or not fullBitmap(staging) then
+        return 'LOST'
+    end
+    if (op == 'index-active' or op == 'index-publish')
+            and redis.call('EXISTS', ledger, active, directory) > 0 and not globalValid() then
+        return 'LOST'
+    end
+    redis.call('PEXPIRE', lease, 10000)
+    if op == 'index-active' then
+        local page = redis.call('HSCAN', active, ARGV[4], 'COUNT', 256)
+        for i = 1, #page[2], 2 do bloom(staging, page[2][i], true) end
+        return page[1]
+    elseif op == 'index-add' then
+        for i = 4, #ARGV do bloom(staging, ARGV[i], true) end
+    else
+        redis.call('RENAME', staging, bitmap)
+        redis.call('SET', published, server)
+        redis.call('DEL', lease)
+    end
+    return 'OK'
 end
 -- A rate change settles elapsed time at the previous rate before switching the clock.
 local function refill(capacity, rate, credit, previous, now)
@@ -125,6 +194,22 @@ local activityKey = prefix .. 'activity:' .. activity
 local pointer = activityKey .. ':current'
 local floorKey = activityKey .. ':min-version'
 local clearedKey = activityKey .. ':cleared-before'
+local stoppedKey = activityKey .. ':stopped-through:' .. server
+if op == 'stop' then
+    if server ~= ARGV[4] then return 'UNTRUSTED' end
+    local stopped = redis.call('GET', stoppedKey)
+    if not stopped or older(stopped, version) then redis.call('SET', stoppedKey, version) end
+    local meta = keys(activity, version)
+    if typeIs(meta, 'hash') then
+        local state = redis.call('HGET', meta, 'state')
+        if state == 'READY' or state == 'ENABLED' then redis.call('HSET', meta, 'state', 'PAUSED') end
+    end
+    return 'STOPPED'
+end
+local function stoppedVersion()
+    local stopped = redis.call('GET', stoppedKey)
+    return stopped and not older(stopped, version)
+end
 if not typeIs(pointer, 'string') or not typeIs(floorKey, 'string') then
     return 'UNTRUSTED'
 end
@@ -265,6 +350,13 @@ if current ~= version then
     end
     return 'UNTRUSTED'
 end
+if op == 'cache-route' then
+    if server == ARGV[4] and state == ARGV[5] and (state == 'ENABLED' or state == 'PAUSED') then
+        redis.call('HSET', meta, 'route-server', server)
+        return 'OK'
+    end
+    return 'UNTRUSTED'
+end
 if op == 'state' then
     return state == 'ABSENT' and 'UNTRUSTED' or state
 end
@@ -279,6 +371,7 @@ if state == 'ABSENT' or state == 'UNTRUSTED' then
     return 'UNTRUSTED'
 end
 if op == 'check-ready' or op == 'enable' then
+    if stoppedVersion() then return 'PAUSED' end
     if server ~= ARGV[4] then
         return 'UNTRUSTED'
     end
@@ -373,6 +466,10 @@ if mapped then
 elseif owner == request then
     return 'UNTRUSTED'
 end
+-- A competing submission may have settled since the frontend saw a definite negative.
+if op == 'reserve' and not mapped and (ARGV[11] == 'ABSENT' or ARGV[11] == 'MAYBE') then
+    if not readyFilter() or (ARGV[11] == 'ABSENT' and bloom(bitmap, request, false)) then return 'RECHECK' end
+end
 if owner and (redis.call('HGET', active, owner) ~= tuple or not redis.call('ZSCORE', due, user .. ':' .. owner)) then
     return 'UNTRUSTED'
 end
@@ -418,7 +515,7 @@ local arrived = ARGV[7]
 if arrived < redis.call('HGET', meta, 'start') or arrived >= redis.call('HGET', meta, 'end') then
     return 'OUTSIDE_CLAIM_WINDOW'
 end
-if state ~= 'ENABLED' then
+if state ~= 'ENABLED' or stoppedVersion() then
     return 'PAUSED'
 end
 if redis.call('SISMEMBER', claimed, user) == 1 then
@@ -448,6 +545,9 @@ if credit < 1000 then
     return 'OVERLOADED'
 end
 if not typeIs(arrivals, 'hash') then return 'UNTRUSTED' end
+-- Mark before creating any hold. A failed reservation may leave harmless extra bits.
+if readyFilter() then bloom(bitmap, request, true) end
+if redis.call('EXISTS', lease) == 1 and fullBitmap(staging) then bloom(staging, request, true) end
 redis.call('HSET', arrivals, request, arrived)
 redis.call('HINCRBY', meta, 'quota', -1)
 redis.call('HSET', holders, user, request)

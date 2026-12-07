@@ -70,6 +70,7 @@ import com.voucherx.coupon.grant.CouponGrantConsumer.Acknowledgement;
 import com.voucherx.coupon.grant.CouponGrantMessage;
 import com.voucherx.coupon.grant.CouponGrantProducer;
 import com.voucherx.coupon.grant.CouponGrantService;
+import com.voucherx.reservation.ClaimEntryIndex;
 import com.voucherx.reservation.ClaimReservation;
 import com.voucherx.reservation.ClaimReservationResult;
 import com.voucherx.reservation.RedisReservationStore;
@@ -145,6 +146,9 @@ final class ClaimDeliveryIT {
     /** 观察正常 Redis 调用，并只在指定号的边界注入确认丢失。 */
     @MockitoSpyBean
     private RedisReservationStore reservations;
+    /** 与入口共用的全局原号过滤器和路由。 */
+    @Autowired
+    private ClaimEntryIndex index;
     /** 劫持指定版的暂停动作来验证 ACK 后的持久接续。 */
     @Autowired
     private RedisReservationVersionStore versions;
@@ -558,6 +562,10 @@ final class ClaimDeliveryIT {
         doReturn(true).when(versions).enableIfReady(eq(new ActivityVersion(activity, 1)), anyString(), anyLong(),
                 any());
         redis("HSET", metadata, "state", "READY");
+        long stopping = publish(1);
+        var pending = new ActivityVersion(stopping, 1);
+        assertThat(activityRows.requestPause(pending)).isOne();
+        assertThat(versions.stopNewReservations(pending, oldServer)).isTrue();
         assertThat(redis("SAVE")).isEqualTo("OK");
         redis("HSET", metadata, "state", "ENABLED");
         assertThat(reserve(command(activity, 901, id)))
@@ -572,6 +580,13 @@ final class ClaimDeliveryIT {
         recovery.recover(new ActivityVersion(activity, 1));
         await().atMost(Duration.ofSeconds(10))
                 .untilAsserted(() -> assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION"));
+        recovery.recover(pending);
+        var fenced = activityRows.findClaimEntry(stopping).orElseThrow();
+        assertThat(fenced.pauseRequested()).isFalse();
+        assertThat(fenced.redisServerId()).isNull();
+        assertThat(fenced.entryState()).isEqualTo(com.voucherx.activity.ActivityEntryState.PAUSED_FOR_INSPECTION);
+        assertThat(redis("GET", "voucherx:activity:" + stopping + ":stopped-through:" + versions.serverId()))
+                .isEqualTo("1");
         assertThat(queries.findForUser(901, id)).isEmpty();
         assertThat(redis("HGET", "voucherx:activity:" + activity + ":1", "quota")).isEqualTo("1");
         assertThat(redis("HLEN", "voucherx:activity:" + activity + ":1:holders")).isEqualTo("0");
@@ -596,7 +611,7 @@ final class ClaimDeliveryIT {
         assertThat(grants.grantCoupon(other)).isInstanceOf(com.voucherx.coupon.grant.CouponGrantResult.Granted.class);
 
         doThrow(new ResultUnavailableException(new IllegalStateException("截断 Redis 暂停")))
-                .when(versions).pauseIfCurrent(version);
+                .when(versions).stopNewReservations(eq(version), anyString());
         var acknowledgement = new CompletableFuture<CouponGrantConsumer.Acknowledgement>();
         doAnswer(invocation -> {
             var result = (CouponGrantConsumer.Acknowledgement) invocation.callRealMethod();
@@ -684,6 +699,172 @@ final class ClaimDeliveryIT {
     }
 
     /**
+     * 使用真实令牌桶拒绝不同的新号，按 Mapper 实际调用核对两类前置查询，再构造同等负载下的布隆误判。
+     * @throws Exception 无法控制真实组件或读取 HTTP 结果
+     */
+    @Test
+    void skipsBothWarmEntryReadsAndConfirmsBloomFalsePositives() throws Exception {
+        long activity = publish(5);
+        UUID fresh = UUID.randomUUID();
+        UUID collision = UUID.randomUUID();
+        assertThat(submit(activity, UUID.randomUUID(), "user-fixture", true).status()).isEqualTo(409);
+        assertThat(index.lookup(activity, fresh).route()).isNotNull();
+        String ledger = "voucherx:reservation-ledger:" + versions.serverId();
+        String script = """
+                local h=redis.sha1hex(ARGV[1])
+                local a=tonumber(string.sub(h,1,6),16)
+                local b=tonumber(string.sub(h,7,12),16)*2+1
+                for i=0,5 do redis.call('SETBIT',KEYS[1],(a+i*b)%16777216,1) end
+                return 1
+                """;
+        redis("EVAL", script, "1", "voucherx:claim-filter:bits", collision.toString());
+        assertThat(index.lookup(activity, collision).maybe()).isTrue();
+        var requestReads = new AtomicInteger();
+        var activityReads = new AtomicInteger();
+        sqlProbe.on(ClaimRequestMapper.class, "findById", invocation -> {
+            UUID id = (UUID) ((Map<?, ?>) invocation.getArgs()[1]).get("requestId");
+            if (id.equals(fresh) || id.equals(collision)) {
+                requestReads.incrementAndGet();
+            }
+            return invocation.proceed();
+        });
+        sqlProbe.on(CouponActivityMapper.class, "findClaimEntry", invocation -> {
+            if (((Map<?, ?>) invocation.getArgs()[1]).get("activityId").equals(activity)) {
+                activityReads.incrementAndGet();
+            }
+            return invocation.proceed();
+        });
+        try {
+            redis("HSET", ledger, "credit", "0", "last", Long.toString(System.currentTimeMillis() + 60000));
+            assertThat(submit(activity, fresh, "user-fixture", false).body().path("code").asString()).isEqualTo("BUSY");
+            assertThat(request("GET", "/api/claims/" + fresh, "user-fixture", "").status()).isEqualTo(404);
+            assertThat(requestReads).hasValue(0);
+            assertThat(submit(activity, collision, "user-fixture", false).body().path("code").asString())
+                    .isEqualTo("BUSY");
+            verify(reservations).reserveOrReuse(argThat(cmd -> fresh.equals(cmd.requestId())),
+                    eq(new ActivityVersion(activity, 1)), anyString(), eq(true));
+            assertThat(requestReads).hasValue(1);
+            assertThat(activityReads).hasValue(0);
+            assertThat(index.lookup(activity, fresh).maybe()).isFalse();
+            assertThat(redis("HGET", "voucherx:activity:" + activity + ":1", "quota")).isEqualTo("5");
+        } finally {
+            sqlProbe.clear();
+            redis("HDEL", ledger, "credit", "last");
+        }
+    }
+
+    /**
+     * 过滤器丢失时健康 Redis 上的持有者租约阻止逐笔回退；接手后恢复已结清与仅有 Redis 占用的原号。
+     * @throws Exception 无法等待租约、查询或真实发券
+     */
+    @Test
+    void rebuildsSettledAndActiveNumbersWithoutPerRequestFallback() throws Exception {
+        long activity = publish(2);
+        UUID settled = UUID.randomUUID();
+        UUID held = UUID.randomUUID();
+        assertThat(submit(activity, settled, "user-fixture", false).status()).isIn(200, 202);
+        long coupon = awaitCoupon(settled);
+        String active = "voucherx:active-claims:" + versions.serverId();
+        await().atMost(Duration.ofSeconds(5)).until(() -> redis("HEXISTS", active, settled.toString()).equals("0"));
+        // 旧 CLOSED 原号跨过 256 条的分页边界。用按二进制主键排序后最大的号核对末页。
+        List<String> history = java.util.stream.IntStream.range(0, 257)
+                .mapToObj(i -> UUID.randomUUID().toString()).sorted().toList();
+        String closed = history.getLast();
+        jdbc.batchUpdate("""
+                INSERT INTO claim_request (request_id, activity_id, user_id, reservation_version, status, completed_at)
+                VALUES (UUID_TO_BIN(?), ?, 901, 1, 'CLOSED', UNIX_TIMESTAMP())
+                """, history.stream().map(id -> new Object[] { id, activity }).toList());
+        assertThat(reserve(command(activity, 902, held))).isInstanceOf(ClaimReservationResult.Held.class);
+        String owner = "voucherx:claim-filter:owner";
+        redis("SET", owner, "abandoned-worker", "PX", "10000");
+        redis("DEL", "voucherx:claim-filter:bits");
+        var reads = new AtomicInteger();
+        sqlProbe.on(ClaimRequestMapper.class, "findById", call -> {
+            if (settled.equals(((Map<?, ?>) call.getArgs()[1]).get("requestId"))) {
+                reads.incrementAndGet();
+            }
+            return call.proceed();
+        });
+        try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var post = callers.submit(() -> submit(activity, settled, "user-fixture", true));
+            var get = callers.submit(() -> request("GET", "/api/claims/" + settled, "user-fixture", ""));
+            assertThat(post.get(5, TimeUnit.SECONDS).status()).isEqualTo(503);
+            assertThat(get.get(5, TimeUnit.SECONDS).status()).isEqualTo(503);
+            assertThat(reads).hasValue(0);
+        } finally {
+            sqlProbe.clear();
+            redis("PEXPIRE", owner, "1");
+        }
+        assertThat(index.lookup(activity, settled).maybe()).isTrue();
+        assertThat(index.lookup(activity, held).maybe()).isTrue();
+        assertThat(request("GET", "/api/claims/" + closed, "user-fixture", "").body().path("status").asString())
+                .isEqualTo("CLOSED");
+        assertThat(awaitCoupon(settled)).isEqualTo(coupon);
+        assertThat(submit(activity, held, "other-fixture", true).status()).isIn(200, 202);
+    }
+
+    /**
+     * 同版停占成功后丢失 Java 回执，新号已被挡住，进程从持久待办补确认，旧占用仍能登记。
+     * @throws Exception 无法控制或核对原占用
+     */
+    @Test
+    void confirmsAnAlreadyExecutedPauseWithoutLosingTheOriginalHold() throws Exception {
+        long activity = publish(2);
+        UUID held = UUID.randomUUID();
+        var version = new ActivityVersion(activity, 1);
+        assertThat(reserve(command(activity, 901, held))).isInstanceOf(ClaimReservationResult.Held.class);
+        var once = new AtomicBoolean(true);
+        doReturn(false).doAnswer(call -> {
+            Object reply = call.callRealMethod();
+            if (once.getAndSet(false)) {
+                throw new ResultUnavailableException(new IllegalStateException("丢失已执行的停占回执"));
+            }
+            return reply;
+        }).when(versions).stopNewReservations(eq(version), anyString());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> entries.pauseForInspection(version))
+                .isInstanceOf(ResultUnavailableException.class);
+        assertThat(activityRows.findClaimEntry(activity).orElseThrow().pauseRequested()).isTrue();
+        assertThat(versions.readState(version)).isEqualTo(RedisReservationVersionStore.State.ENABLED);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> entries.pauseForInspection(version))
+                .isInstanceOf(ResultUnavailableException.class);
+        var waiting = activityRows.findClaimEntry(activity).orElseThrow();
+        assertThat(waiting.pauseRequested()).isTrue();
+        assertThat(waiting.pauseTargetServer()).isEqualTo(versions.serverId());
+        assertThat(reserve(command(activity, 902, UUID.randomUUID())))
+                .isEqualTo(ClaimReservationResult.Problem.VERSION_NOT_READY);
+        assertThat(submit(activity, held, "user-fixture", true).status()).isIn(200, 202);
+        recovery.recover(version);
+        var done = activityRows.findClaimEntry(activity).orElseThrow();
+        assertThat(done.pauseRequested()).isFalse();
+        assertThat(done.pauseTargetServer()).isNull();
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+    }
+
+    /**
+     * 让实际 Redis 超过命令超时，已受理的原号通过 POST 和 GET 各自的主库预算返回本人原券。
+     * @throws Exception 独立组件、客户端或查询故障
+     */
+    @Test
+    void readsAnAcceptedNumberDuringRedisTimeouts() throws Exception {
+        long activity = publish(1);
+        UUID id = UUID.randomUUID();
+        assertThat(submit(activity, id, "user-fixture", false).status()).isIn(200, 202);
+        long coupon = awaitCoupon(id);
+        redis("CLIENT", "PAUSE", "3200", "ALL");
+        try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var post = callers.submit(() -> submit(activity, id, "user-fixture", true));
+            var get = callers.submit(() -> request("GET", "/api/claims/" + id, "user-fixture", ""));
+            for (var pending : List.of(post, get)) {
+                Reply reply = pending.get(6, TimeUnit.SECONDS);
+                assertThat(reply.status()).isEqualTo(200);
+                assertThat(reply.body().path("coupon").path("id").asLong()).isEqualTo(coupon);
+            }
+        } finally {
+            redis("PING");
+        }
+    }
+
+    /**
      * 已读到可信查无后基线若消失，仍返回待确认。
      * @throws Exception 无法读取中间件及 HTTP
      */
@@ -714,6 +895,7 @@ final class ClaimDeliveryIT {
         var version = new ActivityVersion(activity, 1);
         UUID id = UUID.randomUUID();
         String actual = versions.serverId();
+        index.lookup(activity, id);
         String different = ("0".equals(actual.substring(0, 1)) ? "1" : "0") + actual.substring(1);
         String metadata = "voucherx:activity:" + activity + ":1";
         jdbc.update("UPDATE coupon_activity SET redis_server_id = ? WHERE id = ?", different, activity);

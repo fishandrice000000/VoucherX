@@ -62,11 +62,42 @@ public interface CouponActivityMapper {
     }
 
     /**
+     * 找出仍可用旧进程凭据登记的活动，每页最多 128 条。
+     * @param server 唯一 Redis 端点当前运行标识
+     * @return 主库中与当前进程不同的活动绑定
+     */
+    List<RedisBinding> findOtherBindings(@Param("server") String server);
+
+    /**
+     * 按查询时的三项条件撤销旧实例，活动在等待封版期间保留原暂停待办。
+     * @param binding 分页实际查到的原绑定
+     * @return 成功撤销时为一
+     */
+    int revokeBinding(@Param("binding") RedisBinding binding);
+
+    /**
+     * 主库活动行已有的 Redis 授权。
+     * @param activity 活动编号
+     * @param version 活动的预占版本
+     * @param server 可信 Redis 实例
+     */
+    record RedisBinding(long activity, long version, String server) {
+    }
+
+    /**
+     * 提交同版可信暂停意图，恢复任务可跨进程中断重试。
+     * @param version 要停止新占的活动版本
+     * @return 首次登记待办时为一
+     */
+    int requestPause(@Param("version") ActivityVersion version);
+
+    /**
      * 暂停仍为目标版本的主库受理，已有发券结果不受影响。
-     * @param version 已有停放依据的活动版本
+     * @param version 已执行停占的活动版本
+     * @param target 持久意图中指定的原实例，连续性撤销后的封版可为空
      * @return 活动状态实际变化时为一
      */
-    int pauseVersion(@Param("version") ActivityVersion version);
+    int pauseVersion(@Param("version") ActivityVersion version, @Param("target") String target);
 
     /**
      * 暂停已失去连续性证据的版本，同时撤销该版的 Redis 实例基线。
@@ -157,9 +188,11 @@ public interface CouponActivityMapper {
      * @param redisServerId 当前版本的 Redis 实例基线，为空表示无可信基线
      * @param claimWindow 首次登记所需的活动领取时段
      * @param prepareQuota 主库授权写入的初始名额，为空表示尚未授予准备资格
+     * @param pauseRequested 已持久要求停止新占，等待 Redis 执行确认
+     * @param pauseTargetServer 普通暂停必须确认的目标实例
      */
     record ClaimEntry(long reservationVersion, ActivityEntryState entryState, String redisServerId,
-            TimeWindow claimWindow, Long prepareQuota) {
+            TimeWindow claimWindow, Long prepareQuota, boolean pauseRequested, String pauseTargetServer) {
         /**
          * 判断是否已持久授权准备。
          * @return 初始名额已有持久记录时为真，零也属于授权

@@ -20,7 +20,7 @@ public interface ClaimController {
     String USER_ID = "voucherx.userId";
 
     /**
-     * 普通提交和只读核实都先查主库。原号核实只读取原占用，可信未命中返回 409 RESERVATION_NOT_FOUND，可用原号另行普通提交。已发预占命令或提交结果未知返回 503 OUTCOME_UNKNOWN。
+     * 普通提交和原号核实共用预占原号过滤器，可能已有记录时查主库。原号核实只读取原占用，可信未命中返回 409 RESERVATION_NOT_FOUND，可用原号另行普通提交。已发预占命令或提交结果未知返回 503 OUTCOME_UNKNOWN。
      * <p>领取窗口外、已领、临时无名额、另一在途号或归属冲突返回 409，活动不存在返回 404。入口未就绪、依赖不可用及对新预占的繁忙拒绝返回 503。
      *
      * @param userId 认证层写入的用户编号
@@ -35,8 +35,8 @@ public interface ClaimController {
             @RequestBody SubmitRequest request);
 
     /**
-     * 只读本人主库申请，成功时附原券，失败时附业务原因。该号不存在或属于其他用户时统一返回 404 CLAIM_NOT_FOUND，主库无法核实时返回 503 TEMPORARILY_UNAVAILABLE。
-     * 查询答复使用 {@code Cache-Control: no-store}，下次按号核实时重新读取主库。
+     * 先用过滤器排除全新号，可能已预占时读取本人主库申请，成功时附原券，失败时附业务原因。该号不存在或属于其他用户时统一返回 404 CLAIM_NOT_FOUND，主库无法核实时返回 503 TEMPORARILY_UNAVAILABLE。
+     * 查询答复使用 {@code Cache-Control: no-store}，每次查询重新判断。
      *
      * @param userId 认证层写入的用户编号
      * @param requestId 客户端保存的 UUIDv4 申请号

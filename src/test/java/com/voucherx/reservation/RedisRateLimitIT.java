@@ -81,6 +81,47 @@ final class RedisRateLimitIT {
     }
 
     /**
+     * 两个重建者竞争同一个租约，已过期的所有者不能写入或发布。分页中新增的原号进入待发布位图。
+     * @throws Exception 无法连接测试 Redis 或确认脚本结果
+     */
+    @Test
+    void fencesAnExpiredBuilderAndIncludesConcurrentReservations() throws Exception {
+        String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
+        Clock clock = Clock.systemUTC();
+        var store = new LuaReservationStore(properties(endpoint, 10, 8), clock,
+                new ClaimPipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock));
+        var client = RedisClient.create(endpoint);
+        try (var connection = client.connect()) {
+            var commands = connection.sync();
+            String server = store.serverId();
+            var version = new ActivityVersion(19, 1);
+            Instant now = clock.instant();
+            var window = new TimeWindow(now.minusSeconds(2), now.plusSeconds(60));
+            assertThat(store.prepareIfAbsent(version, server, 1, window)).isTrue();
+            assertThat(store.enableIfReady(version, server, 1, window)).isTrue();
+            assertThat(store.call("index-begin", "first")).isEqualTo(server);
+            assertThat(store.call("index-begin", "next")).isEqualTo("WAIT");
+            commands.pexpire("voucherx:claim-filter:owner", 1);
+            org.awaitility.Awaitility.await().until(() -> commands.exists("voucherx:claim-filter:owner") == 0);
+            assertThat(store.call("index-begin", "next")).isEqualTo(server);
+            assertThat(store.call("index-add", "first", server, UUID.randomUUID().toString())).isEqualTo("LOST");
+            assertThat(store.call("index-publish", "first", server)).isEqualTo("LOST");
+            assertThat(store.call("index-active", "next", server, "0")).isEqualTo("0");
+            UUID id = UUID.randomUUID();
+            assertThat(store.reserveOrReuse(new SubmitClaimCommand(15, 19, id, now, false), version, server, true))
+                    .isInstanceOf(ClaimReservationResult.Held.class);
+            assertThat(store.call("index-probe", "0", id.toString())).isEqualTo("BUILD");
+            assertThat(store.call("index-publish", "next", server)).isEqualTo("OK");
+            assertThat(store.call("index-probe", "0", id.toString())).isEqualTo("MAYBE|" + server + "|");
+            commands.set("voucherx:claim-filter:ready", "previous-redis-process");
+            assertThat(store.call("index-probe", "0", id.toString())).isEqualTo("BUILD");
+        } finally {
+            store.shutdown();
+            client.shutdown();
+        }
+    }
+
+    /**
      * Redis 实际按单版上限和总预算的较小值返回到期成员。小 COUNT 沿游标清理完旧版。
      * @throws Exception 无法读取真实 Redis 或核对清理命令
      */

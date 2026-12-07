@@ -3,7 +3,7 @@ package com.voucherx.claim;
 import com.voucherx.reservation.ClaimReservation;
 
 /**
- * 普通提交与原号核实共用的入口。先查主库，再按本次意图调用预占或只读核实，登记事务确认首次受理后才安排发券首投。
+ * 普通提交与原号核实共用的入口。用完整原号过滤器决定是否查主库，按本次意图调用预占或只读核实，登记事务确认首次受理后才安排发券首投。
  */
 public interface ClaimSubmissionService {
 

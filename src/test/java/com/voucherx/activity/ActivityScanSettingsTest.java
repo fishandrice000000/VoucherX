@@ -97,7 +97,7 @@ final class ActivityScanSettingsTest {
         when(clock.instant()).thenAnswer(call -> time.get());
         var version = new ActivityVersion(1, 1);
         var entry = new ClaimEntry(1, ActivityEntryState.OPEN, "server",
-                new TimeWindow(start.minusSeconds(1), start.plusSeconds(60)), 3L);
+                new TimeWindow(start.minusSeconds(1), start.plusSeconds(60)), 3L, false, null);
         var first = new ClaimReservation(1, 1, 1, UUID.randomUUID());
         var second = new ClaimReservation(1, 1, 2, UUID.randomUUID());
         when(redis.readZeroQuota(version, "server", 0, 1, ""))

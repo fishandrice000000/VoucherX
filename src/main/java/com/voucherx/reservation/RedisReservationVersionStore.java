@@ -52,6 +52,15 @@ public interface RedisReservationVersionStore {
     boolean pauseIfCurrent(ActivityVersion version) throws ResultUnavailableException;
 
     /**
+     * 在指定运行实例永久封住该活动版本的新占，迟到的启用或重复停占保持封闭。
+     * @param version 要停占的活动版本
+     * @param serverId 本次核实的 Redis 运行实例
+     * @return 目标实例确认已封住该版本时为真
+     * @throws ResultUnavailableException 无法确认 Redis 的执行结果
+     */
+    boolean stopNewReservations(ActivityVersion version, String serverId) throws ResultUnavailableException;
+
+    /**
      * 在已停新占的同版同实例上遍历持有人。跨页消失的成员已经结清。
      * @param version 当前暂停的版本
      * @param serverId 主库认可的实例

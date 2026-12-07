@@ -111,6 +111,10 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
             if (entry == null) {
                 return;
             }
+            if (entry.pauseRequested()) {
+                completePause(version, entry);
+                return;
+            }
             switch (entry.entryState()) {
                 case PAUSED_FOR_INSPECTION -> review(version);
                 case REBUILDING -> prepareAndOpen(version);
@@ -148,14 +152,32 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
     @Override
     public void pauseForInspection(ActivityVersion version) throws ResultUnavailableException {
         try {
-            versions.pauseIfCurrent(version);
-            if (activities.pauseVersion(version) == 1) {
-                zeroQuota.forget(version);
-                LOGGER.atWarn().addKeyValue("version", version).log("活动已暂停新预占");
+            activities.requestPause(version);
+            ClaimEntry entry = currentEntry(version);
+            if (entry != null && entry.pauseRequested()) {
+                completePause(version, entry);
             }
         } catch (DataAccessException failure) {
             throw new ResultUnavailableException(failure);
         }
+    }
+
+    /**
+     * 向唯一服务端点原子停占。更换进程时撤销旧登记资格并封住新进程上的旧版本，主库保留空基线。
+     * @param version 待确认的活动版本
+     * @param entry 带暂停意图的主库记录
+     * @throws ResultUnavailableException Redis 无法确认当前实例或停占结果
+     */
+    private void completePause(ActivityVersion version, ClaimEntry entry) throws ResultUnavailableException {
+        String server = versions.serverId();
+        if (entry.redisServerId() != null && !server.equals(entry.redisServerId())) {
+            activities.invalidateRedisContinuity(version);
+        }
+        if (!versions.stopNewReservations(version, server)) {
+            throw new ResultUnavailableException(new IllegalStateException("Redis 未确认该进程已封住原版本"));
+        }
+        activities.pauseVersion(version, entry.pauseTargetServer());
+        zeroQuota.forget(version);
     }
 
     /**
@@ -168,7 +190,10 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
         if (activities.invalidateRedisContinuity(version) == 1) {
             zeroQuota.forget(version);
             LOGGER.atWarn().addKeyValue("version", version).log("活动连续性证据已撤销");
-            versions.pauseIfCurrent(version);
+        }
+        ClaimEntry entry = currentEntry(version);
+        if (entry != null && entry.pauseRequested()) {
+            completePause(version, entry);
         }
     }
 
@@ -182,7 +207,8 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
         String server = versions.serverId();
         try {
             ClaimEntry entry = currentEntry(version);
-            if (entry == null || entry.entryState() != ActivityEntryState.PAUSED_FOR_INSPECTION) {
+            if (entry == null || entry.pauseRequested()
+                    || entry.entryState() != ActivityEntryState.PAUSED_FOR_INSPECTION) {
                 return;
             }
             if (server.equals(entry.redisServerId())) {
@@ -242,7 +268,7 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
     @Override
     public void prepareAndOpen(ActivityVersion version) throws ResultUnavailableException {
         ClaimEntry entry = currentEntry(version);
-        if (entry == null || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
+        if (entry == null || entry.pauseRequested() || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
             return;
         }
         boolean needsFirstBinding = entry.redisServerId() == null
@@ -263,7 +289,8 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
         if (needsFirstBinding) {
             activities.bindRedisServer(version, server);
             entry = currentEntry(version);
-            if (entry == null || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
+            if (entry == null || entry.pauseRequested()
+                    || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
                 return;
             }
         }

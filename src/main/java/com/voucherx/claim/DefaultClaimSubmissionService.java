@@ -2,6 +2,7 @@ package com.voucherx.claim;
 
 import java.time.Clock;
 import java.util.Optional;
+import java.util.concurrent.TimeoutException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -11,7 +12,6 @@ import org.springframework.stereotype.Service;
 import com.voucherx.activity.ActivityEntryRecoveryJob;
 import com.voucherx.activity.ActivityEntryState;
 import com.voucherx.activity.ActivityVersion;
-import com.voucherx.activity.CouponActivityMapper;
 import com.voucherx.activity.CouponActivityMapper.ClaimEntry;
 import com.voucherx.admission.ClaimRateControlJob;
 import com.voucherx.common.ResultUnavailableException;
@@ -19,6 +19,8 @@ import com.voucherx.coupon.grant.CouponGrantMessage;
 import com.voucherx.coupon.grant.CouponGrantProducer;
 import com.voucherx.observation.ClaimPipelineMetrics;
 import com.voucherx.observation.VoucherMetrics.ClaimEvent;
+import com.voucherx.reservation.ClaimEntryIndex;
+import com.voucherx.reservation.ClaimEntryIndex.Route;
 import com.voucherx.reservation.ClaimReservation;
 import com.voucherx.reservation.ClaimReservationResult;
 import com.voucherx.reservation.RedisReservationStore;
@@ -34,8 +36,10 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
     private final ClaimRegistrationService registration;
     /** 单节点的预占和核实入口。 */
     private final RedisReservationStore reservations;
-    /** 从主库读取活动当前入口和 Redis 实例基线。 */
-    private final CouponActivityMapper activities;
+    /** 读取完整的全局原号过滤器与活动路由。 */
+    private final ClaimEntryIndex index;
+    /** 冷活动、可信查无和故障查回的主库预算。 */
+    private final ClaimEntryReads reads;
     /** 合并可信 Redis 零名额拒绝，供活动后台核查。 */
     private final ActivityEntryRecoveryJob recovery;
     /** 已确认受理后的首投入口。 */
@@ -52,7 +56,8 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      * @param queries 主库申请查回服务
      * @param registration 主库受理服务
      * @param reservations Redis 操作
-     * @param activities 主库活动入口查询
+     * @param index 原号过滤器和 Redis 活动路由
+     * @param reads 主库查回与活动基线复核
      * @param recovery 活动级恢复任务
      * @param producer 首投服务
      * @param admission 积压保护
@@ -60,13 +65,15 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      * @param metrics 入口计数
      */
     DefaultClaimSubmissionService(ClaimQueryService queries, ClaimRegistrationService registration,
-            RedisReservationStore reservations, CouponActivityMapper activities, ActivityEntryRecoveryJob recovery,
+            RedisReservationStore reservations, ClaimEntryIndex index, ClaimEntryReads reads,
+            ActivityEntryRecoveryJob recovery,
             CouponGrantProducer producer,
             ClaimRateControlJob admission, Clock clock, ClaimPipelineMetrics metrics) {
         this.queries = queries;
         this.registration = registration;
         this.reservations = reservations;
-        this.activities = activities;
+        this.index = index;
+        this.reads = reads;
         this.recovery = recovery;
         this.producer = producer;
         this.admission = admission;
@@ -81,50 +88,110 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      */
     @Override
     public ClaimSubmissionResult submit(SubmitClaimCommand command) {
-        return com.voucherx.common.PoolLeaseProbe.withRequest(command.requestId(), () -> submitObserved(command));
+        return com.voucherx.common.PoolLeaseProbe.withRequest(command.requestId(), () -> submitObserved(command, true));
     }
 
     /**
      * 查回已有申请，或经 Redis 预占后登记新的受理事实。
      * @param command 本次抢券请求及其已认证的归属
+     * @param retry 是否还有一次重查并发同号的机会
      * @return 已知受理结果或下一次原号核实所需的状态
      */
-    private ClaimSubmissionResult submitObserved(SubmitClaimCommand command) {
+    private ClaimSubmissionResult submitObserved(SubmitClaimCommand command, boolean retry) {
+        ClaimEntryIndex.Probe probe;
+        try {
+            probe = index.lookup(command.activityId(), command.requestId());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return ClaimSubmissionResult.Problem.UNAVAILABLE;
+        } catch (TimeoutException rebuilding) {
+            return ClaimSubmissionResult.Problem.UNAVAILABLE;
+        } catch (ResultUnavailableException failure) {
+            return fallback(command);
+        }
+        if (probe.maybe()) {
+            ClaimSubmissionResult existing = recorded(command);
+            if (existing != null) {
+                return existing;
+            }
+        }
+        Route route = probe.route();
+        if (route == null) {
+            try {
+                ClaimEntry entry = reads.cold(command.activityId()).orElse(null);
+                if (entry == null) {
+                    return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
+                            : ClaimSubmissionResult.Problem.ACTIVITY_NOT_FOUND;
+                }
+                index.cacheRoute(command.activityId(), entry);
+                route = new Route(entry.reservationVersion(), entry.redisServerId(), entry.entryState());
+            } catch (DataAccessException | ResultUnavailableException failure) {
+                return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
+                        : ClaimSubmissionResult.Problem.UNAVAILABLE;
+            }
+        }
+        return submitRouted(command.withNegativeLookup(!probe.maybe()), route, retry);
+    }
+
+    /**
+     * Redis 通信故障时仅在有限预算内查回主库原号；查空继续保留不确定语义。
+     * @param command 用户提交
+     * @return 原有详情、冲突或可重试故障
+     */
+    private ClaimSubmissionResult fallback(SubmitClaimCommand command) {
+        try (var permit = reads.acquire(false)) {
+            if (permit == null) {
+                return ClaimSubmissionResult.Problem.UNAVAILABLE;
+            }
+            ClaimSubmissionResult known = recorded(command);
+            if (known != null) {
+                return known;
+            }
+            return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
+                    : ClaimSubmissionResult.Problem.BUSY;
+        }
+    }
+
+    /**
+     * 从权威主库读取同号详情，检查用户与活动。
+     * @param command 已认证的用户提交
+     * @return 已有答复或故障，可信查无时为空
+     */
+    private ClaimSubmissionResult recorded(SubmitClaimCommand command) {
         try {
             Optional<ClaimDetails> existing = queries.findForSubmission(command.userId(), command.activityId(),
                     command.requestId());
-            if (existing.isPresent()) {
-                metrics.recordClaim(ClaimEvent.REPLAY);
-                observeEntry(command, ClaimEvent.REPLAY.name());
-                return new ClaimSubmissionResult.Recorded(existing.orElseThrow());
+            if (existing.isEmpty()) {
+                return null;
             }
+            metrics.recordClaim(ClaimEvent.REPLAY);
+            observeEntry(command, ClaimEvent.REPLAY.name());
+            return new ClaimSubmissionResult.Recorded(existing.orElseThrow());
         } catch (ClaimRequestConflictException conflict) {
             return ClaimSubmissionResult.Problem.REQUEST_CONFLICT;
         } catch (ResultUnavailableException failure) {
             return ClaimSubmissionResult.Problem.UNAVAILABLE;
         }
-        ClaimEntry entry;
-        try {
-            entry = activities.findClaimEntry(command.activityId()).orElse(null);
-        } catch (DataAccessException failure) {
-            return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
-                    : ClaimSubmissionResult.Problem.UNAVAILABLE;
-        }
-        if (entry == null) {
-            return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
-                    : ClaimSubmissionResult.Problem.ACTIVITY_NOT_FOUND;
-        }
+    }
 
-        String redisServerId = entry.redisServerId();
+    /**
+     * 使用 Redis 实例与版本绑定执行一次核实或预占。只有首次阴性竞争才需重新查主库。
+     * @param command 当前请求与阴性检查结果
+     * @param route 目标活动的入口信息
+     * @param retry 是否可再探测一次并发变化
+     * @return 已知受理或业务拒绝
+     */
+    private ClaimSubmissionResult submitRouted(SubmitClaimCommand command, Route route, boolean retry) {
+        String redisServerId = route.server();
         if (redisServerId == null || redisServerId.isBlank()) {
             return command.verifyExistingReservation() ? ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN
                     : ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
         }
-        var version = new ActivityVersion(command.activityId(), entry.reservationVersion());
-        if (command.verifyExistingReservation() || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
+        var version = new ActivityVersion(command.activityId(), route.version());
+        if (command.verifyExistingReservation() || route.state() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
             return verify(command, version, redisServerId);
         }
-        if (entry.entryState() != ActivityEntryState.OPEN) {
+        if (route.state() != ActivityEntryState.OPEN) {
             return ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
         }
         boolean allowed = admission.latestSnapshot()
@@ -138,6 +205,9 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
             }
             case ClaimReservationResult.OtherRequestInProgress other ->
                 new ClaimSubmissionResult.OtherRequestInProgress(other.existingRequestId());
+            case ClaimReservationResult.Problem.RECHECK -> retry
+                    ? submitObserved(command, false)
+                    : ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN;
             case ClaimReservationResult.Problem problem -> reject(command, version, problem);
         };
     }
@@ -162,12 +232,22 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
             if (!command.verifyExistingReservation()) {
                 return ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
             }
-            return activities.findRedisServer(version).filter(redisServerId::equals).isPresent()
+            if (command.membership() != SubmitClaimCommand.Membership.ABSENT
+                    || index.lookup(command.activityId(), command.requestId()).maybe()) {
+                ClaimSubmissionResult settled = recorded(command);
+                if (settled != null) {
+                    return settled;
+                }
+            }
+            return reads.confirms(version, redisServerId)
                     ? ClaimSubmissionResult.Problem.RESERVATION_NOT_FOUND
                     : ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN;
         } catch (ClaimRequestConflictException conflict) {
             return ClaimSubmissionResult.Problem.REQUEST_CONFLICT;
-        } catch (ResultUnavailableException | DataAccessException failure) {
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN;
+        } catch (ResultUnavailableException | DataAccessException | TimeoutException failure) {
             return ClaimSubmissionResult.Problem.OUTCOME_UNKNOWN;
         }
     }

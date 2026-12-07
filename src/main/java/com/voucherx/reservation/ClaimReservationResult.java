@@ -36,6 +36,9 @@ public sealed interface ClaimReservationResult {
          */
         BREAKER_OPEN,
 
+        /** 先前的阴性在预占前已变化，需要重新核实原号。 */
+        RECHECK,
+
         /**
          * 尝试连接失败，确认命令尚未发出，计入熔断故障样本。
          */

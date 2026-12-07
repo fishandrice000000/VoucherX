@@ -135,7 +135,7 @@ final class ActivityPublicationIT {
     }
 
     /**
-     * 核对空库迁移保留发布表并创建核销表，再次执行迁移仍只有四条成功记录。
+     * 核对空库迁移保留发布表并创建核销表，再次执行迁移仍只有六条成功记录。
      */
     @Test
     void startsWithRepeatableMigration() {
@@ -144,7 +144,7 @@ final class ActivityPublicationIT {
                 .contains("merchant", "coupon_activity", "stock_bucket", "coupon_redemption");
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE success = TRUE", Long.class))
-                .isEqualTo(5);
+                .isEqualTo(6);
     }
 
     /**

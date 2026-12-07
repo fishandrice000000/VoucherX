@@ -3,6 +3,7 @@ package com.voucherx.claim;
 import java.beans.PropertyEditorSupport;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.TimeoutException;
 
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
@@ -16,6 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 import com.voucherx.common.ResultUnavailableException;
+import com.voucherx.reservation.ClaimEntryIndex;
 import com.voucherx.http.ApiProblem;
 import com.voucherx.http.ApiProblemException;
 
@@ -27,14 +29,24 @@ final class ClaimHttpController implements ClaimController {
     /** 按本人从主库读取原申请。 */
     private final ClaimQueryService queries;
 
+    /** GET 以可信阴性快速答复，可能存在时再核对本人详情。 */
+    private final ClaimEntryIndex index;
+    /** GET 独立预留的故障查回预算。 */
+    private final ClaimEntryReads reads;
+
     /**
      * 初始化两个用户入口。
      * @param submissions 抢券提交服务
      * @param queries 主库查询服务
+     * @param index 全局原号过滤器
+     * @param reads GET 故障回查额度
      */
-    ClaimHttpController(ClaimSubmissionService submissions, ClaimQueryService queries) {
+    ClaimHttpController(ClaimSubmissionService submissions, ClaimQueryService queries, ClaimEntryIndex index,
+            ClaimEntryReads reads) {
         this.submissions = submissions;
         this.queries = queries;
+        this.index = index;
+        this.reads = reads;
     }
 
     /**
@@ -88,7 +100,23 @@ final class ClaimHttpController implements ClaimController {
      */
     @Override
     public ResponseEntity<ClaimDetails> find(long userId, UUID requestId) {
+        ClaimEntryReads.Permit fallback = null;
         try {
+            if (!index.lookup(0, requestId).maybe()) {
+                throw new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.CLAIM_NOT_FOUND);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
+        } catch (TimeoutException rebuilding) {
+            throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
+        } catch (ResultUnavailableException unavailable) {
+            fallback = reads.acquire(true);
+            if (fallback == null) {
+                throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
+            }
+        }
+        try (var permit = fallback) {
             ClaimDetails claim = queries.findForUser(userId, requestId).orElseThrow(
                     () -> new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.CLAIM_NOT_FOUND));
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(claim);

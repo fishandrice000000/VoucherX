@@ -50,6 +50,10 @@ def fixture_preflight(options, observed, balances, activities):
         queues=[(q["read_queues"], q["write_queues"]) for q in observed["rocketmq_queues"]]
                == [(options.environment["rocketmq"]["read_queues"], options.environment["rocketmq"]["write_queues"])],
     )
+    if "preissued_redemptions" in getattr(options, "fixtures", {}):
+        budget = options.fixtures["preissued_redemptions"]
+        checks["eligible_preissued_coupons"] = observed.get("redemption_fixture") == {
+            "issued": budget, "activities": 1, "eligible": budget, "already_redeemed": 0}
     return {"passed": all(checks.values()), "checks": checks, "pools": pools,
             "consumer_concurrency": observed["grant_consumer_concurrency"], "fixture_accounts": observed["fixture_accounts"],
             "claim_activities": sorted(activities), "bucket_count": len(hot),

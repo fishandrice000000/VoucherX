@@ -9,6 +9,7 @@ import math
 from statistics import mean
 
 from grant_pacing import pacing_evidence
+from redemption_capacity import score_capacity, valley_recovery
 from evidence import (ReconciliationError, accepted_ids, activity_rejections, confirmation_times, epoch_seconds,
                       events, grant_window, inspect_receipts, pair_confirmation_times, percentile,
                       reconcile_business, reply_code, unresolved_claims)
@@ -361,6 +362,7 @@ def evaluate_scenario(work, trial, whole, result, observe):
     options = trial.options
     evidence = Evidence(work, whole, options, observe)
     scenario = options.scenario
+    redemption_steps = "peak_redemption_rate" in getattr(options, "arrivals", {})
     failures = set(result["failures"]) - WINDOW_FAILURES
     invalid = set(result["invalid"])
     stages, witnesses, recoveries = [], [], []
@@ -456,13 +458,15 @@ def evaluate_scenario(work, trial, whole, result, observe):
             witnesses.append(witness)
             row["overload_witness"] = witness
         elif stage["role"] == "recovery":
-            recovery = evidence.recovery(stage, scenario.get("recovery_pending_max"))
+            recovery = (valley_recovery(evidence, stage) if redemption_steps else
+                        evidence.recovery(stage, scenario.get("recovery_pending_max")))
             row["recovery"] = recovery
             recoveries.append(recovery["confirmed"])
             # 降档后的允许恢复时间不作为普通稳态评分；仍保留全段超时和非法回执。
             row["diagnostic_checks_entire_stage"] = dict(row["checks"])
-            row["checks"] = {key: value for key, value in row["checks"].items()
-                             if key in {"client_timeout", "claim_results", "redemption_results", "redemption"}}
+            if not redemption_steps:
+                row["checks"] = {key: value for key, value in row["checks"].items()
+                                 if key in {"client_timeout", "claim_results", "redemption_results", "redemption"}}
             row["checks"]["recovery"] = recovery["confirmed"]
         row["failures"] = sorted(key for key, passed in row["checks"].items() if passed is False)
         row["unconfirmed"] = sorted(key for key, passed in row["checks"].items() if passed is None)
@@ -470,7 +474,9 @@ def evaluate_scenario(work, trial, whole, result, observe):
         failures.update(f"stage:{stage['name']}:{key}" for key in row["failures"])
         invalid.update(f"stage:{stage['name']}:{key}" for key in row["invalid"])
         stages.append(row)
-    if any(stage.get("fixed_rate_calibration") for stage in options.stages):
+    if redemption_steps:
+        result["redemption_capacity"] = score_capacity(work, evidence, options, failures, invalid)
+    if redemption_steps or any(stage.get("fixed_rate_calibration") for stage in options.stages):
         plan = read(work / "plan.json")
         activity, = {r["activity"] for r in plan["rows"] if r["kind"] == "claim"}
         hot = {k: v for k, v in read(work / "buckets-before.json").items() if k.startswith(f"{activity}/")}

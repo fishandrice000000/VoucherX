@@ -26,6 +26,7 @@
 | [012-2 抢券入口根因诊断](../../eval/012-claim-entry-latency/012-2.md) | 三峰窗口、独立 MySQL 采集进程、同会话 INSERT 和内核唤醒链的离线复核 |
 | [012-3 等待原因诊断](../../eval/012-claim-entry-latency/012-3.md) | `wait_causes` 配合独立采集器，在两轮探针记录 JFR 和 MySQL 提交组，每轮与同一参照比较 |
 | [015 中断恢复](../../eval/015-claim-recovery/README.md) | 复用六号随机负载，按健康历史门槛放行三次独立 JVM 中断 |
+| [016 核销容量](../../eval/016-redemption-capacity/README.md) | [四档完成吞吐与资源判读](redemption_capacity.py)、[离线回归](test_redemption_capacity.py)和独立发生器冒烟 |
 
 [013-1 固定速率标定](../../eval/013-admission-rate/README.md)使用 `fixed_rate_steps` 逐档收齐有效轮，在显式标记的 180 秒长峰计算六窗积压和净增量，档内失败时停止升档。配置预览、回执字段和归档复算见该实验目录。离线回归用例见[固定速率评分与停档测试](test_fixed_rate.py)。
 

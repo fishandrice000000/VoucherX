@@ -345,7 +345,7 @@ def recount(report):
             effective_app=effective, environment=config["run_environment"], observation=config["observation"],
             measurement=config["measurement"], probes=config["probes"], targets=config["targets"],
             steady_thresholds=config["steady_thresholds"],
-            stages=config.get("stages", []), scenario=config.get("scenario", {}),
+            stages=config.get("stages", []), scenario=config.get("scenario", {}), arrivals=config.get("arrivals", {}),
             workload=SimpleNamespace(logical_sha256=config["logical_sha256"]),
         )
         trial = SimpleNamespace(name=name, kind=config["kind"], options=options,

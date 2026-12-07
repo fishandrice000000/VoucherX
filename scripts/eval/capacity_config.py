@@ -178,8 +178,8 @@ def batch_settings(value, rounds):
     """展开声明式顺序的边界，CPU 搜索只校验固定模板与有限预算。"""
     raw = fields(value, set(BATCH) | SEARCH | {"sequence", "retry_invalid_per_step"}, "batch")
     batch = {**BATCH, **raw}
-    if batch["strategy"] not in ("sequence", "cpu_band", "fixed_rate_steps"):
-        raise ValueError("batch.strategy 须为 sequence、fixed_rate_steps 或 cpu_band")
+    if batch["strategy"] not in ("sequence", "cpu_band", "fixed_rate_steps", "redemption_steps"):
+        raise ValueError("batch.strategy 须为 sequence、fixed_rate_steps、redemption_steps 或 cpu_band")
     if batch["strategy"] == "fixed_rate_steps":
         budget = batch.setdefault("retry_invalid_per_step", 1)
         if type(budget) is not int or budget < 0:
@@ -200,6 +200,10 @@ def batch_settings(value, rounds):
         sequence = batch.setdefault("sequence", list(rounds))
         if not isinstance(sequence, list) or not sequence or any(type(name) is not str or name not in rounds for name in sequence):
             raise ValueError("batch.sequence 须为非空的已声明轮名数组")
+        if batch["strategy"] == "redemption_steps" and (
+                batch["repeat"] != 1 or batch["retry_invalid_per_round"] or batch["retry_invalid_total"]
+                or len(sequence) != 4 or len(set(sequence)) != 4 or set(sequence) != set(rounds)):
+            raise ValueError("核销摸底需要四个独立档位，每档一次，重试预算为零")
     else:
         if any(getattr(trial.options, "stages", None) for trial in rounds.values()):
             raise ValueError("cpu_band 不支持 stages；阶段场景须用 sequence 批次")

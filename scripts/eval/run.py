@@ -573,6 +573,28 @@ def perform(app, row, budget, starting):
         budget.release()
 
 
+def redemption_fixture_counts(db, options, hot_activities):
+    """在隔离库开场前一次核实预发券号段、独立归属、商户、有效期和未核销状态。"""
+    budget = options.workload.redemption_coupons
+    claim_users = options.workload.claim_users
+    hot = ",".join(str(int(activity)) for activity in hot_activities)
+    counts, = db.sql(f"""
+        SELECT COUNT(*), COUNT(DISTINCT u.activity_id),
+               COUNT(CASE WHEN u.id BETWEEN 1 AND {budget} AND u.user_id = {claim_users} + u.id
+                    AND c.user_id = u.user_id AND c.activity_id = u.activity_id AND c.status = 'SUCCEEDED'
+                    AND a.merchant_id = 1 AND a.total_quantity = {budget}
+                    AND a.use_start <= UNIX_TIMESTAMP(NOW(6))
+                    AND a.use_end > UNIX_TIMESTAMP(NOW(6)) + {options.seconds + options.request_timeout}
+                    AND r.coupon_id IS NULL THEN 1 END),
+               (SELECT COUNT(*) FROM coupon_redemption)
+        FROM user_coupon u JOIN claim_request c ON c.request_id = u.claim_request_id
+        JOIN coupon_activity a ON a.id = u.activity_id
+        LEFT JOIN coupon_redemption r ON r.coupon_id = u.id
+        WHERE u.activity_id NOT IN ({hot})
+    """)
+    return dict(zip(("issued", "activities", "eligible", "already_redeemed"), map(int, counts), strict=True))
+
+
 def sample_admission(app, starting):
     at = time.monotonic() - starting
     gauges = {name: app.gauge(f"voucherx.admission.{name}")
@@ -590,8 +612,7 @@ def observe_admission(app, stop, observations, starting):
 
 def run_load(options, app, rows, seconds, during=None):
     stop = threading.Event()
-    budget = threading.BoundedSemaphore(options.concurrency)
-    futures, omissions, readings = [], [], []
+    readings = []
     monotonic_anchor, utc_anchor = time.monotonic(), datetime.now(timezone.utc)
     starting = monotonic_anchor + 0.2
     utc_start = utc_anchor + timedelta(seconds=0.2)
@@ -600,16 +621,7 @@ def run_load(options, app, rows, seconds, during=None):
     if during:
         during(starting)
     with ThreadPoolExecutor(options.concurrency) as pool:
-        for row in rows:
-            due = starting + row["offset"]
-            time.sleep(max(0, due - time.monotonic()))
-            lag = time.monotonic() - due
-            too_late = lag > 0.10
-            if too_late or not budget.acquire(blocking=False):
-                omissions.append({**row, "sent": False, "dispatch_lag_ms": lag * 1000,
-                                  "omission_reason": "dispatch_late" if too_late else "concurrency_full"})
-                continue
-            futures.append(pool.submit(perform, app, row, budget, starting))
+        futures, omissions = dispatch_rows(pool, options, app, rows, starting)
         stop.wait(max(0, starting + seconds - time.monotonic()))
         measured = {"java_cpu": cpu_seconds(app.process.pid), "mysql_cpu": cpu_seconds(app.services.mysql_pid),
                     "window_start_at": iso(utc_start, timespec="microseconds"),
@@ -618,6 +630,26 @@ def run_load(options, app, rows, seconds, during=None):
     monitor.join(options.request_timeout + 1)
     replies = sorted(omissions + [future.result() for future in futures], key=lambda row: row["offset"])
     return replies, readings, measured, starting
+
+
+def dispatch_rows(pool, options, app, rows, starting):
+    """正式场与轻量回包冒烟共用起发循环、线程池槽位和 HTTP 请求实现。"""
+    budget = threading.BoundedSemaphore(options.concurrency)
+    track_slots = "peak_redemption_rate" in getattr(options, "arrivals", {})
+    futures, omissions = [], []
+    for row in rows:
+        due = starting + row["offset"]
+        time.sleep(max(0, due - time.monotonic()))
+        now = time.monotonic()
+        lag = now - due
+        if lag > 0.10 or not budget.acquire(blocking=False):
+            omissions.append({**row, "sent": False, "dispatch_lag_ms": lag * 1000,
+                              "omission_reason": "dispatch_late" if lag > 0.10 else "concurrency_full"})
+            continue
+        if track_slots:
+            row = {**row, "submitted_s": now - starting}
+        futures.append(pool.submit(perform, app, row, budget, starting))
+    return futures, omissions
 
 
 def metric_snapshot(app):
@@ -757,6 +789,8 @@ def run_round(db, trial, thresholds=None, *, measure=None):
             "rocketmq_queues": queues,
             "fixture_accounts": int(db.sql("SELECT COUNT(*) FROM `user`")[0][0]) if args.workload else None,
             "last_claim_account_checked": claim_ids if args.workload and claim_ids else None,
+            **({"redemption_fixture": redemption_fixture_counts(db, args, activities)}
+               if "preissued_redemptions" in args.fixtures else {}),
         })
         if measure is not None:
             return measure(app, template, activities, duration)
@@ -1216,6 +1250,8 @@ def arguments(argv=None):
             if "config" not in cli:
                 raise ValueError("选择轮次需要 --config")
             document = deepcopy(parse_document(cli["config"])[0])
+            if selected and not dry_run and document.get("batch", {}).get("strategy") == "redemption_steps":
+                raise ValueError("核销摸底须从参照档逐档通过，--round 仅用于单档预览")
             document["rounds"] = [row for row in document.get("rounds", []) if row["name"] == (worker or selected)]
             if not document["rounds"]:
                 raise ValueError(f"找不到轮次模板 {worker or selected}")

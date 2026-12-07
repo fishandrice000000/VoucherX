@@ -76,6 +76,8 @@ def describe_plan(options):
         "sequence": sequence, "minimum_load_and_cooldown_seconds": seconds,
         **({"sequence_condition": "前档全过且实际受理随升档增加时才继续；时长按全档完成估算"}
            if batch.get("strategy") == "fixed_rate_steps" else {}),
+        **({"sequence_condition": "当前档有效且通过全部业务门槛才升档，任何未通过或无效即停，最多四场"}
+           if batch.get("strategy") == "redemption_steps" else {}),
         "rounds": rounds, "cpu": options.cpu.requested if options.cpu else None,
         "jar": str(options.jar), "agent": str(options.agent) if options.agent else None,
         "note": "预估仅含请求窗口和轮间静置；服务准备、排空、回收和重试另计",
@@ -85,6 +87,9 @@ def describe_plan(options):
 def validate_batch_plan(options):
     """预览和正式执行共用补档预算检查，资源创建前验证所有可能的请求规模。"""
     settings = options.batch
+    if settings.get("strategy") == "redemption_steps":
+        from redemption_capacity import validate_steps
+        validate_steps([round_archive(options.rounds[name]) for name in settings["sequence"]])
     if settings.get("strategy") == "fixed_rate_steps":
         previous_rate, reference = 0, None
         for name in settings["sequence"]:
@@ -255,6 +260,16 @@ class Batch:
             "scenarios": scenario_groups(self.attempts, self.options.rounds),
             **recommendation(self.attempts, self.settings.get("confirm_repetitions", 3), center),
         }
+        if self.settings.get("strategy") == "redemption_steps":
+            passed = [r for r in self.attempts if not r["invalid"] and not r["failures"] and r["business_passed"]]
+            failed = next((r for r in self.attempts if not r["invalid"] and not r["business_passed"]), None)
+            report["redemption_boundary"] = {
+                "highest_passed": passed[-1]["redemption_capacity"] if passed else None,
+                "first_valid_failure": ({"rates": failed.get("redemption_capacity"), "failures": failed["failures"]}
+                                        if failed else None),
+                "first_invalid": next((r["template"] for r in self.attempts if r["invalid"]), None),
+                "highest_tested_is_lower_bound": len(passed) == 4,
+            }
         write_json(self.options.out / "batch-summary.json", report)
 
     def verify_frozen(self):
@@ -397,6 +412,16 @@ class Batch:
             if observed_plan is not None else None,
             "frozen_input_error": frozen_error,
         }
+        if phase == "redemption":
+            capacity = result.get("redemption_capacity")
+            if capacity is None:
+                row["invalid"].append("missing_redemption_capacity")
+                row["business_passed"] = False
+            else:
+                row["redemption_capacity"] = capacity["rates"]
+                if result.get("scenario_match") is not True:
+                    row["invalid"].append("redemption_dispatch_mismatch")
+                    row["business_passed"] = False
         if phase == "calibrate":
             peaks = [s for s in result.get("stage_results", []) if "fixed_rate" in s]
             if len(peaks) == 1:
@@ -549,6 +574,14 @@ class Batch:
                 self.explore()
             elif self.settings["strategy"] == "fixed_rate_steps":
                 self.calibrate_rates()
+            elif self.settings["strategy"] == "redemption_steps":
+                for template in self.settings["sequence"]:
+                    row = self.slot("redemption", template)
+                    if row is None:
+                        break
+                    if row["failures"] or not row["business_passed"]:
+                        self.stopped = "redemption_step_failed"
+                        break
             else:
                 sequence = (self.settings.get("sequence") or list(self.options.rounds)) * self.settings.get("repeat", 1)
                 for template in sequence:

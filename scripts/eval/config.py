@@ -16,7 +16,7 @@ from capacity_config import (apply_cli, batch_settings, measurement_settings, pr
                              effective_performance_limits, target_settings)
 from scenario_config import (offset_stages, scenario_settings, stage_measurement, stage_settings,
                              validate_stage_limits)
-from arrival_replay import read_arrivals, regular_offsets
+from arrival_replay import read_arrivals, redemption_overlay, regular_offsets
 from workload import capacity_workload
 
 RATE = "voucherx.claim.redis.tokens-per-second"
@@ -263,7 +263,7 @@ def resolve_load(mode, layers, cli, kind, source):
 def resolve_fixtures(mode, common, local, cli, forced, source):
     fixtures = dict(FIXTURE_DEFAULTS)
     for entry in (common, local):
-        table(entry, set(FIXTURE_DEFAULTS), source + ".fixtures")
+        table(entry, set(FIXTURE_DEFAULTS) | {"preissued_redemptions"}, source + ".fixtures")
         if mode == "spec06":
             require(set(entry) <= {"buckets"}, f"{source} 的 spec06 保留原有夹具，仅开放 fixtures.buckets")
         fixtures.update(entry)
@@ -533,6 +533,21 @@ def configure(cli, root, document_override=None):
             require(workload.logical_sha256 == arrivals["logical_sha256"]
                     and regular_offsets(workload) == arrivals["regular_offsets_us"],
                     f"{name} 的整轮逐笔请求与冻结计划不符")
+        arrival_spec = definition.get("arrivals", {})
+        peak_rate = arrival_spec.get("peak_redemption_rate")
+        receipt = {}
+        if peak_rate is not None:
+            budget = fixtures.get("preissued_redemptions")
+            require(type(budget) is int and 0 < budget <= fixtures["max_users"] - workload.claim_users,
+                    f"{name} 的预发券及独立持券账号超过预算或未配置")
+            require(not any("grant_pacing_rate" in stage for stage in stages),
+                    f"{name} 的核销摸底需要全程健康发券")
+            workload, receipt = redemption_overlay(workload, stages, measurement["warmup_seconds"],
+                                                   load["redemption_rate"], peak_rate, budget)
+            stages = [{**stage, "redemption_rate": peak_rate} if stage["role"] == "burst" else stage
+                      for stage in stages]
+        elif "preissued_redemptions" in fixtures:
+            raise ValueError(f"{name} 的固定预发券预算需要 peak_redemption_rate")
         options = Namespace(**{arg: load[key] for key, arg in LOAD_CLI.items()},
                             jar=jar, agent=agent, mode=mode, app=app, effective_app=effective,
                             bundled=bundled, load=load, fixtures=fixtures, buckets=fixtures["buckets"],
@@ -542,7 +557,7 @@ def configure(cli, root, document_override=None):
                             steady_thresholds=steady_limits,
                             rate=effective[RATE], capacity=effective[CAPACITY])
         if arrivals:
-            options.arrivals = {**definition["arrivals"], "segments": arrivals["segments"]}
+            options.arrivals = {**arrival_spec, **receipt, "segments": arrivals["segments"]}
         rounds[name] = Round(name, options, kind, flags.get("suite", "ordinary"),
                              environment["otel"]["enabled"])
 

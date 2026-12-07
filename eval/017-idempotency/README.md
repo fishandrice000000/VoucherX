@@ -1,0 +1,40 @@
+# 017 极端时序下的幂等与恢复
+
+A1 测量 Redis 已预占、MySQL 尚未受理时的原号恢复。每臂独立启动 MySQL、Redis、RocketMQ 和应用。对照和故障两臂使用相同实验制品、种子和输入计划。当前目录交付实验设施，正式压测结果待采集。
+
+| 文件 | 用途 |
+| --- | --- |
+| [a1.toml](a1.toml) | 两臂共用的 120 秒负载、账号预算、应用与 CPU 配置 |
+| [experiment_a1.py](experiment_a1.py) | 制作临时探针 JAR、定点注入、独立采样、恢复探针和配对执行 |
+| [observe-result.lua](observe-result.lua) | 原预占脚本返回后记录目标号的 Redis 结果，故障臂仅首次 NEW 返回错误 |
+| [a1_review.py](a1_review.py) | 逐目标核验、两段恢复耗时、主库对账和分母统计 |
+| [test_a1.py](test_a1.py) | 合成反例、配对和可选的真实中间件单号联调 |
+
+## 输入和故障位置
+
+同一热门活动初始 100,000 张、128 桶。每秒 175 笔首次抢券含 5 个目标，每连续 35 笔取第 18 笔，120 秒共 600 个不同用户、600 个原号。20,400 笔普通抢券和 1,200 笔商家首次核销另计。每个实发目标另做 GET、同号核实 POST 和终态轮询。恢复探针使用从未参与发流的账号以及该账号新领的券。核销背景流量使用独立活动的预发券。
+
+临时 JAR 只替换打包的 Redis Lua 资源，在原脚本执行后观察名单中的 reserve、find、settle，并保存 Redis 时钟、版本、归属、原始返回值和是否截断。在故障臂，包装脚本遇到目标号首次 NEW 后返回 Redis 错误，保留已执行的写入，应用走既有确认未知分支。由此测量原号核实和异步发券耗时，网络超时等待时长须另测。Redis 熔断打开或核实跨过该占用的首次巡检期限会在复核中标记。两臂均关闭 OTel 和在线对账，采用 AIMD 200/s 起步、换桶预算 16、消费并发 18、普通池 32/40、核销池 0/4，以及补发 5 秒首次检查、每秒最多 32 笔、再次检查 10 秒。
+
+## 执行入口
+
+在 thinkpad-server 仓库根目录先用 `scripts/remote-test/sync-voucherx.sh --preview` 核对删除清单，再用 `--apply` 同步。以下命令在 WSL 源码副本根目录执行。先在持锁任务中构建本次源码的 JAR，plan 只展开计划。正式执行另启持锁任务，由启动器保存实际退出码。
+
+```sh
+scripts/remote-test/start-job.sh a1-build mvn -o -B -DskipTests package
+python3 -B eval/017-idempotency/experiment_a1.py plan
+scripts/remote-test/start-job.sh a1 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/experiment_a1.py run
+```
+
+任务结束后在 thinkpad-server 用 `scripts/remote-test/collect.sh <任务名> 017-idempotency 017-1` 回收。在仓库根目录用 `python3 -B eval/017-idempotency/experiment_a1.py review --out eval/017-idempotency/raw/017-1/report` 离线复算。review 只读归档，从原始记录复算逐号结果，缺臂、输入不配对或业务失败返回非零。单号组件联调用 `VOUCHERX_A1_COMPONENT=1 python3 -B eval/017-idempotency/test_a1.py`，只串行发送夹具请求，正式场数和样本量另行校验。
+
+## 判读回执
+
+- 每臂的 `a1/plan.json`、`targets.json` 和 `responses.json` 保存计划和首次 HTTP 实发／漏发。每次目标跟踪完成即追加到 `target-traces.jsonl`。独立连接在核实前按号查询 Redis 持有人、全局归属、首次到期时间以及 MySQL 申请／来源券行数，保留查询区间、GET、核实 POST 和各次轮询时刻。
+- `redis-events.json` 证明 NEW 和定点截断。只有同时证实原号占用和主库零行才计入命中。HTTP 回执出错仍保留已经命中的分母。故障组首次应为 503 OUTCOME_UNKNOWN，核实前 GET 为 404 CLAIM_NOT_FOUND，核实取得原预占并返回 202，最终 GET 带 SUCCEEDED 和归属一致的券。正常对照首次为 202，随后核实允许 PENDING 或已成券。
+- `target-results.json` 为全部计划原号保留命中、回执、主库终态和错误分类（原始 HTTP 正文在 traces 与 responses 中）。`pair.json` 分别给出计划、实发、截断、命中、查回唯一券和全部核验通过数。P50、P99、最大值使用通过全部证据核验的命中样本，分母随数值报告。用户恢复耗时从首次未知回执到查到券，服务恢复耗时从核实 POST 起发到应用确认 MySQL 发券事务已提交。
+- `database.json`、`before.json`、`end.json` 和 `recovery-probe.json` 共同核验期末库存差分、用户券来源、商家核销回执、积压和遗留预占。普通抢券和核销另列结果。首臂未通过即保留该臂证据并停止。
+
+## 设施验收
+
+WSL 的 [017-0 最终任务日志](raw/017-0/pair-03/task.log) 记录计划展开、139 项共用脚本回归和 9 项 A1 检查。实际退出码为 0。单号串行联调使用真实 Redis、MySQL、RocketMQ 和 HTTP，故障组的首次提交、核实前查询、原号核实和最终查询依次返回 503、404、202、200。独立查询证实核实前持有人为原号、主库申请和来源券均为零行。两臂均完成新用户领券与核销。单号夹具保留正式样本量不足标记。[对照回执](raw/017-0/pair-03/single-request-check/control/component-review.json) · [故障组逐号记录](raw/017-0/pair-03/single-request-check/fault/a1/target-results.json) · [故障组原始回执](raw/017-0/pair-03/single-request-check/fault/a1/target-traces.jsonl)

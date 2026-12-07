@@ -632,7 +632,7 @@ def run_load(options, app, rows, seconds, during=None):
     return replies, readings, measured, starting
 
 
-def dispatch_rows(pool, options, app, rows, starting):
+def dispatch_rows(pool, options, app, rows, starting, *, worker=None):
     """正式场与轻量回包冒烟共用起发循环、线程池槽位和 HTTP 请求实现。"""
     budget = threading.BoundedSemaphore(options.concurrency)
     track_slots = "peak_redemption_rate" in getattr(options, "arrivals", {})
@@ -648,7 +648,7 @@ def dispatch_rows(pool, options, app, rows, starting):
             continue
         if track_slots:
             row = {**row, "submitted_s": now - starting}
-        futures.append(pool.submit(perform, app, row, budget, starting))
+        futures.append(pool.submit(worker or perform, app, row, budget, starting))
     return futures, omissions
 
 

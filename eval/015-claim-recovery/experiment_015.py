@@ -61,7 +61,7 @@ def boundary(db, activity):
             "pending": {i: {"accepted_at": a, "due": due} for i, a, due in pending}}
 
 
-def broker_archive(db, jar, work):
+def broker_archive(db, jar, work, *, topic=None):
     # 只读器使用本场 JAR 中的 RocketMQ 版本；在业务进程全部退出后从零位点取证。
     with tempfile.TemporaryDirectory() as temp:
         tmp = Path(temp)
@@ -73,7 +73,7 @@ def broker_archive(db, jar, work):
         run.command("javac", "-cp", classpath, "-d", str(tmp), str(HERE / "TopicEvidence.java"))
         with (work / "broker-messages.tsv").open("x") as out, (work / "broker-reader.log").open("x") as err:
             result = subprocess.run(["java", "-cp", classpath, "TopicEvidence",
-                                     f"127.0.0.1:{db.namesrv_port}", run.round_route(NAME)[0], "8"],
+                                     f"127.0.0.1:{db.namesrv_port}", topic or run.round_route(NAME)[0], "8"],
                                     stdout=out, stderr=err, timeout=180)
         (work / "broker-reader.exit").write_text(f"{result.returncode}\n")
 

@@ -1,6 +1,6 @@
 # 017 极端时序下的幂等与恢复
 
-A1 测量 Redis 已预占、MySQL 尚未受理时的原号恢复。每臂独立启动 MySQL、Redis、RocketMQ 和应用。对照和故障两臂使用相同实验制品、种子和输入计划。正式执行回执按子批次归档。
+A1 测量 Redis 已预占、MySQL 尚未受理时的原号恢复。每臂独立启动 MySQL、Redis、RocketMQ 和应用。对照和故障两臂使用相同实验制品、种子和输入计划。已完成一对有效正式场，故障组 600/600 按原号恢复。执行条件、重跑与回收见 [017-1 正式验收](017-1.md)。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -26,7 +26,7 @@ python3 -B eval/017-idempotency/experiment_a1.py plan
 scripts/remote-test/start-job.sh a1 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/experiment_a1.py run
 ```
 
-任务结束后在 thinkpad-server 用 `scripts/remote-test/collect.sh <任务名> 017-idempotency 017-1` 回收。在仓库根目录用 `python3 -B eval/017-idempotency/experiment_a1.py review --out eval/017-idempotency/raw/017-1/report` 离线复算。review 只读归档，从原始记录复算逐号结果，缺臂、输入不配对或业务失败返回非零。单号组件联调用 `VOUCHERX_A1_COMPONENT=1 python3 -B eval/017-idempotency/test_a1.py`，只串行发送夹具请求，正式场数和样本量另行校验。
+任务结束后在 thinkpad-server 用 `scripts/remote-test/collect.sh <任务名> 017-idempotency 017-1 <pair-NN>` 回收。在仓库根目录用 `python3 -B eval/017-idempotency/experiment_a1.py review --out eval/017-idempotency/raw/017-1/<pair-NN>/report` 离线复算。review 只读归档，从原始记录复算逐号结果，缺臂、输入不配对或业务失败返回非零。单号组件联调用 `VOUCHERX_A1_COMPONENT=1 python3 -B eval/017-idempotency/test_a1.py`，只串行发送夹具请求，正式场数和样本量另行校验。
 
 ## 判读回执
 

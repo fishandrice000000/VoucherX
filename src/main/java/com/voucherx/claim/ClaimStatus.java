@@ -20,7 +20,7 @@ public enum ClaimStatus {
     FAILED,
 
     /**
-     * 巡检在受理前关闭该号，该号永久结束。
+     * 历史受理前关闭记录，该号永久结束。
      */
     CLOSED
 }

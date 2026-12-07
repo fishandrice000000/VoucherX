@@ -34,7 +34,7 @@ public interface ClaimRequestMapper {
     Optional<ClaimRequest> lockById(@Param("requestId") UUID requestId);
 
     /**
-     * 在受理事务中插入待处理行，固定受理时间取数据库当前时间，首次检查时间在此基础上加等待间隔。与关闭行争用同一申请号唯一键。
+     * 在受理事务中插入待处理行，固定受理时间取数据库当前时间，首次检查时间在此基础上加等待间隔。同号并发登记共用申请号唯一键。
      *
      * @param reservation 已通过活动共享锁下状态与版本校验的占用
      * @param arrivedAt 本次已满足领取窗口的入口到达时刻

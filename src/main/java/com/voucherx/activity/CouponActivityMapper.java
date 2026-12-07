@@ -106,7 +106,7 @@ public interface CouponActivityMapper {
 
     /**
      * 在调用方事务内按主键取共享锁并读取完整入口信息，直至事务提交或回滚。
-     * @param activityId 受理或受理前关闭对应的活动
+     * @param activityId 前台登记或巡检补受理对应的活动
      * @return 持锁读取的当前版本、状态、实例基线和领取时段，活动不存在时为空
      */
     Optional<ClaimEntry> findForShare(@Param("activityId") long activityId);

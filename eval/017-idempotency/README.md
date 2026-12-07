@@ -7,7 +7,8 @@
 | 017-0 | A1、A2 实验设施验收 | A1 使用 `pair-01` 至 `pair-03`，A2 使用 `pair-04` 至 `pair-08`。两批最终检查均通过 | [A1 设施日志](raw/017-0/pair-03/task.log) · [A2 设施日志](raw/017-0/pair-08/task.log) |
 | [017-1](017-1.md) | A1，客户端按原号核实 | 前两次执行保留在案，第三次取得一对有效正式场。故障组 600/600 个目标原号各领到一张券 | [有效配对回执](raw/017-1/pair-03/report/pair.json) |
 | [017-2](017-2.md) | 历史 A2，用户离场后后台自然巡检 | 首场通过。600/600 个目标原号关闭并各归还一个名额，另一次末张转领和核销通过 | [单场验收回执](raw/017-2/pair-01/report/review.json) |
-| [017-3](017-3.md) | 新版 A2，巡检按原号补受理 | WSL 定向测试与真实两张券联调，正式场另行授权 | [两张券的故障窗口](raw/017-3/pair-04/two-coupon-check/a2/windows.jsonl) |
+| [017-3](017-3.md) | 新版 A2 定向验收 | WSL 定向测试与真实两张券联调 | [两张券的故障窗口](raw/017-3/pair-04/two-coupon-check/a2/windows.jsonl) |
+| [017-4](017-4.md) | 新版 A2 正式验收 | 前两轮各少发一笔，第三轮通过。故障组 600/600 个目标原号由巡检补受理并各发一张券，末张归原持有人，独立活动领券与核销通过 | [有效单场回执](raw/017-4/pair-03/report/review.json) |
 
 ## A1 原号核实
 
@@ -77,7 +78,7 @@ VOUCHERX_A2_COMPONENT=1 python3 -B eval/017-idempotency/test_a2.py TwoCouponComp
 lua5.1 eval/017-idempotency/test-a2-observer.lua eval/017-idempotency/observe-inspection.lua src/main/resources/redis/reservations.lua
 ```
 
-新版正式场另行授权后使用持锁入口，回收到新的子批次。在仓库根目录用 `experiment_a2.py review --out <归档的 report 目录>` 离线复算。历史 A2 的封版源码与判定见 `aaaab54`，结果保存在 [017-2](017-2.md)。
+新版正式场使用持锁入口。回收、实际生效配置和本轮结果见 [017-4](017-4.md)。在仓库根目录用 `experiment_a2.py review --out <归档的 report 目录>` 离线复算。历史 A2 的封版源码与判定见 `aaaab54`，结果保存在 [017-2](017-2.md)。
 
 ```sh
 scripts/remote-test/start-job.sh a2 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/experiment_a2.py run

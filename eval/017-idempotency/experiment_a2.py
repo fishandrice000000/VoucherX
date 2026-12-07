@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+import gc
 import json
 import os
 from pathlib import Path
@@ -275,8 +276,16 @@ def measure(app, rows, activities, seconds):
                 return
             if not point("start", opts.workload.quantity_per_activity, opts.workload.quantity_per_activity):
                 return
+            gc.collect()
             watch.thread.start()
-            initial_load(app, rows, targets, journal, server)
+            # 与稳态发生器一致，在定时发流窗口避开 Python 循环回收的长暂停。
+            gc_enabled = gc.isenabled()
+            gc.disable()
+            try:
+                initial_load(app, rows, targets, journal, server)
+            finally:
+                if gc_enabled:
+                    gc.enable()
             if not watch.wait_recovered(targets) or not point("bulk", 1, 1):
                 return
             # 先逐笔复核正式段，余下的一张专供末张归属验证。

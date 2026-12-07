@@ -37,7 +37,8 @@ public interface RedisReservationStore {
      * @throws ClaimRequestConflictException 可信的全局活跃映射已属于其他用户或活动
      * @throws ResultUnavailableException 读取超时或版本数据尚待核查
      */
-    Optional<ClaimReservation> findExistingReservation(ActivityVersion version, String redisServerId, long userId,
+    Optional<ClaimReservationResult.Held> findExistingReservation(ActivityVersion version, String redisServerId,
+            long userId,
             UUID requestId)
             throws ClaimRequestConflictException, ResultUnavailableException;
 
@@ -52,11 +53,12 @@ public interface RedisReservationStore {
     InspectionBatch findDue(Instant now, int limit) throws ResultUnavailableException;
 
     /**
-     * Redis 同一脚本校验的到期占用和执行实例，供关闭事务复核。
+     * Redis 同一脚本校验的到期占用、原始时间和执行实例，供补受理事务复核。
      * @param reservation 到期成员对应的完整原占用
+     * @param arrivedAt 原始到达时间，证据缺损时为空，只允许延期或按已有终态结清
      * @param redisServerId 脚本同时核实的 Redis 实例基线
      */
-    record DueReservation(ClaimReservation reservation, String redisServerId) {
+    record DueReservation(ClaimReservation reservation, Instant arrivedAt, String redisServerId) {
     }
 
     /**

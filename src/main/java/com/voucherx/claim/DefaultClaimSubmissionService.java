@@ -121,7 +121,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
                     : ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
         }
         var version = new ActivityVersion(command.activityId(), entry.reservationVersion());
-        if (command.verifyExistingReservation()) {
+        if (command.verifyExistingReservation() || entry.entryState() == ActivityEntryState.PAUSED_FOR_INSPECTION) {
             return verify(command, version, redisServerId);
         }
         if (entry.entryState() != ActivityEntryState.OPEN) {
@@ -134,7 +134,7 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
                 ClaimEvent event = held.newlyReserved() ? ClaimEvent.NEW_RESERVATION : ClaimEvent.REPLAY;
                 metrics.recordClaim(event);
                 observeEntry(command, event.name());
-                yield register(command, held.reservation(), redisServerId);
+                yield register(command.atOriginalArrival(held.arrivedAt()), held.reservation(), redisServerId);
             }
             case ClaimReservationResult.OtherRequestInProgress other ->
                 new ClaimSubmissionResult.OtherRequestInProgress(other.existingRequestId());
@@ -151,12 +151,16 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      */
     private ClaimSubmissionResult verify(SubmitClaimCommand command, ActivityVersion version, String redisServerId) {
         try {
-            Optional<ClaimReservation> held = reservations.findExistingReservation(version, redisServerId,
+            Optional<ClaimReservationResult.Held> held = reservations.findExistingReservation(version, redisServerId,
                     command.userId(), command.requestId());
             if (held.isPresent()) {
                 metrics.recordClaim(ClaimEvent.REPLAY);
                 observeEntry(command, ClaimEvent.REPLAY.name());
-                return register(command, held.orElseThrow(), redisServerId);
+                var original = held.orElseThrow();
+                return register(command.atOriginalArrival(original.arrivedAt()), original.reservation(), redisServerId);
+            }
+            if (!command.verifyExistingReservation()) {
+                return ClaimSubmissionResult.Problem.ENTRY_NOT_READY;
             }
             return activities.findRedisServer(version).filter(redisServerId::equals).isPresent()
                     ? ClaimSubmissionResult.Problem.RESERVATION_NOT_FOUND
@@ -175,7 +179,8 @@ final class DefaultClaimSubmissionService implements ClaimSubmissionService {
      * @param redisServerId Lua 执行时已核实的实例基线
      * @return 主库已知的接受或拒绝原因
      */
-    private ClaimSubmissionResult register(SubmitClaimCommand command, ClaimReservation reservation,
+    @Override
+    public ClaimSubmissionResult register(SubmitClaimCommand command, ClaimReservation reservation,
             String redisServerId) {
         return switch (registration.accept(command, reservation, redisServerId)) {
             case ClaimRegistrationService.Registered registered -> {

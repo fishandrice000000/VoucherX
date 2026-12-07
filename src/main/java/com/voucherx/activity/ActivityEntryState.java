@@ -10,7 +10,7 @@ public enum ActivityEntryState {
     OPEN,
 
     /**
-     * 活动正在核查入口名额，暂停新受理并保留原版本。
+     * 活动正在核查入口名额，暂停新预占，已有可信占用可沿原版本登记。
      */
     PAUSED_FOR_INSPECTION,
 

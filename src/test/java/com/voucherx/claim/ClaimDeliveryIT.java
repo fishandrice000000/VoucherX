@@ -11,7 +11,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
 
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -19,6 +21,7 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -28,6 +31,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -731,28 +735,142 @@ final class ClaimDeliveryIT {
     }
 
     /**
-     * 巡检以真实到期条目关闭原号。结清丢回执后的重试不会返还第二次。
-     * @throws Exception 无法读取真实 Redis、MySQL 或用户答复
+     * 甲的首次 HTTP 在 Lua 扣完末张后丢失回执。可信暂停、领取截止及首轮查库故障均须保留原号。
+     * @throws Exception 独立组件读取或真实发券超时
      */
     @Test
-    void inspectionClosesAndReturnsAtMostOnceAfterRedisReplyIsLost() throws Exception {
-        long activity = publish(1);
+    void recoversLastCouponWithoutClientRetryAcrossPauseAndClaimDeadline() throws Exception {
+        long activity = publish(1, Duration.ofSeconds(8));
+        var version = new ActivityVersion(activity, 1);
         String meta = "voucherx:activity:" + activity + ":1";
         UUID id = UUID.randomUUID();
-        var held = (ClaimReservationResult.Held) reserve(command(activity, 901, id));
-        redis("ZADD", meta + ":due", "0", "901:" + id);
+        var original = new AtomicReference<Instant>();
         doAnswer(invocation -> {
-            assertThat(invocation.callRealMethod()).isEqualTo(true);
-            throw new ResultUnavailableException(new IllegalStateException("结清已执行，丢失 Redis 回执"));
-        }).when(reservations).settleIfHeld(eq(held.reservation()), eq(RedisReservationStore.Settlement.CLOSED));
+            var held = (ClaimReservationResult.Held) invocation.callRealMethod();
+            original.set(held.arrivedAt());
+            return ClaimReservationResult.Problem.OUTCOME_UNKNOWN;
+        }).when(reservations).reserveOrReuse(argThat(cmd -> cmd.requestId().equals(id)), eq(version), anyString(),
+                anyBoolean());
+        assertThat(submit(activity, id, "user-fixture", false).body().path("code").asString())
+                .isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(redis("HGET", meta + ":holders", "901")).isEqualTo(id.toString());
+        assertThat(redis("HGET", "voucherx:active-claims:" + versions.serverId(), id.toString()))
+                .isEqualTo(activity + ":1:901");
+        long due = Long.parseLong(redis("ZSCORE", meta + ":due", "901:" + id));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM claim_request WHERE request_id=UNHEX(?)",
+                Long.class, id.toString().replace("-", ""))).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_coupon WHERE activity_id=?", Long.class, activity))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM stock_bucket WHERE activity_id=?",
+                Long.class, activity)).isEqualTo(1);
+        assertThat(submit(activity, UUID.randomUUID(), "other-fixture", false).body().path("code").asString())
+                .isEqualTo("NO_QUOTA_AVAILABLE");
+        entries.pauseForInspection(version);
+        recovery.recover(version);
+        assertThat(entryState(activity)).isEqualTo("PAUSED_FOR_INSPECTION");
+        // 等自然到期，首次巡检注入数据库临时不可用，下轮按延期分数接续。
+        await().atMost(Duration.ofSeconds(20)).until(() -> System.currentTimeMillis() >= due);
+        sqlProbe.on(ClaimRequestMapper.class, "findById", invocation -> {
+            throw new DataAccessResourceFailureException("主库暂不可读");
+        });
+        try {
+            inspection.inspectDue(Instant.now(), 32);
+        } finally {
+            sqlProbe.clear();
+        }
+        assertThat(queries.findForUser(901, id)).isEmpty();
+        assertThat(redis("HGET", meta, "quota")).isEqualTo("0");
+        long next = Long.parseLong(redis("ZSCORE", meta + ":due", "901:" + id));
+        assertThat(next).isGreaterThan(due);
+        inspection.inspectDue(Instant.ofEpochMilli(next), 32);
+        long coupon = awaitCoupon(id);
+        var finalReply = request("GET", "/api/claims/" + id, "user-fixture", "").body();
+        assertThat(finalReply.path("status").asString()).isEqualTo("SUCCEEDED");
+        assertThat(finalReply.path("coupon").path("id").longValue()).isEqualTo(coupon);
+        assertThat(finalReply.path("coupon").path("userId").longValue()).isEqualTo(901);
+        assertThat(finalReply.path("coupon").path("activityId").longValue()).isEqualTo(activity);
+        assertThat(finalReply.path("coupon").path("claimRequestId").asString()).isEqualTo(id.toString());
+        var arrived = jdbc.queryForObject("SELECT arrived_at FROM claim_request WHERE request_id=UNHEX(?)",
+                BigDecimal.class, id.toString().replace("-", ""));
+        assertThat(arrived).isEqualByComparingTo(BigDecimal.valueOf(original.get().getEpochSecond())
+                .add(BigDecimal.valueOf(original.get().getNano(), 9)));
+        assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM stock_bucket WHERE activity_id=?",
+                Long.class, activity)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_coupon WHERE activity_id=?", Long.class, activity))
+                .isOne();
+        await().atMost(Duration.ofSeconds(5)).until(() -> redis("HLEN", meta + ":arrivals").equals("0"));
+        assertThat(redis("HGET", meta, "quota")).isEqualTo("0");
+    }
 
-        inspection.inspectDue(Instant.now(), 64);
-        inspection.inspectDue(Instant.now(), 64);
-        assertThat(queries.findForUser(901, id).orElseThrow().status()).isEqualTo(ClaimStatus.CLOSED);
+    /**
+     * 单号丢失原始时间时保留占用。恢复证据后按原时间登记，用券期已结束则按失败终态返还一次。
+     * @throws Exception 主库、Redis 或发券消费未完成
+     */
+    @Test
+    void waitsForArrivalEvidenceAndHonorsUseDeadline() throws Exception {
+        long activity = publish(1, Duration.ofSeconds(4));
+        UUID id = UUID.randomUUID();
+        reserve(command(activity, 901, id));
+        String meta = "voucherx:activity:" + activity + ":1";
+        String original = redis("HGET", meta + ":arrivals", id.toString());
+        redis("HDEL", meta + ":arrivals", id.toString());
+        Instant due = Instant.now().plusSeconds(16);
+        inspection.inspectDue(due, 32);
+        assertThat(queries.findForUser(901, id)).isEmpty();
+        assertThat(redis("HGET", meta + ":holders", "901")).isEqualTo(id.toString());
+        assertThat(redis("HGET", meta, "quota")).isEqualTo("0");
+        jdbc.update("UPDATE coupon_activity SET use_end=claim_end WHERE id=?", activity);
+        Instant end = activityRows.findClaimEntry(activity).orElseThrow().claimWindow().end();
+        await().atMost(Duration.ofSeconds(7)).until(() -> !Instant.now().isBefore(end));
+        redis("HSET", meta + ":arrivals", id.toString(), original);
+        inspection.inspectDue(due.plusSeconds(16), 32);
+        await().atMost(Duration.ofSeconds(12)).untilAsserted(() -> {
+            assertThat(queries.findForUser(901, id).orElseThrow().failureReason())
+                    .isEqualTo(ClaimFailureReason.USE_WINDOW_ENDED);
+            assertThat(redis("HGET", meta, "quota")).isEqualTo("1");
+        });
+        inspection.inspectDue(due.plusSeconds(32), 32);
         assertThat(redis("HGET", meta, "quota")).isEqualTo("1");
-        assertThat(redis("ZSCORE", meta + ":due", "901:" + id)).isEmpty();
-        assertThat(redis("HGET", "voucherx:active-claims:" + versions.serverId(), id.toString())).isEmpty();
-        assertThat(submit(activity, id, "user-fixture", false).body().path("status").asString()).isEqualTo("CLOSED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_coupon WHERE activity_id=?", Long.class, activity))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM stock_bucket WHERE activity_id=?",
+                Long.class, activity)).isOne();
+    }
+
+    /**
+     * 两个巡检和一次跨领取截止的原号重试同时进入受理 INSERT，确认只有胜者安排首投。
+     * @throws Exception 三个登记事务或 MQ 消费未完成
+     */
+    @Test
+    void retryAndTwoInspectorsShareOneAcceptance() throws Exception {
+        long activity = publish(1, Duration.ofSeconds(4));
+        UUID id = UUID.randomUUID();
+        var held = (ClaimReservationResult.Held) reserve(command(activity, 901, id));
+        Instant cutoff = activityRows.findClaimEntry(activity).orElseThrow().claimWindow().end();
+        await().atMost(Duration.ofSeconds(6)).until(() -> !Instant.now().isBefore(cutoff));
+        var gate = new CyclicBarrier(3);
+        sqlProbe.on(ClaimRequestMapper.class, "insertPending", invocation -> {
+            var args = (Map<?, ?>) invocation.getArgs()[1];
+            if (held.reservation().equals(args.get("reservation"))) {
+                gate.await(6, TimeUnit.SECONDS);
+            }
+            return invocation.proceed();
+        });
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            Instant due = cutoff.plusSeconds(20);
+            var first = workers.submit(() -> inspection.inspectDue(due, 32));
+            var second = workers.submit(() -> inspection.inspectDue(due, 32));
+            var response = workers.submit(() -> submit(activity, id, "user-fixture", false));
+            assertThat(response.get(10, TimeUnit.SECONDS).status()).isIn(200, 202);
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        } finally {
+            sqlProbe.clear();
+        }
+        assertThat(awaitCoupon(id)).isPositive();
+        verify(producer).enqueueFirst(new CouponGrantMessage(id));
+        assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM stock_bucket WHERE activity_id=?",
+                Long.class, activity)).isZero();
     }
 
     /**
@@ -784,7 +902,9 @@ final class ClaimDeliveryIT {
         recovery.recover(second);
         assertThat(entryState(activity)).isEqualTo("REBUILDING");
         assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
-        assertThat(registration.closeIfAbsent(orphan.reservation(), server)).isEmpty();
+        assertThat(registration.accept(command(activity, 902, orphanId), orphan.reservation(), server))
+                .isIn(ClaimRegistrationService.Problem.RESERVATION_UNVERIFIED,
+                        ClaimRegistrationService.Problem.ENTRY_CHANGED);
         UUID otherId = UUID.randomUUID();
         assertThat(submit(otherActivity, otherId, "other-fixture", false).status()).isEqualTo(202);
         long otherCoupon = awaitCoupon(otherId);
@@ -817,7 +937,8 @@ final class ClaimDeliveryIT {
         assertThat(reservations.reserveOrReuse(command(activity, 902, orphanId), second, server, true))
                 .isInstanceOf(ClaimReservationResult.Held.class);
         assertThat(versions.cleanBefore(second, server, "H:0")).isEqualTo("DONE");
-        assertThat(reservations.postponeIfHeld(new RedisReservationStore.DueReservation(orphan.reservation(), server),
+        assertThat(reservations.postponeIfHeld(
+                new RedisReservationStore.DueReservation(orphan.reservation(), orphan.arrivedAt(), server),
                 Instant.now().plusSeconds(30))).isFalse();
         assertThat(reservations.settleIfHeld(orphan.reservation(), RedisReservationStore.Settlement.CLOSED)).isFalse();
         assertThat(versions.prepareIfAbsent(second, server, 2L,

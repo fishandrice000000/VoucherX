@@ -1,5 +1,7 @@
 package com.voucherx.claim;
 
+import com.voucherx.reservation.ClaimReservation;
+
 /**
  * 普通提交与原号核实共用的入口。先查主库，再按本次意图调用预占或只读核实，登记事务确认首次受理后才安排发券首投。
  */
@@ -12,4 +14,13 @@ public interface ClaimSubmissionService {
      * @return 可查询的原记录、本人另一在途号，或本次明确拒绝和待确认原因
      */
     ClaimSubmissionResult submit(SubmitClaimCommand command);
+
+    /**
+     * 登记已核实的原占用。只在确认首次提交时安排首投。
+     * @param command 归属与首次到达时刻
+     * @param reservation 同一 Lua 调用核实的原占用
+     * @param redisServerId 被核实的 Redis 实例
+     * @return 已提交的主库结果或登记失败原因
+     */
+    ClaimSubmissionResult register(SubmitClaimCommand command, ClaimReservation reservation, String redisServerId);
 }

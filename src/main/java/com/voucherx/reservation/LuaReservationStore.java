@@ -141,9 +141,10 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
                         Long.toString(properties.inspectionDelay().toMillis()));
                 report(permit, started, CallOutcome.RESPONDED);
                 return switch (result.split(":", 2)[0]) {
-                    case "NEW", "HELD" -> new ClaimReservationResult.Held(new ClaimReservation(command.activityId(),
-                            Long.parseLong(result.substring(result.indexOf(':') + 1)), command.userId(),
-                            command.requestId()), result.startsWith("NEW:"));
+                    case "NEW" -> new ClaimReservationResult.Held(new ClaimReservation(command.activityId(),
+                            version.reservationVersion(), command.userId(), command.requestId()), command.arrivedAt(),
+                            true);
+                    case "HELD" -> parseHeld(version, command.userId(), command.requestId(), result);
                     case "OTHER" -> new ClaimReservationResult.OtherRequestInProgress(
                             UUID.fromString(result.substring("OTHER:".length())));
                     case "ABSENT", "UNTRUSTED", "PAUSED" -> ClaimReservationResult.Problem.VERSION_NOT_READY;
@@ -226,7 +227,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
      * @throws ResultUnavailableException 当前版本的数据无法验证
      */
     @Override
-    public Optional<ClaimReservation> findExistingReservation(ActivityVersion version, String redisServerId,
+    public Optional<ClaimReservationResult.Held> findExistingReservation(ActivityVersion version, String redisServerId,
             long userId,
             UUID requestId) throws ClaimRequestConflictException, ResultUnavailableException {
         if (redisServerId == null || redisServerId.isBlank()) {
@@ -234,9 +235,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
         }
         String answer = versionCall("find", version, Long.toString(userId), requestId.toString(), redisServerId);
         if (answer.startsWith("HELD:")) {
-            return Optional
-                    .of(new ClaimReservation(version.activityId(), Long.parseLong(answer.substring(5)), userId,
-                            requestId));
+            return Optional.of(parseHeld(version, userId, requestId, answer));
         }
         return switch (answer) {
             case "NOT_FOUND" -> Optional.empty();
@@ -299,11 +298,39 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
                 untrusted.add(version);
             } else if (!"ABSENT".equals(page[0])) {
                 for (int index = 1; index < page.length; index++) {
-                    found.add(new DueReservation(parseMember(version, page[index]), page[0]));
+                    int split = page[index].lastIndexOf(':');
+                    String stamp = page[index].substring(split + 1);
+                    found.add(new DueReservation(parseMember(version, page[index].substring(0, split)),
+                            "?".equals(stamp) ? null : parseTime(stamp), page[0]));
                 }
             }
         }
         return new InspectionBatch(List.copyOf(found), List.copyOf(untrusted));
+    }
+
+    /**
+     * 还原 Lua 使用的偏移秒与纳秒。
+     * @param stamp 领取窗口内的定长原始到达时刻
+     * @return 服务端首次记录的到达时间
+     */
+    private static Instant parseTime(String stamp) {
+        return Instant.ofEpochSecond(Long.parseLong(stamp.substring(0, 17)) + Instant.MIN.getEpochSecond(),
+                Long.parseLong(stamp.substring(17)));
+    }
+
+    /**
+     * 解析已核实的旧占用及其首次到达时刻。
+     * @param version 对应活动版本
+     * @param userId 原持有人
+     * @param requestId 原申请号
+     * @param reply Lua 返回的版本与时间
+     * @return 可供原号登记的预占
+     */
+    private static ClaimReservationResult.Held parseHeld(ActivityVersion version, long userId, UUID requestId,
+            String reply) {
+        String[] fields = reply.split(":");
+        return new ClaimReservationResult.Held(new ClaimReservation(version.activityId(),
+                Long.parseLong(fields[1]), userId, requestId), parseTime(fields[2]), false);
     }
 
     /**
@@ -459,6 +486,29 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
             held.add(parseMember(version, page[index]));
         }
         return Optional.of(new ZeroQuotaPage(page[0], Long.parseLong(page[1]), List.copyOf(held)));
+    }
+
+    /**
+     * 读取已经暂停新占的版本，逐页返回仍有持有关系的申请号。
+     * @param version 当前活动版本
+     * @param serverId 主库实例基线
+     * @param cursor 当前持有人哈希游标
+     * @return 本页原号与下次游标
+     * @throws ResultUnavailableException 版本、实例或数据无法核实
+     */
+    @Override
+    public PausedHolds readPausedHolds(ActivityVersion version, String serverId, String cursor)
+            throws ResultUnavailableException {
+        String[] page = versionCall("paused-holds", version, serverId, cursor,
+                Integer.toString(properties.inspectionPerVersionLimit())).split("\\|");
+        if (!page[0].matches("[0-9]+")) {
+            throw untrusted("paused-holds");
+        }
+        var members = new ArrayList<UUID>();
+        for (int index = 1; index < page.length; index++) {
+            members.add(UUID.fromString(page[index]));
+        }
+        return new PausedHolds(page[0], List.copyOf(members));
     }
 
     /**

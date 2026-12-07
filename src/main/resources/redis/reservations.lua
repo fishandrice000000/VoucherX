@@ -21,7 +21,7 @@ local function older(left, right)
 end
 local function keys(id, v)
     local base = prefix .. 'activity:' .. id .. ':' .. v
-    return base, base .. ':holders', base .. ':due', base .. ':claimed'
+    return base, base .. ':holders', base .. ':due', base .. ':claimed', base .. ':arrivals'
 end
 local function globalValid()
     if not typeIs(ledger, 'hash') or not typeIs(active, 'hash') or not typeIs(directory, 'set') then
@@ -208,7 +208,15 @@ if floor and older(version, floor) then
     end
     return 'UNTRUSTED'
 end
-local meta, holders, due, claimed = keys(activity, version)
+local meta, holders, due, claimed, arrivals = keys(activity, version)
+local function originalArrival(request)
+    if not typeIs(arrivals, 'hash') then return nil end
+    local stamp = redis.call('HGET', arrivals, request)
+    if stamp and #stamp == 26 and string.match(stamp, '^%d+$')
+            and stamp >= redis.call('HGET', meta, 'start') and stamp < redis.call('HGET', meta, 'end') then
+        return stamp
+    end
+end
 local state = versionState(activity, version)
 if op == 'due' then
     if state == 'ABSENT' and redis.call('SISMEMBER', directory, activity .. ':' .. version) == 0 then
@@ -218,10 +226,12 @@ if op == 'due' then
         return 'UNTRUSTED'
     end
     local members = redis.call('ZRANGEBYSCORE', due, '-inf', ARGV[4], 'LIMIT', 0, ARGV[5])
-    for _, member in ipairs(members) do
+    for i, member in ipairs(members) do
         if not validMember(activity, version, member) then
             return 'UNTRUSTED'
         end
+        local request = string.match(member, ':(.+)$')
+        members[i] = member .. ':' .. (originalArrival(request) or '?')
     end
     return server .. '|' .. table.concat(members, '|')
 end
@@ -284,6 +294,19 @@ if op == 'check-ready' or op == 'enable' then
         return 'ENABLED'
     end
     return 'READY'
+end
+if op == 'paused-holds' then
+    if server ~= ARGV[4] or state ~= 'PAUSED' then return 'UNTRUSTED' end
+    local page = redis.call('HSCAN', holders, ARGV[5], 'COUNT', ARGV[6])
+    local result = {page[1]}
+    for i = 1, #page[2], 2 do
+        local member = page[2][i] .. ':' .. page[2][i + 1]
+        if not validMember(activity, version, member) or not redis.call('ZSCORE', due, member) then
+            return 'UNTRUSTED'
+        end
+        table.insert(result, page[2][i + 1])
+    end
+    return table.concat(result, '|')
 end
 if op == 'zero' then
     if server ~= ARGV[4] or state ~= 'ENABLED' then
@@ -353,13 +376,16 @@ end
 if owner and (redis.call('HGET', active, owner) ~= tuple or not redis.call('ZSCORE', due, user .. ':' .. owner)) then
     return 'UNTRUSTED'
 end
-if op == 'find' then
-    return mapped and ('HELD:' .. version) or 'NOT_FOUND'
+if mapped and (op == 'find' or op == 'reserve') then
+    local stamp = originalArrival(request)
+    return stamp and ('HELD:' .. version .. ':' .. stamp) or 'UNTRUSTED'
 end
+if op == 'find' then return 'NOT_FOUND' end
 if op == 'settle' then
     if not mapped then
         return 'NOT_FOUND'
     end
+    if not typeIs(arrivals, 'hash') then return 'UNTRUSTED' end
     local action = ARGV[6]
     if action == 'SOLD_OUT' then
         redis.call('HSET', meta, 'state', 'PAUSED')
@@ -377,6 +403,7 @@ if op == 'settle' then
             redis.call('HINCRBY', meta, 'claimed-count', 1)
         end
     end
+    redis.call('HDEL', arrivals, request)
     redis.call('HDEL', holders, user)
     redis.call('HDEL', active, request)
     redis.call('ZREM', due, member)
@@ -396,9 +423,6 @@ if state ~= 'ENABLED' then
 end
 if redis.call('SISMEMBER', claimed, user) == 1 then
     return 'ALREADY_CLAIMED'
-end
-if mapped then
-    return 'HELD:' .. version
 end
 if owner then
     return 'OTHER:' .. owner
@@ -423,6 +447,8 @@ credit, effectiveNow = refill(capacity, rate, credit, previous, now)
 if credit < 1000 then
     return 'OVERLOADED'
 end
+if not typeIs(arrivals, 'hash') then return 'UNTRUSTED' end
+redis.call('HSET', arrivals, request, arrived)
 redis.call('HINCRBY', meta, 'quota', -1)
 redis.call('HSET', holders, user, request)
 redis.call('HSET', active, request, tuple)

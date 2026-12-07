@@ -13,7 +13,9 @@ import org.springframework.stereotype.Component;
 import com.voucherx.activity.ActivityEntryService;
 import com.voucherx.activity.ActivityVersion;
 import com.voucherx.claim.ClaimFailureReason;
-import com.voucherx.claim.ClaimRegistrationService;
+import com.voucherx.claim.ClaimSubmissionService;
+import com.voucherx.claim.ClaimSubmissionResult;
+import com.voucherx.claim.SubmitClaimCommand;
 import com.voucherx.claim.ClaimRequest;
 import com.voucherx.claim.ClaimRequestMapper;
 import com.voucherx.claim.ClaimStatus;
@@ -30,8 +32,8 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
     private final RedisReservationStore reservations;
     /** 点查全局申请号的主库 Mapper。 */
     private final ClaimRequestMapper requests;
-    /** 与受理竞争首行的关闭事务。 */
-    private final ClaimRegistrationService registration;
+    /** 前台与巡检共用的主库登记及提交后首投。 */
+    private final ClaimSubmissionService registration;
     /** 正常消费和巡检共用的终态结清。 */
     private final ReservationSettlementService settlement;
     /** 持久暂停发现差异的原版本。 */
@@ -47,7 +49,7 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
      * 装配巡检的证据读取、首行裁决和原版结清。
      * @param reservations Redis 原版占用
      * @param requests 全局申请号 Mapper
-     * @param registration 关闭事务
+     * @param registration 受理与首投入口
      * @param settlement 主库终态结清
      * @param entries 活动暂停入口
      * @param properties Redis 配置及检查间隔
@@ -56,7 +58,7 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
      * @throws IllegalArgumentException 批量不是正整数
      */
     DefaultReservationInspectionJob(RedisReservationStore reservations, ClaimRequestMapper requests,
-            ClaimRegistrationService registration, ReservationSettlementService settlement,
+            ClaimSubmissionService registration, ReservationSettlementService settlement,
             ActivityEntryService entries,
             RedisClaimProperties properties, Clock clock,
             @Value("${voucherx.claim.inspection-batch}") int batchSize) {
@@ -115,9 +117,17 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
         try {
             ClaimRequest claim = requests.findById(reservation.requestId()).orElse(null);
             if (claim == null) {
-                claim = registration.closeIfAbsent(reservation, due.redisServerId()).orElse(null);
-            }
-            if (claim == null) {
+                if (due.arrivedAt() == null) {
+                    LOGGER.atWarn().addKeyValue("reservation", reservation).log("原始到达时间缺损，保留原占用");
+                } else {
+                    var command = new SubmitClaimCommand(reservation.userId(), reservation.activityId(),
+                            reservation.requestId(), due.arrivedAt(), true);
+                    var result = registration.register(command, reservation, due.redisServerId());
+                    if (result == ClaimSubmissionResult.Problem.REQUEST_CONFLICT) {
+                        entries.pauseForInspection(
+                                new ActivityVersion(reservation.activityId(), reservation.reservationVersion()));
+                    }
+                }
                 postpone(due, now);
                 return;
             }

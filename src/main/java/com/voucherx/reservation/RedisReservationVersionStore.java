@@ -1,5 +1,8 @@
 package com.voucherx.reservation;
 
+import java.util.List;
+import java.util.UUID;
+
 import com.voucherx.activity.ActivityVersion;
 import com.voucherx.activity.TimeWindow;
 import com.voucherx.common.ResultUnavailableException;
@@ -47,6 +50,25 @@ public interface RedisReservationVersionStore {
      * @throws ResultUnavailableException 无法确认目标版是否暂停
      */
     boolean pauseIfCurrent(ActivityVersion version) throws ResultUnavailableException;
+
+    /**
+     * 在已停新占的同版同实例上遍历持有人。跨页消失的成员已经结清。
+     * @param version 当前暂停的版本
+     * @param serverId 主库认可的实例
+     * @param cursor 上页返回的游标，首轮为零
+     * @return 下一游标及本页已核实的全局申请号
+     * @throws ResultUnavailableException 无法读取该版暂停状态或原号
+     */
+    PausedHolds readPausedHolds(ActivityVersion version, String serverId, String cursor)
+            throws ResultUnavailableException;
+
+    /**
+     * 同一次 Redis 页扫描取得的持有记录。
+     * @param next 下一页游标，零表示扫描完成
+     * @param requests 本页仍占有名额的原号
+     */
+    record PausedHolds(String next, List<UUID> requests) {
+    }
 
     /**
      * 依据主库已经提交的目标版阻止 Redis 接受更早版本的新占用、初始化和启用。

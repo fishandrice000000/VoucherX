@@ -1,16 +1,14 @@
 package com.voucherx.claim;
 
-import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.reservation.ClaimReservation;
-import java.util.Optional;
 
 /**
- * 申请主库首行的两个事务入口。各自在普通池事务中对活动行加共享锁，与换版互斥，再以全局申请号竞争唯一键。
+ * 前台和巡检共用申请首行登记。在普通池事务中对活动行加共享锁，与换版互斥，再以全局申请号竞争唯一键。
  */
 public interface ClaimRegistrationService {
 
     /**
-     * 核对命令与预占归属，在活动仍开放、版本和 Redis 实例基线均匹配且到达时刻符合领取条件时插入待处理行。唯一键冲突退出原事务后核对主库胜者。
+     * 核对命令与预占归属，在活动开放或原占用所属版本可信暂停、版本和 Redis 实例基线均匹配且到达时刻符合领取条件时插入待处理行。唯一键冲突退出原事务后核对主库胜者。
      *
      * @param command 当前调用及其到达时刻
      * @param reservation 普通提交取得或只读核实命中的原占用
@@ -18,17 +16,6 @@ public interface ClaimRegistrationService {
      * @return 首次提交、匹配的原记录或本次无法受理的原因
      */
     Acceptance accept(SubmitClaimCommand command, ClaimReservation reservation, String redisServerId);
-
-    /**
-     * 巡检持活动共享锁核实原版及实例基线后，尝试插入永久关闭行，遇到重复键后在新事务读取胜者。调用方须核对返回行的完整归属，才可结清原预占。
-     *
-     * @param reservation 到期条目携带的活动、原版本、用户及申请号
-     * @param redisServerId 与占用在同一次 Redis 读取中核实的实例基线
-     * @return 已提交的关闭行或同号胜者，关闭资格已失效且无原行时为空
-     * @throws ResultUnavailableException 主库锁等待、提交或复查未能给出确定结果，此时保留占用
-     */
-    Optional<ClaimRequest> closeIfAbsent(ClaimReservation reservation, String redisServerId)
-            throws ResultUnavailableException;
 
     /**
      * 登记事务结束后交给提交服务的结果。

@@ -44,13 +44,6 @@ public interface ClaimRequestMapper {
             @Param("firstCheckDelay") Duration firstCheckDelay);
 
     /**
-     * 在关闭事务中直接插入同号关闭行，完成时间取主库时钟，补发时间为空。已存在行须由外层处理唯一键冲突。
-     *
-     * @param reservation 同一活动版本下经巡检核实的原占用
-     */
-    void insertClosed(@Param("reservation") ClaimReservation reservation);
-
-    /**
      * 仅将仍待处理的行置为成功并记录完成时间、清除下次补发时间，未命中时发券服务回滚本次扣桶和建券。
      *
      * @param requestId 刚刚成功创建来源券的申请号

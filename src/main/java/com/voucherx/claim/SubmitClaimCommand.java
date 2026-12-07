@@ -14,4 +14,12 @@ import java.util.UUID;
  */
 public record SubmitClaimCommand(long userId, long activityId, UUID requestId, Instant arrivedAt,
         boolean verifyExistingReservation) {
+    /**
+     * 保留本次请求的身份，将登记凭据绑定到 Redis 中已经取得的原占用。
+     * @param originalArrival 首次占用名额时记录的到达时间
+     * @return 保留本次身份和提交意图的登记命令
+     */
+    public SubmitClaimCommand atOriginalArrival(Instant originalArrival) {
+        return new SubmitClaimCommand(userId, activityId, requestId, originalArrival, verifyExistingReservation);
+    }
 }

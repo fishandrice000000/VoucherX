@@ -1,5 +1,6 @@
 package com.voucherx.reservation;
 
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -11,9 +12,11 @@ public sealed interface ClaimReservationResult {
      * 本号可以凭这一份预占进入受理登记。
      *
      * @param reservation Redis 原子操作返回的真实归属及版本
+     * @param arrivedAt 首次成功预占时使用的服务端到达时间
      * @param newlyReserved 本次新占时为真，沿用同号占用时为假
      */
-    public record Held(ClaimReservation reservation, boolean newlyReserved) implements ClaimReservationResult {
+    public record Held(ClaimReservation reservation, Instant arrivedAt, boolean newlyReserved)
+            implements ClaimReservationResult {
     }
 
     /**

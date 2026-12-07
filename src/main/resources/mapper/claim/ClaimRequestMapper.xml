@@ -56,16 +56,6 @@
         )
     </insert>
 
-    <insert id="insertClosed">
-        INSERT INTO claim_request
-        (request_id, activity_id, user_id, reservation_version, status, completed_at)
-        VALUES (
-            #{reservation.requestId,jdbcType=BINARY,typeHandler=com.voucherx.claim.ClaimRequestIdTypeHandler},
-            #{reservation.activityId}, #{reservation.userId}, #{reservation.reservationVersion}, 'CLOSED',
-            <include refid="com.voucherx.common.MySqlTime.nowEpochSeconds"/>
-        )
-    </insert>
-
     <select id="countPendingBeforeVersion" resultType="long" flushCache="true" useCache="false">
         SELECT COUNT(*) FROM claim_request
         WHERE activity_id = #{activityId} AND status = 'PENDING' AND reservation_version &lt; #{targetVersion}

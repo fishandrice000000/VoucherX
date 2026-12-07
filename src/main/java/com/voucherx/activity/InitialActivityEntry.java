@@ -19,6 +19,7 @@ import com.voucherx.claim.ClaimRequestMapper;
 import com.voucherx.common.ResultUnavailableException;
 import com.voucherx.reservation.RedisClaimProperties;
 import com.voucherx.reservation.RedisReservationVersionStore;
+import com.voucherx.reservation.RedisReservationVersionStore.PausedHolds;
 import com.voucherx.reservation.RedisReservationVersionStore.State;
 
 /** 从活动行恢复入口进度，条件写封住旧版，在旧申请排清后接续 Redis 准备和开放。 */
@@ -42,6 +43,8 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
     private final TransactionTemplate reads;
     /** 每个活动在当前版本上的旧数据扫描进度。 */
     private final ConcurrentHashMap<Long, CleanupProgress> cleanup = new ConcurrentHashMap<>();
+    /** 停止新占后，已确认前序页均有主库裁决的原版扫描位置。 */
+    private final ConcurrentHashMap<ActivityVersion, PausedHolds> pausedPages = new ConcurrentHashMap<>();
     /** 已授权目标在上轮读到的数据缺失，供下一轮复查。 */
     private final ConcurrentHashMap<Long, ActivityVersion> absent = new ConcurrentHashMap<>();
     /** 每轮最多访问的活动行数，用于查询及判定游标何时归零。 */
@@ -176,8 +179,22 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
      */
     @Override
     public void review(ActivityVersion version) throws ResultUnavailableException {
-        versions.serverId();
+        String server = versions.serverId();
         try {
+            ClaimEntry entry = currentEntry(version);
+            if (entry == null || entry.entryState() != ActivityEntryState.PAUSED_FOR_INSPECTION) {
+                return;
+            }
+            if (server.equals(entry.redisServerId())) {
+                if (!versions.pauseIfCurrent(version)) {
+                    invalidateContinuity(version);
+                    return;
+                }
+                if (!pausedHoldsRegistered(version, server)) {
+                    return;
+                }
+            }
+            pausedPages.remove(version);
             if (activities.changeEntryState(version, ActivityEntryState.PAUSED_FOR_INSPECTION,
                     ActivityEntryState.REBUILDING, Math.incrementExact(version.reservationVersion())) == 1) {
                 zeroQuota.forget(version);
@@ -189,6 +206,32 @@ final class InitialActivityEntry implements ActivityEntryService, ActivityEntryR
         } catch (DataAccessException failure) {
             throw new ResultUnavailableException(failure);
         }
+    }
+
+    /**
+     * 停止新占后逐页确认原号已有主库行。紧凑哈希可能整页返回，分轮点读以限制数据库开销。
+     * @param version 已暂停的原活动版本
+     * @param server 该版本匹配的 Redis 实例
+     * @return 所有仍持有的申请号都已有不可改属的主库记录时为真
+     * @throws ResultUnavailableException 当前实例或原占用无法核实
+     */
+    private boolean pausedHoldsRegistered(ActivityVersion version, String server) throws ResultUnavailableException {
+        PausedHolds page = pausedPages.get(version);
+        if (page == null || page.requests().isEmpty()) {
+            page = versions.readPausedHolds(version, server, page == null ? "0" : page.next());
+        }
+        int limit = Math.min(page.requests().size(), properties.inspectionPerVersionLimit());
+        for (int i = 0; i < limit; i++) {
+            if (requests.findById(page.requests().get(i)).isEmpty()) {
+                // 原号尚无主库行，等巡检受理。下一轮复核这一页仍持有的原号。
+                return false;
+            }
+        }
+        if (limit == page.requests().size() && "0".equals(page.next())) {
+            return true;
+        }
+        pausedPages.put(version, new PausedHolds(page.next(), page.requests().subList(limit, page.requests().size())));
+        return false;
     }
 
     /**

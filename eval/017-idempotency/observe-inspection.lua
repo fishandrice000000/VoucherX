@@ -8,9 +8,9 @@ local function record(event)
 end
 if op == 'due' then
     local result = voucherx_original()
-    for owner, id in string.gmatch(result, '|(%d+):([%x%-]+)') do
+    for owner, id, stamp in string.gmatch(result, '|(%d+):([%x%-]+):([^|]+)') do
         if redis.call('HEXISTS', 'eval:a2:targets', id) == 1 then
-            record({op='due', user=owner, request=id, cutoff_ms=ARGV[4]})
+            record({op='due', user=owner, request=id, arrived=stamp, cutoff_ms=ARGV[4]})
         end
     end
     return result
@@ -27,6 +27,8 @@ local server = redis.call('HGET', meta, 'server')
 local drop = role == 'abandon' and op == 'reserve' and result == 'NEW:' .. version
     and redis.call('SADD', 'eval:a2:dropped', request) == 1
 record({op=op, user=user, request=request, result=result, dropped=drop,
+    original_arrival=op == 'reserve' and ARGV[7] or false,
+    arrived=redis.call('HGET', meta .. ':arrivals', request),
     action=op == 'settle' and ARGV[6] or false, before=before,
     after=redis.call('HGET', meta, 'quota'), holder=redis.call('HGET', meta .. ':holders', user),
     binding=server and redis.call('HGET', 'voucherx:active-claims:' .. server, request),

@@ -303,7 +303,7 @@ class Services:
             "SELECT 'claim', INSERT(INSERT(INSERT(INSERT(LOWER(HEX(c.request_id)),9,0,'-'),14,0,'-'),19,0,'-'),24,0,'-'),"
             "c.activity_id,c.user_id,c.status,IFNULL(u.id,0),IFNULL(c.completed_at,0),"
             "IFNULL(c.accepted_at,''),IFNULL(c.failure_reason,''),IFNULL(HEX(u.claim_request_id),''),"
-            "IFNULL(u.activity_id,0),IFNULL(u.user_id,0) "
+            "IFNULL(u.activity_id,0),IFNULL(u.user_id,0),IFNULL(c.arrived_at,'') "
             "FROM claim_request c LEFT JOIN user_coupon u ON c.request_id=u.claim_request_id",
             "SELECT 'redeem',CONVERT(request_no USING utf8mb4),coupon_id,redeemed_at FROM coupon_redemption",
         ]
@@ -317,7 +317,7 @@ class Services:
                                          "coupon": int(values[3]), "completed_at": values[4],
                                          "accepted_at": values[5] or None, "failure_reason": values[6] or None,
                                          "coupon_source": values[7] or None, "coupon_activity": int(values[8]),
-                                         "coupon_user": int(values[9])}
+                                         "coupon_user": int(values[9]), "arrived_at": values[10] or None}
             elif tag == "redeem":
                 result["redemptions"][key] = {"coupon": int(values[0]), "redeemed_at": values[1]}
             else:

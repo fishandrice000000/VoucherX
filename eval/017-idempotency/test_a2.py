@@ -1,9 +1,11 @@
-"""纯离线检查。全量合成原件可走正式 review 入口，所有反例均只改动一项证据。"""
+"""全量合成原件与逐项反例走正式复核入口，可显式启用真实两张券联调。"""
 
 from contextlib import redirect_stdout
 from copy import deepcopy
 from datetime import datetime, timezone
+from decimal import Decimal
 import io
+import os
 import json
 from pathlib import Path
 import tempfile
@@ -50,16 +52,19 @@ def orphan(row, at):
     new = dict(**base, op="reserve", result="NEW:1", at_us=str(now), before="1", after="0",
                holder=rid, binding=f"{activity}:1:{user}", due_ms=deadline, dropped=True)
     due = dict(**base, op="due", at_us=str(now + 15_000_000), cutoff_ms=deadline)
-    settle = dict(**base, op="settle", result="SETTLED", action="CLOSED", at_us=str(now + 15_500_000),
-                  before="0", after="1", holder=False, binding=False, due_ms=False)
+    original = f"{31557014167219200 + int(at):017d}{int((Decimal(str(at)) % 1) * 1_000_000_000):09d}"
+    new.update(arrived=original, original_arrival=original)
+    due["arrived"] = original
+    settle = dict(**base, op="settle", result="SETTLED", action="GRANTED", at_us=str(now + 15_500_000),
+                  before="0", after="0", arrived=False, holder=False, binding=False, due_ms=False)
     first = receipt(row, 503, {"code": "OUTCOME_UNKNOWN"}, at - .005)
     window = dict(request_id=rid, holder=rid, binding=new["binding"], claim_rows=0, coupon_rows=0,
-                  due_ms=deadline, observe_start=stamp(at + .1), observe_end=stamp(at + .16),
+                  due_ms=deadline, arrived=original, observe_start=stamp(at + .1), observe_end=stamp(at + .16),
                   lookup=receipt(row, 404, {"code": "CLAIM_NOT_FOUND"}, at + .2, method="GET"))
-    closed = receipt(row, 200, body(row, "CLOSED"), at + 16, method="GET", step="closed")
-    stored = dict(status="CLOSED", activity=activity, user=user, coupon=0, accepted_at=None,
-                  completed_at=str(at + 15.2))
-    return [first], [window], [new, due, settle], [closed], stored
+    stored, found = grant_fact(row)
+    final = receipt(row, 200, found, at + 16, method="GET", step="recovered")
+    stored.update(arrived_at=str(at), completed_at=str(at + 15.2), accepted_at=str(at + 15.1))
+    return [first], [window], [new, due, settle], [final], stored
 
 
 def write_lines(path, rows):
@@ -79,7 +84,7 @@ class TargetEvidenceTest(unittest.TestCase):
     def test_two_clocks_and_natural_inspection(self):
         r = self.inspect()
         self.assertTrue(r["passed"], r)
-        self.assertEqual((r["reserve_to_return_ms"], r["due_to_return_ms"]), (15500, 500))
+        self.assertEqual((r["reserve_to_settlement_ms"], r["due_to_settlement_ms"]), (15500, 500))
 
     def test_missing_preacceptance_and_missing_scheduler_evidence(self):
         self.parts[1][0]["claim_rows"] = 1
@@ -94,29 +99,29 @@ class TargetEvidenceTest(unittest.TestCase):
         self.assertTrue(r["hit"])
         self.assertIn("first_receipt", r["failures"])
 
-    def test_duplicate_return_even_if_final_balance_matches(self):
+    def test_duplicate_settlement_even_if_final_balance_matches(self):
         self.parts[2].append(deepcopy(self.parts[2][-1]))
-        self.assertIn("incorrect_return", self.inspect()["failures"])
+        self.assertIn("incorrect_settlement", self.inspect()["failures"])
 
     def test_wrong_quota_or_stale_global_binding(self):
         settle = self.parts[2][-1]
-        for field, value in (("after", "2"), ("binding", "1:1:1"), ("action", "GRANTED")):
+        for field, value in (("after", "2"), ("binding", "1:1:1"), ("action", "CLOSED")):
             with self.subTest(field=field), patch.dict(settle, {field: value}):
-                self.assertIn("incorrect_return", self.inspect()["failures"])
+                self.assertIn("incorrect_settlement", self.inspect()["failures"])
 
-    def test_mysql_close_must_precede_return_and_no_accepted_row(self):
-        self.parts[4].update(completed_at="119", accepted_at="100")
-        self.assertCountEqual(self.inspect()["failures"], ["mysql_close_order", "wrong_mysql_outcome"])
+    def test_grant_order_and_original_arrival(self):
+        self.parts[4].update(completed_at="119", arrived_at="101")
+        self.assertCountEqual(self.inspect()["failures"], ["mysql_grant_order", "wrong_original_arrival"])
 
-    def test_original_retry_or_late_return(self):
+    def test_original_retry_or_late_settlement(self):
         self.parts[0].append(self.parts[0][0])
         self.parts[2][-1]["at_us"] = "161000000"
         self.assertIn("original_replayed", self.inspect()["failures"])
-        self.assertIn("return_outside_window", self.inspect()["failures"])
+        self.assertIn("settlement_outside_window", self.inspect()["failures"])
 
-    def test_no_final_or_wrong_closed_id(self):
+    def test_no_final_or_wrong_coupon_request_id(self):
         with patch.dict(self.parts[3][0]["body"], {"requestId": "another"}):
-            self.assertIn("closed_lookup", self.inspect()["failures"])
+            self.assertIn("coupon_lookup", self.inspect()["failures"])
         self.parts[3].clear()
         self.assertFalse(self.inspect()["passed"])
 
@@ -140,7 +145,8 @@ class FullArchiveTest(unittest.TestCase):
         rows = list(load.rows)
         targets = score.target_rows(rows)
         extras = score.extra_rows(1, 27750)
-        abandoned, winner = extras[-2:]
+        abandoned, challenger, probe = extras
+        probe = {**probe, "activity": 2}
         first, checks, ev, traces = [], [], [], []
         db = {"claims": {}, "redemptions": {}, "violations": {}}
 
@@ -164,7 +170,7 @@ class FullArchiveTest(unittest.TestCase):
                 first.append(receipt(row, 200, payload, at))
         for row in rows:
             rid = score.key(row)
-            at = 1000 + row["offset"]
+            at = round(1000 + row["offset"], 6)
             if rid in targets:
                 add_orphan(row, at)
             elif row["kind"] == "claim":
@@ -173,23 +179,20 @@ class FullArchiveTest(unittest.TestCase):
             else:
                 add_redemption(row, at)
         add_orphan(abandoned, 2000, last=True)
-        checks.append(receipt(winner, 409, {"code": "NO_QUOTA_AVAILABLE"}, 2001, step="deny"))
-        for row in [*extras[:-2], winner]:
-            rid = score.key(row)
-            db["claims"][rid], found = grant_fact(row)
-            at = 2016 if row == winner else 1300 + (row["user"] - 27750) / 10
-            checks.extend([receipt(row, 202, body(row, "PENDING"), at, step="grant"),
-                           receipt(row, 200, found, at + 1, method="GET", step="query")])
-        for at, result, before, after in ((2001, "NO_QUOTA_AVAILABLE", "0", "0"), (2016, "NEW:1", "1", "0")):
-            ev.append(dict(request=score.key(winner), user=str(winner["user"]), activity="1", version="1",
-                           dropped=False, op="reserve", result=result, at_us=str(at * 1000000 + 1), before=before, after=after))
-        add_redemption(dict(kind="redeem", request_no="a2-last-redemption", coupon=db["claims"][score.key(winner)]["coupon"]), 2018, True)
+        checks.append(receipt(challenger, 409, {"code": "NO_QUOTA_AVAILABLE"}, 2001, step="deny"))
+        rid = score.key(probe)
+        db["claims"][rid], found = grant_fact(probe)
+        checks.extend([receipt(probe, 202, body(probe, "PENDING"), 2017, step="grant"),
+                       receipt(probe, 200, found, 2018, method="GET", step="query")])
+        ev.append(dict(request=score.key(challenger), user=str(challenger["user"]), activity="1", version="1",
+                       dropped=False, op="reserve", result="NO_QUOTA_AVAILABLE", at_us="2001000001", before="0", after="0"))
+        add_redemption(dict(kind="redeem", request_no="a2-recovery-redemption", coupon=db["claims"][rid]["coupon"]), 2019, True)
         points = []
-        for name, stock, quota, closed, held, at in (("start", 27750, 27750, 0, 0, 900), ("bulk", 600, 600, 600, 0, 1230),
-                                                     ("last_one", 1, 1, 600, 0, 1999), ("held", 1, 0, 600, 1, 2000.5), ("released", 1, 1, 601, 0, 2015.8),
-                                                     ("quiet_start", 0, 0, 601, 0, 2020), ("quiet_end", 0, 0, 601, 0, 2050)):
+        for name, stock, quota, held, at in (("start", 27751, 27751, 0, 900), ("bulk", 1, 1, 0, 1230),
+                                            ("held", 1, 0, 1, 2000.5), ("granted", 0, 0, 0, 2016.5),
+                                            ("quiet_start", 0, 0, 0, 2021), ("quiet_end", 0, 0, 0, 2051)):
             points.append(dict(name=name, quota=quota, buckets={f"1/{i}": stock // 128 + int(i < stock % 128) for i in range(128)},
-                               statuses={k: v for k, v in (("SUCCEEDED", 27750 - stock), ("CLOSED", closed)) if v},
+                               statuses={"SUCCEEDED": 27751 - stock} if stock < 27751 else {},
                                holders=held, due=held, bindings=held, ledger_count=held, state="ENABLED", version="1",
                                mono=at, at=stamp(at)))
         a2.write_json(out / "environment.json", {"logical_sha256": load.logical_sha256,
@@ -197,7 +200,7 @@ class FullArchiveTest(unittest.TestCase):
         a2.write_json(work / "app-config.json", {"app": tomllib.loads(a2.CONFIG.read_text())["app"],
                                                  "cpu": {"effective_cpus": "4-7"}, "otel": None})
         a2.write_json(work / "plan.json", {"rows": rows, "logical_sha256": load.logical_sha256})
-        a2.write_json(work / "preflight.json", {"passed": True, "initial_quantity": 27750, "bucket_count": 128,
+        a2.write_json(work / "preflight.json", {"passed": True, "initial_quantity": 27751, "bucket_count": 128,
                                                 "redemption_inputs": {"issued": 2100, "activities": 1, "eligible": 2100, "already_redeemed": 0}})
         a2.write_json(work / "database.json", db)
         ids = [*targets, score.key(abandoned)]
@@ -210,19 +213,22 @@ class FullArchiveTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertTrue(a2.report(self.out, save=True))
         result = a2.read(self.out / "review.json")
-        self.assertEqual([result[k] for k in ("sent", "cut", "hit", "returned", "passed_targets")], [600] * 5)
-        self.assertEqual(result["reserve_to_return"]["samples"], 600)
+        self.assertEqual([result[k] for k in ("sent", "cut", "hit", "issued", "passed_targets")], [600] * 5)
+        self.assertEqual(result["reserve_to_settlement"]["samples"], 600)
         self.assertTrue(result["last_original"]["passed"])
 
     def test_partial_archive_counts_omissions_and_keeps_hits(self):
         original = score.lines
 
+        missing = next(iter(score.target_rows(a2.read(self.work / "plan.json")["rows"])))
+
         def omit(path):
             rows = original(path)
-            return rows[1:] if path.name == "first.jsonl" else rows
+            return [r for r in rows if score.key(r) != missing] if path.name == "first.jsonl" else rows
         with patch.object(score, "lines", omit):
             result = score.review(self.work)
         self.assertFalse(result["passed"])
+        self.assertEqual((result["planned_targets"], result["sent"], result["cut"], result["hit"]), (600, 599, 600, 599))
         self.assertIn("dispatch", [i["reason"] for i in result["invalid"]])
 
     def test_rejects_extra_refund_and_wrong_winner_even_at_zero_stock(self):
@@ -240,8 +246,8 @@ class FullArchiveTest(unittest.TestCase):
         with patch.object(score, "lines", change):
             result = score.review(self.work)
         self.assertIn("quiet_window_short", [i["reason"] for i in result["invalid"]])
-        self.assertIn("winner_flow", [i["reason"] for i in result["failures"]])
-        self.assertIn("winner_redemption", [i["reason"] for i in result["failures"]])
+        self.assertIn("last_quota_ownership", [i["reason"] for i in result["failures"]])
+        self.assertIn("recovery_redemption", [i["reason"] for i in result["failures"]])
 
     def test_run_prepares_fresh_output_before_any_service_starts(self):
         # 构建真实的派生 JAR 和配置，服务生命周期全部换成内存替身。
@@ -264,8 +270,8 @@ class FullArchiveTest(unittest.TestCase):
         scripted = MagicMock()
         scripted.stop.is_set.return_value = False
         scripted.stop.wait.return_value = False
-        _, winner = rows[-2:]
-        no = "a2-last-redemption"
+        abandoned, challenger, probe = rows
+        no = "a2-recovery-redemption"
         scripted.receipt.side_effect = [
             {"status": 503, "body": {"code": "OUTCOME_UNKNOWN"}},
             {"status": 409, "body": {"code": "NO_QUOTA_AVAILABLE"}},
@@ -275,15 +281,28 @@ class FullArchiveTest(unittest.TestCase):
               patch.object(a2, "grant", return_value=893) as grant):
             stages = MagicMock(return_value=True)
             watch = MagicMock()
-            a2.last_coupon(object(), scripted, watch, rows, stages, "server")
-            self.assertEqual(grant.call_count, 600)
-            self.assertEqual(grant.call_args.args[-1], winner)
-            self.assertEqual(observe.call_args.args[2], rows[-2])
+            app = MagicMock()
+            app.publish.return_value = 239955501
+            a2.last_coupon(app, scripted, watch, rows, stages, "server")
+            self.assertEqual(grant.call_count, 1)
+            self.assertEqual(grant.call_args.args[-1], {**probe, "activity": 239955501})
+            self.assertEqual(observe.call_args.args[2], abandoned)
             self.assertEqual([c.args[0] for c in stages.call_args_list],
-                             ["last_one", "held", "released", "quiet_start", "quiet_end"])
-            self.assertEqual(scripted.receipt.call_args_list[1].args[1], winner)
+                             ["held", "granted", "quiet_start", "quiet_end"])
+            self.assertEqual(scripted.receipt.call_args_list[1].args[1], challenger)
             self.assertEqual(scripted.receipt.call_args_list[-1].args[3], "GET")
-            watch.wait_closed.assert_called_once_with([score.key(rows[-2])])
+            watch.wait_recovered.assert_called_once_with([score.key(abandoned)])
+
+    def test_missing_final_snapshot_keeps_independent_denominators(self):
+        def missing_snapshot(path):
+            if path.name == "database.json":
+                raise FileNotFoundError(path)
+            return a2.read(path)
+
+        with patch.object(score, "read", side_effect=missing_snapshot), redirect_stdout(io.StringIO()):
+            self.assertFalse(a2.report(self.out, save=True))
+        counts = a2.read(self.out / "review.json")
+        self.assertEqual([counts[k] for k in ("planned_targets", "sent", "cut", "hit")], [600] * 4)
 
     def test_missing_files_fail_closed(self):
         with tempfile.TemporaryDirectory() as missing, redirect_stdout(io.StringIO()):
@@ -298,6 +317,59 @@ class FullArchiveTest(unittest.TestCase):
             script = archive.read(RESOURCE)
             self.assertIn(b"local function voucherx_original()", script)
             self.assertTrue(script.endswith((a2.HERE / "observe-inspection.lua").read_bytes()))
+
+
+@unittest.skipUnless(os.getenv("VOUCHERX_A2_COMPONENT") == "1", "显式启用真实中间件的两张券定向验证")
+class TwoCouponComponentTest(unittest.TestCase):
+    def test_natural_scheduler_and_independent_redemption(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(os.getenv("VOUCHERX_RESULT_DIR", scratch)) / "two-coupon-check"
+            base.mkdir()
+            jar = Path(scratch) / "a2.jar"
+            a2.instrument(a2.run.ROOT / "target/voucherx-0.1.0-SNAPSHOT.jar", jar, a2.HERE / "observe-inspection.lua")
+            args, trial = a2.prepare(Path(scratch) / "unused", jar)
+            # 两张实际库存分别由普通目标原号、末张原号消耗。其余账号用于争末张与独立恢复探针。
+            rows = (dict(kind="claim", phase="steady", offset=0, activity=1, user=1, seq=18,
+                         request_id="00000000-0000-4000-8000-000000001707"),
+                    dict(kind="redeem", phase="steady", offset=.1, seq=1, request_no="a2-background", coupon=1))
+            trial.options.buckets = 2
+            trial.options.workload = a2.replace(trial.options.workload, rows=rows, claim_users=4,
+                                                quantity_per_activity=2, redemption_coupons=1)
+            with a2.run.Services(base, args.redis, args.cpu) as db:
+                a2.run.run_round(db, trial, measure=a2.measure)
+            work = base / "a2"
+            self.assertEqual(score.lines(work / "issues.jsonl"), [])
+            db = a2.read(work / "database.json")
+            plan = a2.read(work / "plan.json")["rows"]
+            target = next(r for r in plan if r["kind"] == "claim")
+            last, denied, probe = score.extra_rows(target["activity"], 1)
+            first = score.lines(work / "first.jsonl")
+            checks = score.lines(work / "checks.jsonl")
+            events = score.group(a2.read(work / "redis-events.json"), "request")
+            windows = score.group(score.lines(work / "windows.jsonl"), "request_id")
+            evidence = []
+            for row in (target, last):
+                rid = score.key(row)
+                posts = [p for p in first + checks if score.key(p) == rid and p.get("method", "POST") == "POST"]
+                finals = [p for p in checks if score.key(p) == rid and p["step"] == "recovered"]
+                result = score.inspect_original(row, posts, windows[rid], events[rid], finals, db["claims"].get(rid))
+                self.assertTrue(result["hit"] and result["passed"], result)
+                evidence.append({**result, "user": row["user"], "activity": row["activity"],
+                                 "coupon": db["claims"][rid]["coupon"]})
+            self.assertNotIn(score.key(denied), db["claims"])
+            self.assertNotEqual(db["claims"][score.key(probe)]["activity"], target["activity"])
+            self.assertEqual(db["claims"][score.key(probe)]["coupon"], db["redemptions"]["a2-recovery-redemption"]["coupon"])
+            self.assertFalse(any(db["violations"].values()))
+            self.assertFalse(a2.inspect_receipts(first + checks, db))
+            phases = score.lines(work / "points.jsonl")
+            self.assertEqual([p["name"] for p in phases], ["start", "bulk", "held", "granted", "quiet_start", "quiet_end"])
+            stock = [sum(p["buckets"].values()) for p in phases]
+            self.assertEqual(stock, [2, 1, 1, 0, 0, 0])
+            a2.write_json(base / "component-review.json", {
+                "passed": True, "planned_targets": 1, "target": evidence[0], "last_original": evidence[1],
+                "denied_request": score.key(denied), "hot_stock": stock, "recovery": db["claims"][score.key(probe)],
+                "redemption": db["redemptions"]["a2-recovery-redemption"],
+            })
 
 
 if __name__ == "__main__":

@@ -6,7 +6,8 @@
 | --- | --- | --- | --- |
 | 017-0 | A1、A2 实验设施验收 | A1 使用 `pair-01` 至 `pair-03`，A2 使用 `pair-04` 至 `pair-08`。两批最终检查均通过 | [A1 设施日志](raw/017-0/pair-03/task.log) · [A2 设施日志](raw/017-0/pair-08/task.log) |
 | [017-1](017-1.md) | A1，客户端按原号核实 | 前两次执行保留在案，第三次取得一对有效正式场。故障组 600/600 个目标原号各领到一张券 | [有效配对回执](raw/017-1/pair-03/report/pair.json) |
-| [017-2](017-2.md) | A2，用户离场后后台自然巡检 | 首场通过。600/600 个目标原号关闭并各归还一个名额，另一次末张转领和核销通过 | [单场验收回执](raw/017-2/pair-01/report/review.json) |
+| [017-2](017-2.md) | 历史 A2，用户离场后后台自然巡检 | 首场通过。600/600 个目标原号关闭并各归还一个名额，另一次末张转领和核销通过 | [单场验收回执](raw/017-2/pair-01/report/review.json) |
+| [017-3](017-3.md) | 新版 A2，巡检按原号补受理 | WSL 定向测试与真实两张券联调，正式场另行授权 | [两张券的故障窗口](raw/017-3/pair-04/two-coupon-check/a2/windows.jsonl) |
 
 ## A1 原号核实
 
@@ -49,35 +50,35 @@ scripts/remote-test/start-job.sh a1 scripts/remote-test/with-clock-sync-paused.s
 
 WSL 的 [017-0 最终任务日志](raw/017-0/pair-03/task.log) 记录计划展开、139 项共用脚本回归和 9 项 A1 检查。实际退出码为 0。单号串行联调使用真实 Redis、MySQL、RocketMQ 和 HTTP，故障组的首次提交、核实前查询、原号核实和最终查询依次返回 503、404、202、200。独立查询证实核实前持有人为原号、主库申请和来源券均为零行。两臂均完成新用户领券与核销。单号夹具保留正式样本量不足标记。[对照回执](raw/017-0/pair-03/single-request-check/control/component-review.json) · [故障组逐号记录](raw/017-0/pair-03/single-request-check/fault/a1/target-results.json) · [故障组原始回执](raw/017-0/pair-03/single-request-check/fault/a1/target-traces.jsonl)
 
-## A2 无人重试时的预占巡检
+## A2 无人重试时按原号发券
 
-[A2 配置](a2.toml)冻结同一活动 27,750 张、128 桶，复用 A1 的预热和混合负载。正式 120 秒每秒从 175 笔首次抢券中选 5 笔，另有每秒 10 笔核销。600 个原号各提交一次，首次真实预占后返回错误，客户端仅用 GET 观察。默认巡检自然到期，所有依赖继续正常工作。一场正式验收通过，600/600 个目标原号自然关闭并归还，末张券已由另一用户领取并核销。[017-2 正式验收](017-2.md)
+同一热门活动发行 27,751 张。预热 6,750 笔、稳态普通领取 20,400 笔和故障目标 600 笔共使用 27,750 张，留下独立的末张。稳态持续 120 秒，每秒 175 笔首次抢券中含 5 笔目标，另有每秒 10 笔核销。每个目标只发一次 POST。探针在原 Lua 首次成功扣名额后截断回执，独立读 Redis 和 MySQL，再用只读 GET 查终态。吞吐、时延和 600 笔的实际命中率须由正式场取得。[A2 配置](a2.toml)
 
 | 文件 | 用途 |
 | --- | --- |
-| [experiment_a2.py](experiment_a2.py) | 展开计划、调度发流和只读取证、停止新增请求、归档现场 |
-| [observe-inspection.lua](observe-inspection.lua) | 隔离 JAR 内按号记录预占、到期扫描和原子结清前后名额 |
-| [a2_review.py](a2_review.py) | 独立复算每个原号、末张流转、库存、用户券和核销回执 |
-| [test-a2-observer.lua](test-a2-observer.lua) | 用 Lua 5.1 内存替身验证实验脚本的原始返回、定向截断和名额前后值 |
-| [test_a2.py](test_a2.py) | 使用合成 JAR、全量合成业务原件及单项反例离线验证 |
+| [experiment_a2.py](experiment_a2.py) | 构建隔离探针 JAR、生成固定计划、发流、独立取证及停止条件 |
+| [observe-inspection.lua](observe-inspection.lua) | 保留原脚本结果，按号记录预占、到期扫描、原始到达时间和结清前后名额 |
+| [a2_review.py](a2_review.py) | 分列计划、实发、截断、命中、主库已发券及逐号通过数，独立复算 |
+| [test-a2-observer.lua](test-a2-observer.lua) | 用 Lua 5.1 内存替身核实探针 |
+| [test_a2.py](test_a2.py) | 全量合成原件、反例和可选的真实两张券定向联调 |
 
-第一段要求 600 笔命中、600 次自然关闭、每号恰好归还一次。Redis 到期索引、独立主库零行和首次只读 GET 保存于 `windows.jsonl`，首次发流和所有后续 HTTP 回执分别保存于 `first.jsonl`、`checks.jsonl`。Redis 事件保留原操作、原子名额差值、归属、到期时间和清理结果，分别计算预占至归还及到期至归还耗时。每个原号允许观察 60 秒。出现异常时在 `issues.jsonl` 记录业务号和触发原因，保留后续已在途操作的结果及终场主库快照。
+**故障窗口。** 在首次到期前，逐号查到原持有人、全局归属、到期时间，主库中原号申请与来源券均为零，才计入命中。初次 HTTP 状态和实际发券另计。自然巡检、主库首次受理与发券、Redis 成功结清和最终 GET 的顺序必须成立。逐号比对 Redis 原始时间与 MySQL 到达时间、券的用户和来源申请号，成功结清时 Redis 名额保持原值。每个原号有 60 秒观察期。
 
-第一段核对后应剩 600 张。599 个新用户逐一领券，最后两名用户分别放弃末张及重新领取末张，全程在同一个活动和版本中操作。乙在占用期间收到 409 NO_QUOTA_AVAILABLE，归还后用同一个号领券，GET 查到自己的券后实际核销并查回。末张样本单列。各阶段的库存桶、申请状态、Redis 名额和索引数保存于 `points.jsonl`，尾段静置 30 秒再次核对。通过条件包括普通申请、核销、全场库存逐笔对账以及积压排空。
+**最后一张。** 甲独占末张时，乙收到 409 NO_QUOTA_AVAILABLE。最终只有甲能按自己的原号查到这张券，热门活动的库存桶合计与可抢数均为零。随后另发一个有一张库存的活动，第三位从未领券的用户正常领取，商家用这张有效券核销并查回。静置 30 秒后复核库存、申请、占用和核销回执。
 
-在 WSL 源码根目录运行以下离线入口。plan 使用已有 JAR 读取应用默认配置。test_a2 自行创建仅含配置和脚本的合成 JAR。
+`first.jsonl` 保存首次发流，`windows.jsonl` 保存独立查询，`redis-events.json` 保存 Lua 事件，`checks.jsonl` 保存后续 HTTP 回执。`points.jsonl` 和 `database.json` 提供阶段库存与来源券，`issues.jsonl` 记录停止原因。正式判定须核对归档的计划、实际生效配置和全部业务原件。
+
+在 WSL 当前构建的 JAR 上运行下列定向入口。真实组件模式仅使用两张热门活动库存。
 
 ```sh
 python3 -B eval/017-idempotency/experiment_a2.py plan
 python3 -B eval/017-idempotency/test_a2.py
+VOUCHERX_A2_COMPONENT=1 python3 -B eval/017-idempotency/test_a2.py TwoCouponComponentTest
 lua5.1 eval/017-idempotency/test-a2-observer.lua eval/017-idempotency/observe-inspection.lua src/main/resources/redis/reservations.lua
 ```
 
-[A2 离线验收回执](raw/017-0/pair-08/task.log)记录 15 项 A2 Python 检查、Lua 5.1 内存探针检查、9 项 A1 离线回归及 139 项共用脚本测试通过，跳过 1 项 A1 真实组件联调。合成归档覆盖完整的 600 个目标及末张流转。此前离线检查暴露的计划输出目录冲突和测试替身返回值不可序列化均已修复。正式场的命中数、时延与期末对账见 [017-2](017-2.md)。
-
-正式场另行授权后，先预览并同步源码、构建当前应用 JAR，再在 WSL 用以下入口开启单场。启动器在 tmux 内持有源码锁，任务退出后用 collect 回收到 017-2。归档目录中的 report 可用 review 离线复核，缺证、超时、业务差异均返回非零。
+新版正式场另行授权后使用持锁入口，回收到新的子批次。在仓库根目录用 `experiment_a2.py review --out <归档的 report 目录>` 离线复算。历史 A2 的封版源码与判定见 `aaaab54`，结果保存在 [017-2](017-2.md)。
 
 ```sh
 scripts/remote-test/start-job.sh a2 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/experiment_a2.py run
-python3 -B eval/017-idempotency/experiment_a2.py review --out eval/017-idempotency/raw/017-2/pair-01/report
 ```

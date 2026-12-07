@@ -45,7 +45,8 @@ def inspect_target(arm, row, first, trace, redis_events, confirmations, snapshot
     dropped = [e for e in redis_events if e["dropped"]]
     original_new = [e for e in reserves if e["request"] == request and e["user"] == str(user)
                     and e["activity"] == str(activity) and e["version"] == "1"]
-    verified = [e for e in redis_events if e["op"] == "find" and e["result"] == "HELD:1"
+    expected_hold = f"HELD:1:{trace['arrived']}" if trace.get("arrived") else "HELD:1"
+    verified = [e for e in redis_events if e["op"] == "find" and e["result"] == expected_hold
                 and e["user"] == str(user) and e["activity"] == str(activity)]
     lookup, verify = trace.get("lookup", {}), trace.get("verify", {})
     polls = trace.get("polls", [])

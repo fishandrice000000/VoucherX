@@ -83,10 +83,11 @@ def observe_original(app, row, server, trace):
     trace["observe_start"] = run.iso(timespec="microseconds")
     script = ("return {redis.call('HGET',KEYS[1],ARGV[1]) or '-',"
               "redis.call('HGET',KEYS[2],ARGV[2]) or '-',"
-              "redis.call('ZSCORE',KEYS[3],ARGV[1]..':'..ARGV[2]) or '-'}")
-    holder, binding, due_ms = redis(db, "EVAL", script, 3, meta + ":holders",
-                                    "voucherx:active-claims:" + server, meta + ":due", user, key)
-    trace.update(holder=holder, binding=binding, due_ms=due_ms)
+              "redis.call('ZSCORE',KEYS[3],ARGV[1]..':'..ARGV[2]) or '-',"
+              "redis.call('HGET',KEYS[4],ARGV[2]) or '-'}")
+    holder, binding, due_ms, arrived = redis(db, "EVAL", script, 4, meta + ":holders",
+                                    "voucherx:active-claims:" + server, meta + ":due", meta + ":arrivals", user, key)
+    trace.update(holder=holder, binding=binding, due_ms=due_ms, arrived=arrived)
     binary = f"UNHEX('{UUID(key).hex}')"
     counts, = db.sql(f"SELECT (SELECT COUNT(*) FROM claim_request WHERE request_id={binary}),"
                      f"(SELECT COUNT(*) FROM user_coupon WHERE claim_request_id={binary})")

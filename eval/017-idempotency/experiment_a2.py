@@ -17,8 +17,8 @@ import tomllib
 from experiment_a1 import (HERE, balances, call, configure, digest, fixture_preflight, instrument,
                            observe_original, poll_claim, redis, run, with_warmup, write_json)
 from a1_review import key, problem, read, state, target_rows
-from a2_review import (LIMIT_SECONDS, QUIET_SECONDS, REFILL, STOCK, checkpoint_ok, closed_receipt,
-                       extra_rows, group, inspect_original, lines, released, review)
+from a2_review import (LIMIT_SECONDS, QUIET_SECONDS, checkpoint_ok, coupon_receipt,
+                       extra_rows, group, inspect_original, lines, partial_counts, settled_grant, review)
 from evidence import inspect_receipts
 
 CONFIG = HERE / "a2.toml"
@@ -83,7 +83,7 @@ class InspectionWatch:
     def __init__(self, app, journal, originals):
         self.app, self.journal, self.originals = app, journal, originals
         self.finished = threading.Event()
-        self.new, self.closed = {}, {}
+        self.new, self.recovered = {}, {}
         self.thread = threading.Thread(target=self.watch, name="a2-inspection")
 
     def watch(self):
@@ -100,31 +100,31 @@ class InspectionWatch:
                     if e["op"] == "reserve" and e["dropped"]:
                         self.new[rid] = int(e["at_us"])
                     if e["op"] == "settle" and e["result"] == "SETTLED":
-                        if not released(e) or rid in self.closed:
-                            self.journal.issue("failure", "incorrect_return", rid)
+                        if not settled_grant(e) or rid in self.recovered:
+                            self.journal.issue("failure", "incorrect_settlement", rid)
                         row = self.originals[rid]
-                        reply = self.journal.receipt(self.app, row, "closed", "GET", "/api/claims/" + rid, row["user"])
-                        if not closed_receipt(row, reply):
-                            self.journal.issue("failure", "closed_lookup", rid)
-                        self.closed[rid] = int(e["at_us"])
+                        reply = self.journal.receipt(self.app, row, "recovered", "GET", "/api/claims/" + rid, row["user"])
+                        if not coupon_receipt(row, reply):
+                            self.journal.issue("failure", "coupon_lookup", rid)
+                        self.recovered[rid] = int(e["at_us"])
                 if not self.journal.stop.is_set():
                     for rid, at in self.new.items():
-                        if self.closed.get(rid, scan_started_us) - at > LIMIT_SECONDS * 1_000_000:
-                            self.journal.issue("failure", "return_timeout", rid)
+                        if self.recovered.get(rid, scan_started_us) - at > LIMIT_SECONDS * 1_000_000:
+                            self.journal.issue("failure", "settlement_timeout", rid)
                             break
                 if self.finished.wait(.35):
                     return
         except Exception as exc:
             self.journal.issue("invalid", f"inspection_observer: {exc!r}")
 
-    def wait_closed(self, ids):
+    def wait_recovered(self, ids):
         deadline = time.monotonic() + LIMIT_SECONDS + 1
         while not self.journal.stop.is_set():
-            if all(rid in self.closed for rid in ids):
+            if all(rid in self.recovered for rid in ids):
                 return True
             if time.monotonic() >= deadline:
-                self.journal.issue("invalid", "missing_redis_or_close_evidence",
-                                   [rid for rid in ids if rid not in self.closed])
+                self.journal.issue("invalid", "missing_settlement_evidence",
+                                   [rid for rid in ids if rid not in self.recovered])
                 break
             self.journal.stop.wait(.15)
         return False
@@ -194,14 +194,7 @@ def grant(app, journal, row):
 
 
 def last_coupon(app, journal, watch, extras, point, server):
-    # 每次收到券再发下一笔，相邻起发至少 40 ms；库存与归属异常立即留存。
-    for row in extras[:-2]:
-        if journal.stop.is_set() or not grant(app, journal, row):
-            return
-        journal.stop.wait(.04)
-    if not point("last_one", 1, 1, 600):
-        return
-    abandoned, winner = extras[-2:]
+    abandoned, challenger, probe = extras
 
     def submit(row, step):
         return journal.receipt(app, row, step, "POST", run.CLAIM_PATH.format(row["activity"]),
@@ -210,29 +203,31 @@ def last_coupon(app, journal, watch, extras, point, server):
         journal.issue("invalid", "last_injection", key(abandoned))
         return
     observe_window(app, journal, abandoned, server)
-    if not point("held", 1, 0, 600, held=1):
+    if not point("held", 1, 0, held=1):
         return
-    if not problem(submit(winner, "deny"), 409, "NO_QUOTA_AVAILABLE"):
-        journal.issue("failure", "last_denial", key(winner))
+    if not problem(submit(challenger, "deny"), 409, "NO_QUOTA_AVAILABLE"):
+        journal.issue("failure", "last_denial", key(challenger))
         return
-    if not watch.wait_closed([key(abandoned)]) or not point("released", 1, 1, 601):
+    if not watch.wait_recovered([key(abandoned)]) or not point("granted", 0, 0):
         return
-    coupon = grant(app, journal, winner)
+    probe_activity = app.publish("a2-recovery", 1, 1)
+    app.await_entry([probe_activity])
+    coupon = grant(app, journal, {**probe, "activity": probe_activity})
     if not coupon or journal.stop.is_set():
         return
-    no = "a2-last-redemption"
+    no = "a2-recovery-redemption"
     redeem = dict(kind="redeem", request_no=no, coupon=coupon)
     for method in ("POST", "GET"):
         path = run.REDEEM_PATH if method == "POST" else run.REDEEM_PATH + "?requestNo=" + no
         body = {"requestNo": no, "couponId": coupon} if method == "POST" else None
         p = journal.receipt(app, redeem, "redeem", method, path, "merchant", body)
         if p["status"] != 200 or not isinstance(p["body"], dict) or p["body"].get("couponId") != coupon:
-            journal.issue("failure", "winner_redemption", no)
+            journal.issue("failure", "recovery_redemption", no)
             return
-    if not point("quiet_start", 0, 0, 601):
+    if not point("quiet_start", 0, 0):
         return
     if not journal.stop.wait(QUIET_SECONDS):
-        point("quiet_end", 0, 0, 601)
+        point("quiet_end", 0, 0)
 
 
 def measure(app, rows, activities, seconds):
@@ -240,7 +235,7 @@ def measure(app, rows, activities, seconds):
     activity, = activities
     targets = target_rows(rows)
     extras = extra_rows(activity, max(r["user"] for r in rows if r["kind"] == "claim"))
-    abandoned, winner = extras[-2:]
+    abandoned, challenger, _ = extras
     originals = {**targets, key(abandoned): abandoned}
     server = app.await_entry(activities)
     all_buckets = {f"{a}/{b}": int(q) for a, b, q in db.sql("SELECT activity_id,bucket_no,remaining_quantity FROM stock_bucket")}
@@ -252,38 +247,39 @@ def measure(app, rows, activities, seconds):
         journal = Journal(work, stack)
         watch = InspectionWatch(app, journal, originals)
 
-        def point(name, stock, quota, closed, held=0):
+        def point(name, stock, quota, held=0):
             if journal.stop.is_set():
                 return False
             p = checkpoint(app, activity, server, name)
             deadline = time.monotonic() + opts.drain_timeout
-            while (name in ("bulk", "last_one", "quiet_start") and
-                   (p["holders"] or p["statuses"].get("PENDING")) and time.monotonic() < deadline):
+            while (name in ("bulk", "quiet_start") and
+                   (p["holders"] or p["bindings"] or p["ledger_count"] or p["statuses"].get("PENDING")) and time.monotonic() < deadline):
                 journal.add("drain", p)
                 if journal.stop.wait(.2):
                     return False
                 p = checkpoint(app, activity, server, name)
             journal.add("points", p)
-            if not checkpoint_ok(p, stock, quota, closed, held=held):
+            if not checkpoint_ok(p, stock, quota, held=held, initial=opts.workload.quantity_per_activity, buckets=opts.buckets):
                 journal.issue("failure", "checkpoint_" + name)
                 return False
             return True
         try:
+            preissued = opts.workload.redemption_coupons
             if (not fixture["passed"] or fixture["redemption_inputs"] !=
-                    {"issued": 2100, "activities": 1, "eligible": 2100, "already_redeemed": 0}):
+                    {"issued": preissued, "activities": 1, "eligible": preissued, "already_redeemed": 0}):
                 journal.issue("invalid", "preflight")
                 return
             manifest = [v for rid in originals for v in (rid, "abandon")]
-            if redis(db, "HSET", "eval:a2:targets", *manifest, key(winner), "observe") != [str(len(originals) + 1)]:
+            if redis(db, "HSET", "eval:a2:targets", *manifest, key(challenger), "observe") != [str(len(originals) + 1)]:
                 journal.issue("invalid", "dirty_target_manifest")
                 return
-            if not point("start", STOCK, STOCK, 0):
+            if not point("start", opts.workload.quantity_per_activity, opts.workload.quantity_per_activity):
                 return
             watch.thread.start()
             initial_load(app, rows, targets, journal, server)
-            if not watch.wait_closed(targets) or not point("bulk", 600, 600, 600):
+            if not watch.wait_recovered(targets) or not point("bulk", 1, 1):
                 return
-            # 先逐笔复核正式段，再允许另外 599 名用户取券。
+            # 先逐笔复核正式段，余下的一张专供末张归属验证。
             bulk_db = db.snapshot()
             write_json(work / "bulk-database.json", bulk_db)
             validate_bulk(work, db, targets, bulk_db, journal)
@@ -380,7 +376,7 @@ def report(out, *, save=False):
             issues = lines(issues_path) if issues_path.exists() else []
         except (OSError, ValueError):
             issues = []
-        result = {"passed": False, "invalid": [{"reason": f"incomplete_archive: {exc}"}],
+        result = {**partial_counts(out / "a2"), "passed": False, "invalid": [{"reason": f"incomplete_archive: {exc}"}],
                   "failures": [i for i in issues if i.get("category") == "failure"]}
     if save:
         write_json(out / "review.json", result)
@@ -400,7 +396,7 @@ def main():
             load = trial.options.workload
             print(json.dumps(dict(stock=load.quantity_per_activity, accounts=load.claim_users + load.redemption_coupons,
                                   warmup_claims=6750, formal_claims=21000, formal_redemptions=1200,
-                                  targets=len(target_rows(load.rows)), refill=REFILL, last_original=1, last_winner=1,
+                                  targets=len(target_rows(load.rows)), last_original=1, challengers=1, recovery_users=1,
                                   logical_sha256=load.logical_sha256), indent=2))
         return 0
     out = cli.out or (Path(os.environ["VOUCHERX_RESULT_DIR"]) / "report" if os.getenv("VOUCHERX_RESULT_DIR") else None)

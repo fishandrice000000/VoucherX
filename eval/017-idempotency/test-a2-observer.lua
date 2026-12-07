@@ -21,6 +21,7 @@ function redis.call(cmd, key, field, value)
     if cmd == 'HEXISTS' then return targets[field] and 1 or 0 end
     if cmd == 'HGET' then
         if key == 'eval:a2:targets' then return targets[field] or false end
+        if key == meta .. ':arrivals' then return held and 'stamp' or false end
         if key == meta and field == 'quota' then return tostring(quota) end
         if key == meta and field == 'server' then return 'instance' end
         if key == meta .. ':holders' then return held or false end
@@ -51,14 +52,14 @@ assert(events[1].before == '1' and events[1].after == '0' and events[1].binding 
 assert(events[1].dropped and events[1].at_us == '100000512')
 assert(reserve(first) == 'HELD:1' and not events[2].dropped)
 assert(reserve(second) == 'NO_QUOTA_AVAILABLE' and not events[3].dropped)
-invoke({'due','7','1','115000','8'}, function() return 'instance|' .. user .. ':' .. first end)
+invoke({'due','7','1','115000','8'}, function() return 'instance|' .. user .. ':' .. first .. ':stamp' end)
 assert(events[4].op == 'due' and events[4].request == first and events[4].cutoff_ms == '115000')
-invoke({'settle','7','1',user,first,'CLOSED'}, function()
-    quota, held = quota + 1, false
+invoke({'settle','7','1',user,first,'GRANTED'}, function()
+    held = false
     return 'SETTLED'
 end)
-assert(events[5].before == '0' and events[5].after == '1' and events[5].action == 'CLOSED')
+assert(events[5].before == '0' and events[5].after == '0' and events[5].action == 'GRANTED')
 assert(events[5].holder == false and events[5].binding == false and events[5].due_ms == false)
-assert(reserve(second) == 'NEW:1' and not events[6].dropped)
+assert(reserve(second) == 'NO_QUOTA_AVAILABLE' and not events[6].dropped)
 assert(invoke({'server'},function() return 'instance' end) == 'instance' and #events == 6)
 print('A2 Lua probe offline OK')

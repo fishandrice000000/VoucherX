@@ -15,7 +15,7 @@ replay_share = 0
 [fixtures]
 activity_count = 1
 buckets = 128
-quantity_per_activity = 27750
+quantity_per_activity = 27751
 max_users = 30451
 user_distribution = "unique"
 

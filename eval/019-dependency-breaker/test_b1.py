@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from uuid import UUID
 
+from archive import receipt
 from b1 import JAR, cases, settings
 from broker_link import grant
 from review import cohort
@@ -52,6 +53,13 @@ class TestB1(unittest.TestCase):
                     count = sum(row["kind"]=="claim" and start<=row["offset"]<start+30 for row in opts.workload.rows)
                     self.assertEqual([5246,7206,7270,8569,6424][int(key[1])-1],count)
         self.assertEqual(8,len(by_group))
+
+    def test_success_code_without_batch_cannot_authorize_hibernation(self):
+        with tempfile.TemporaryDirectory() as parent:
+            archive = Path(parent)
+            (archive / "exit.status").write_text("0")
+            with self.assertRaisesRegex(ValueError, "归档缺少正式试次"):
+                receipt(archive, "sample", "019-1")
 
     def test_cohort_waiting_at_deadline(self):
         row = dict(kind="claim",request_id=RID,status=202,start_s=0,done_s=.01)

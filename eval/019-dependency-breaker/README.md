@@ -20,6 +20,6 @@ AIMD 初始 200/s、范围 10–300/s。保留 500 笔硬保护，4 个核销连
 | [night-register.ps1](night-register.ps1) 和 [night-windows.ps1](night-windows.ps1) | 北京时间单次唤醒与开跑、测试 WSL 保活及校验回执后休眠 |
 | [night-collect.sh](night-collect.sh) 和 [archive.py](archive.py) | thinkpad-server 回收并逐文件校验、复算后把短回执以文件传给 Windows |
 
-在已同步并构建的 WSL 副本执行 `python3 -B eval/019-dependency-breaker/b1.py plan` 查看排程，`python3 -B -m unittest discover -s eval/019-dependency-breaker` 验证计划。每场保留原计划、实发、按原号发送/储存/受理/发券证据、失败原因及核销结果。只有时钟、发生器或积压采样计量无效时追加一次同配置试次，保留首场。准备失败后停止批次并回收诊断。业务违规保留证据，不因效果较差或错过尖峰而重跑。
+在已同步并构建的 WSL 副本执行 `python3 -B eval/019-dependency-breaker/b1.py plan` 查看排程，`python3 -B -m unittest discover -s eval/019-dependency-breaker` 验证计划。每场保留原计划、实发、按原号发送/储存/受理/发券证据、失败原因及核销结果。只有时钟、发生器或积压采样计量无效时追加一次同配置试次，保留首场。准备阶段的容器或路由故障会保留日志，静置后重建一次；仍失败就停止批次并回收诊断。业务违规保留证据，不因效果较差或错过尖峰而重跑。
 
 夜间预检归档为 `raw/019-0`，正式批次为 `raw/019-1`。报告中的正常场与历史试次不混用。入口和核销 P99、核销成功率、终态 P99、最终排空采用[现行指标门槛](../metrics.md)。

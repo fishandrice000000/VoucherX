@@ -316,6 +316,9 @@ def main():
                                 invalid=result.get("invalid"), violations=result.get("violations")))
             write_json(out / "attempts.json", results)
             if not result:
+                # 宿主刚恢复时，独立容器或路由可能尚未就绪；完成清理后只重建一次。
+                if results[-1]["phase"] == "preparation" and attempt == 1:
+                    continue
                 preparation_failed = True
                 break
             if result["violations"] or not result["invalid"] or set(result["invalid"])-{"clock","dispatch","dispatch_p99","sample"}:

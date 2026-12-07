@@ -34,6 +34,9 @@ def receipt(archive, job, number):
     compare = root / "comparisons.json"
     if compare.exists() and comparisons(root,cases()) != read(compare):
         raise ValueError("接收端配对结果与原回执不同")
+    if number == "019-1" and status == 0:
+        if not compare.is_file() or len({r["case"] for r in results if r["recorded"]}) != len(cases()):
+            raise ValueError("正式任务报告成功，但归档缺少正式试次或配对回执")
     if number == "019-0" and (status or not results[0].get("measurement_valid") or results[0].get("violations")):
         raise ValueError("夜间预检没有完整通过")
     containers = (archive / "containers-after.txt").read_text().splitlines()

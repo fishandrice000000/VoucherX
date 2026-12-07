@@ -16,7 +16,7 @@ replay_share = 0
 activity_count = 1
 buckets = 128
 quantity_per_activity = 100000
-max_users = 22201
+max_users = 29851
 user_distribution = "unique"
 
 [environment.cpu]

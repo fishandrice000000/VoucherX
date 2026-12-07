@@ -15,7 +15,7 @@ def read(path):
 
 def target_rows(rows):
     # 在每个连续的 35 笔中选择中间一笔，避开开场第一批连接建立时刻。
-    return {r["request_id"]: r for r in rows if r["kind"] == "claim" and r["seq"] % 35 == 18}
+    return {r["request_id"]: r for r in rows if r["kind"] == "claim" and r.get("phase") != "warmup" and r["seq"] % 35 == 18}
 
 
 def key(row):
@@ -134,12 +134,14 @@ def review_arm(work, arm, *, save_details=False):
     plan, responses = read(work / "plan.json"), read(work / "responses.json")
     rows = plan["rows"]
     targets = target_rows(rows)
+    formal = [r for r in rows if r["phase"] == "steady"]
+    formal_start = int(min(r["offset"] for r in formal))
     activity, = {r["activity"] for r in rows if r["kind"] == "claim"}
     snapshot, end, before = read(work / "database.json"), read(work / "end.json"), read(work / "before.json")
     invalid, failures = [], []
     if not read(work / "preflight.json")["passed"]:
         invalid.append("preflight")
-    per_second_targets = Counter(int(r["offset"]) for r in targets.values())
+    per_second_targets = Counter(int(r["offset"]) - formal_start for r in targets.values())
     target_users = {r["user"] for r in targets.values()}
     if (list(targets) != read(work / "targets.json") or len(target_users) != 600
             or per_second_targets != {second: 5 for second in range(120)}):
@@ -151,12 +153,19 @@ def review_arm(work, arm, *, save_details=False):
     if logical != plan["logical_sha256"] or any(
             k not in planned or any(r.get(field) != v for field, v in planned[k].items()) for k, r in received.items()):
         invalid.append("load_identity")
-    planned_rates = Counter((r["kind"], int(r["offset"])) for r in rows)
+    planned_rates = Counter((r["kind"], int(r["offset"]) - formal_start) for r in formal)
     expected_rates = {(kind, sec): rate for sec in range(120) for kind, rate in (("claim", 175), ("redeem", 10))}
     if (planned_rates != expected_rates or len(planned) != len(rows) or len(received) != len(responses)
             or planned.keys() != received.keys()):
         invalid.append("planned_responses")
-    counts = Counter(r["kind"] for r in responses if r["sent"])
+    counts = Counter(r["kind"] for r in responses if r["sent"] and r["phase"] == "steady")
+    warmup_counts = Counter(r["kind"] for r in responses if r["sent"] and r["phase"] == "warmup")
+    warmup_rates = Counter((r["kind"], int(r["offset"])) for r in rows if r["phase"] == "warmup")
+    if formal_start:
+        expected_warmup = {(kind, sec): rate for sec in range(90)
+                           for kind, rate in (("claim", 50 if sec < 45 else 100), ("redeem", 10))}
+        if formal_start != 90 or warmup_rates != expected_warmup or warmup_counts != {"claim": 6750, "redeem": 900}:
+            invalid.append("warmup_dispatch")
     if counts != {"claim": 21000, "redeem": 1200}:
         invalid.append("dispatch")
 
@@ -208,7 +217,8 @@ def review_arm(work, arm, *, save_details=False):
     if not end["drained"] or pending or end["holders"] or end["due"] or end["active"] or end["quota"] != remaining:
         failures.append("not_drained_or_quota_mismatch")
     background = [r for r in responses if key(r) not in targets and r["sent"]]
-    reasons = Counter(f"{r['kind']}/{r.get('status')}/{receipt_label(r)}" for r in background)
+    reasons = Counter(f"{r['kind']}/{r.get('status')}/{receipt_label(r)}"
+                      for r in background if r["phase"] == "steady")
     bad_background = [key(r) for r in background
                       if (r["kind"] == "redeem" and r.get("status") != 200)
                       or (r["kind"] == "claim" and (r.get("status") != 202 and not (
@@ -225,17 +235,17 @@ def review_arm(work, arm, *, save_details=False):
         failures.append("targets")
     per_second = defaultdict(Counter)
     for row in targets.values():
-        per_second[int(row["offset"])]["planned"] += 1
+        per_second[int(row["offset"]) - formal_start]["planned"] += 1
     for detail in details:
         if detail["sent"]:
-            sec = int(received[detail["request_id"]]["start_s"])
+            sec = int(received[detail["request_id"]]["start_s"]) - formal_start
             for field in ("sent", "dropped", "hit", "recovered"):
                 per_second[sec][field] += int(detail[field])
     return {"arm": arm, "targets_by_first_send_second": dict(sorted(per_second.items())), "logical_sha256": logical, "planned_targets": len(targets),
             "sent_targets": sum(r["sent"] for r in details), "cut_targets": len(dropped),
             "confirmed_hits": sum(r["hit"] for r in details), "recovered_hits": sum(r["recovered"] for r in details),
             "fully_passed_hits": len(recovered),
-            "passed_targets": sum(r["passed"] for r in details), "first_sends": counts,
+            "passed_targets": sum(r["passed"] for r in details), "first_sends": counts, "warmup_sends": warmup_counts,
             "client_recovery": latency([r["client_ms"] for r in recovered]),
             "verify_to_grant": latency([r["service_ms"] for r in recovered]),
             "background": reasons, "background_errors": bad_background, "receipt_errors": errors,

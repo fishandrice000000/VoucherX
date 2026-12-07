@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import signal
 import sys
 import tempfile
@@ -24,6 +25,8 @@ from a1_review import read, review_arm, target_rows
 
 RESOURCE = "BOOT-INF/classes/redis/reservations.lua"
 PROBE_ID = "00000000-0000-4000-8000-000000001701"
+WARMUP_RATES = (50, 100)
+WARMUP_STAGE_SECONDS = 45
 
 
 def instrument(source, destination):
@@ -193,12 +196,40 @@ def measure(arm, app, rows, activities, seconds):
     write_json(work / "database.json", db.snapshot())
 
 
-def prepare(out, jar):
+def with_warmup(options):
+    """在正式段前回放相同预热。正式请求的原号、账号和相对到达顺序沿用原计划。"""
+    workload = options.workload
+    claims, redemptions = workload.claim_users, workload.redemption_coupons
+    warmup = []
+    for index, rate in enumerate(WARMUP_RATES):
+        settings = SimpleNamespace(seconds=WARMUP_STAGE_SECONDS, claim_rate=rate,
+                                   redemption_rate=options.redemption_rate, seed=options.seed + index + 1)
+        rows, _ = run.planned_rows(settings, [1], "mixed", options.buckets, "ordinary")
+        for row in rows:
+            row.update(phase="warmup", offset=row["offset"] + index * WARMUP_STAGE_SECONDS)
+            if row["kind"] == "claim":
+                row["user"] += claims
+            else:
+                row.update(coupon=row["coupon"] + redemptions,
+                           request_no=f"warmup-{index}-{row['request_no']}")
+        claims += rate * WARMUP_STAGE_SECONDS
+        redemptions += options.redemption_rate * WARMUP_STAGE_SECONDS
+        warmup.extend(rows)
+    duration = len(WARMUP_RATES) * WARMUP_STAGE_SECONDS
+    rows = (*warmup, *({**r, "offset": r["offset"] + duration} for r in workload.rows))
+    logical = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if claims + redemptions + 1 > options.fixtures["max_users"]:
+        raise ValueError("预热、正式段及恢复探针合计超过账号预算")
+    return replace(workload, rows=rows, claim_users=claims + 1, redemption_coupons=redemptions,
+                   logical_sha256=logical), duration
+
+
+def prepare(out, jar, *, warmup=True):
     args = configure({"config": HERE / "a1.toml", "out": out, "jar": jar}, run.ROOT)
     trial = args.rounds["a1"]
-    # 保留最后一个无领券历史的账号；预发券账号位于其后。
-    workload = trial.options.workload
-    trial.options.workload = replace(workload, claim_users=workload.claim_users + 1)
+    if warmup:
+        trial.options.workload, duration = with_warmup(trial.options)
+        trial.options.seconds += duration
     return args, trial
 
 
@@ -249,8 +280,12 @@ def main():
         with tempfile.TemporaryDirectory() as scratch:
             _, trial = prepare(Path(scratch) / "plan", cli.jar)
             rows = trial.options.workload.rows
-            print(json.dumps({"seconds": trial.options.seconds, "claims": sum(r["kind"] == "claim" for r in rows),
-                              "redemptions": trial.options.workload.redemption_coupons, "targets": len(target_rows(rows)),
+            formal = [r for r in rows if r["phase"] == "steady"]
+            start = int(min(r["offset"] for r in formal))
+            print(json.dumps({"warmup_seconds": start, "seconds": trial.options.seconds - start,
+                              "claims": sum(r["kind"] == "claim" for r in formal),
+                              "redemptions": sum(r["kind"] == "redeem" for r in formal),
+                              "targets": len(target_rows(rows)),
                               "logical_sha256": trial.options.workload.logical_sha256}, indent=2))
         return 0
     if out is None:

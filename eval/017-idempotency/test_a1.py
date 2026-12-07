@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import threading
 import time
@@ -11,7 +12,8 @@ import unittest
 from unittest.mock import patch
 
 import experiment_a1 as a1
-from a1_review import inspect_target, review_arm, target_rows
+from a1_review import inspect_target, key, review_arm, target_rows
+from workload import Workload
 
 ID = "01234567-89ab-4cde-8fab-0123456789ab"
 
@@ -89,6 +91,19 @@ class A1Test(unittest.TestCase):
         for sec in range(120):
             self.assertEqual(sum((r["seq"] - 1) // 175 == sec for r in targets), 5)
 
+    def test_warmup_keeps_formal_targets_and_uses_disjoint_identities(self):
+        formal = ({"kind": "claim", "phase": "steady", "seq": 18, "offset": 0, "user": 1, "request_id": ID},
+                  {"kind": "redeem", "phase": "steady", "seq": 1, "offset": 0,
+                   "coupon": 1, "request_no": "redeem-1"})
+        options = SimpleNamespace(workload=Workload(formal, 1, 1, 100000, ""), redemption_rate=10,
+                                  seed=1701, buckets=128, fixtures={"max_users": 8000})
+        workload, duration = a1.with_warmup(options)
+        self.assertEqual((duration, workload.claim_users, workload.redemption_coupons), (90, 6752, 901))
+        self.assertEqual(list(target_rows(workload.rows)), [ID])
+        self.assertEqual(workload.rows[-2:], tuple({**r, "offset": 90} for r in formal))
+        self.assertEqual(len({key(r) for r in workload.rows}), len(workload.rows))
+        self.assertEqual(len({r["coupon"] for r in workload.rows if r["kind"] == "redeem"}), 901)
+
     def test_missing_arm_and_different_plans_fail_pair_review(self):
         with tempfile.TemporaryDirectory() as scratch:
             out = Path(scratch)
@@ -110,7 +125,7 @@ class SingleRequestComponentTest(unittest.TestCase):
                 archive.mkdir()
             derived = work / "probe.jar"
             a1.instrument(jar, derived)
-            args, trial = a1.prepare(work / "unused", derived)
+            args, trial = a1.prepare(work / "unused", derived, warmup=False)
             # 每臂只串行提交一笔目标申请、一笔普通申请和一笔预发券核销。
             rows = [dict(r) for r in trial.options.workload.rows
                     if r["kind"] == "claim" and r["seq"] in (1, 18) or r["kind"] == "redeem" and r["seq"] == 1]

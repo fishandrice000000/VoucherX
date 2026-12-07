@@ -196,6 +196,8 @@ def app_values(value, defaults, source):
             try:
                 seconds = duration_seconds(setting)
                 require(seconds > 0, "时长须大于零")
+                if key == "voucherx.claim.filter-rebuild.lease-duration":
+                    require(seconds >= 0.001, "Redis 重建租约须至少为 1ms")
             except ValueError as error:
                 raise ValueError(f"{name} {error}") from error
         else:

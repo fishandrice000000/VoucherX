@@ -124,6 +124,19 @@ mode = "capacity"
 
 连接池最小空闲数不得超过池上限，数据库时限、准入水位等关联约束沿用应用配置校验。结构化探针与 `[app]` 同时声明相同观测开关时，两者必须一致。
 
+原号过滤器缺失时，以下启动参数可在 `[app]` 或 `[rounds.app]` 中使用。完整键名由 `voucherx.claim.filter-rebuild.` 加上下表后缀组成，例如 `"voucherx.claim.filter-rebuild.request-page-size" = 64`。
+
+| 后缀 | 默认值 | 控制范围 |
+| --- | --- | --- |
+| `wait-timeout` | `"2s"` | 一次入口查询等待重建的总预算。等待到期返回可重试的 503，后台继续重建。 |
+| `retry-interval` | `"100ms"` | 后台未取得租约、丢失租约或主库分页失败后，再次认领前的等待时间。 |
+| `lease-duration` | `"10s"` | 持有者取得和逐页续租的时长。Redis 按整毫秒计，至少 1 ms。 |
+| `request-page-size` | `256` | MySQL 每页读取的历史申请号上限。 |
+| `active-scan-count` | `256` | 扫描 Redis 在途申请号的 HSCAN COUNT 提示，实际返回条数由 Redis 决定。 |
+| `binding-page-size` | `128` | 每页从 MySQL 读取并逐条撤销的旧 Redis 实例活动绑定数上限。 |
+
+等待时间、重试间隔与三个批量值均须为正。租约应覆盖最慢一页的处理时间，否则后台会失去所有权并重新扫描。
+
 ## 窗口、探针与判定目标
 
 稳态容量实验可设置 `observation.verify_trial_inputs = true`。每场发流前用 Hikari 两池实值、消费并发、队列数、账号和主库期初逐桶余额核对该场配置，结果写入 `fixture-preflight.json`。核验失败时结束本场，原始配置和主库期初快照供复查。

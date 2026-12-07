@@ -139,7 +139,7 @@
 
     <select id="findOtherBindings" resultType="com.voucherx.activity.CouponActivityMapper$RedisBinding">
         SELECT id AS activity, reservation_version AS version, redis_server_id AS server FROM coupon_activity
-        WHERE redis_server_id &lt;&gt; #{server} ORDER BY id LIMIT 128
+        WHERE redis_server_id &lt;&gt; #{server} ORDER BY id LIMIT #{limit}
     </select>
 
     <update id="revokeBinding">

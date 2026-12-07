@@ -99,19 +99,37 @@ final class RedisRateLimitIT {
             var window = new TimeWindow(now.minusSeconds(2), now.plusSeconds(60));
             assertThat(store.prepareIfAbsent(version, server, 1, window)).isTrue();
             assertThat(store.enableIfReady(version, server, 1, window)).isTrue();
-            assertThat(store.call("index-begin", "first")).isEqualTo(server);
-            assertThat(store.call("index-begin", "next")).isEqualTo("WAIT");
-            commands.pexpire("voucherx:claim-filter:owner", 1);
-            org.awaitility.Awaitility.await().until(() -> commands.exists("voucherx:claim-filter:owner") == 0);
-            assertThat(store.call("index-begin", "next")).isEqualTo(server);
-            assertThat(store.call("index-add", "first", server, UUID.randomUUID().toString())).isEqualTo("LOST");
+            String ownerKey = "voucherx:claim-filter:owner";
+            String leaseMillis = "37000";
+            assertThat(store.call("index-begin", "first", leaseMillis)).isEqualTo(server);
+            assertThat(commands.pttl(ownerKey)).isBetween(30_000L, 37_000L);
+            assertThat(store.call("index-begin", "next", leaseMillis)).isEqualTo("WAIT");
+            commands.pexpire(ownerKey, 1);
+            org.awaitility.Awaitility.await().until(() -> commands.exists(ownerKey) == 0);
+            assertThat(store.call("index-begin", "next", leaseMillis)).isEqualTo(server);
+            assertThat(store.call("index-add", "first", server, leaseMillis, UUID.randomUUID().toString()))
+                    .isEqualTo("LOST");
             assertThat(store.call("index-publish", "first", server)).isEqualTo("LOST");
-            assertThat(store.call("index-active", "next", server, "0")).isEqualTo("0");
+            commands.pexpire(ownerKey, 8_000);
+            commands.configSet("slowlog-log-slower-than", "0");
+            try {
+                assertThat(store.call("index-active", "next", server, leaseMillis, "0", "7")).isEqualTo("0");
+                String calls = REDIS.execInContainer("redis-cli", "--raw", "SLOWLOG", "GET", "100").getStdout();
+                assertThat(calls).containsPattern("(?i)hscan\\nvoucherx:active-claims:.*\\n0\\ncount\\n7");
+            } finally {
+                commands.configSet("slowlog-log-slower-than", "-1");
+            }
+            assertThat(commands.pttl(ownerKey)).isBetween(30_000L, 37_000L);
+            commands.pexpire(ownerKey, 8_000);
+            UUID history = UUID.randomUUID();
+            assertThat(store.call("index-add", "next", server, leaseMillis, history.toString())).isEqualTo("OK");
+            assertThat(commands.pttl(ownerKey)).isBetween(30_000L, 37_000L);
             UUID id = UUID.randomUUID();
             assertThat(store.reserveOrReuse(new SubmitClaimCommand(15, 19, id, now, false), version, server, true))
                     .isInstanceOf(ClaimReservationResult.Held.class);
             assertThat(store.call("index-probe", "0", id.toString())).isEqualTo("BUILD");
             assertThat(store.call("index-publish", "next", server)).isEqualTo("OK");
+            assertThat(store.call("index-probe", "0", history.toString())).isEqualTo("MAYBE|" + server + "|");
             assertThat(store.call("index-probe", "0", id.toString())).isEqualTo("MAYBE|" + server + "|");
             commands.set("voucherx:claim-filter:ready", "previous-redis-process");
             assertThat(store.call("index-probe", "0", id.toString())).isEqualTo("BUILD");

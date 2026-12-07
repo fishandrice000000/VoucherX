@@ -72,7 +72,7 @@ if op == 'index-probe' then
 end
 if op == 'index-begin' then
     if readyFilter() then return 'READY' end
-    if not redis.call('SET', lease, ARGV[2], 'NX', 'PX', 10000) then return 'WAIT' end
+    if not redis.call('SET', lease, ARGV[2], 'NX', 'PX', ARGV[3]) then return 'WAIT' end
     redis.call('DEL', published, staging)
     redis.call('SETBIT', staging, bitCount - 1, 0)
     return server
@@ -85,13 +85,14 @@ if op == 'index-active' or op == 'index-add' or op == 'index-publish' then
             and redis.call('EXISTS', ledger, active, directory) > 0 and not globalValid() then
         return 'LOST'
     end
-    redis.call('PEXPIRE', lease, 10000)
+    -- The owner supplies its configured lease length on each page. Publishing releases it immediately.
+    if op ~= 'index-publish' then redis.call('PEXPIRE', lease, ARGV[4]) end
     if op == 'index-active' then
-        local page = redis.call('HSCAN', active, ARGV[4], 'COUNT', 256)
+        local page = redis.call('HSCAN', active, ARGV[5], 'COUNT', ARGV[6])
         for i = 1, #page[2], 2 do bloom(staging, page[2][i], true) end
         return page[1]
     elseif op == 'index-add' then
-        for i = 4, #ARGV do bloom(staging, ARGV[i], true) end
+        for i = 5, #ARGV do bloom(staging, ARGV[i], true) end
     else
         redis.call('RENAME', staging, bitmap)
         redis.call('SET', published, server)

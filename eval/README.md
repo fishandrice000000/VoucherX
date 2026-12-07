@@ -24,7 +24,7 @@
 | [015](015-claim-recovery/README.md) | 六号随机负载中断恢复 | [015-1](015-claim-recovery/015-1.md) 首场健康基线合格，三次强停确认 3、5、3 笔漏首投且均补发成功。三场因重启窗口发生器少发，整场计量无效 |
 | [016](016-redemption-capacity/README.md) | 核销与发券资源隔离 | [016-1](016-redemption-capacity/016-1.md) 固定 40/4 池上限，10/s 参照档计量有效，因延迟和分窗发券未过线停止升档。[016-4](016-redemption-capacity/016-4.md) 中 10/s 复测和 60/s 均通过，60/s 档正式段维持 209.32 发券 TPS 和 59.99 核销 TPS。[016-6](016-redemption-capacity/016-6.md) 在 120/s 测到核销专池排队及借用超时，停档。[016-7](016-redemption-capacity/016-7.md) 补测 110/s，发券为 207.82 TPS，核销 P99 和一窗完成量未过线。[016-8](016-redemption-capacity/016-8.md) 补测 100/s，发券 206.71 TPS，核销 99.98 TPS，仅核销 P99 未达标。 |
 | [017](017-idempotency/README.md) | 极端时序下的幂等与恢复 | [017-1](017-idempotency/017-1.md) 完成一对正式场，故障组 600/600 个目标号按原号恢复，零业务违规，客户端恢复 P99 为 312.15 ms。[017-2](017-idempotency/017-2.md) 完成旧语义 A2 正式场，600/600 个无人重试原号自动归还，到期至归还 P99 1.173 秒，末张转领和核销通过。[017-3](017-idempotency/017-3.md) 验证新版巡检按原号发券，记录 WSL 定向证据 |
-| [018](018-claim-entry-protection/README.md) | 抢券入口主库读保护 | 热活动前置 SQL 计数、布隆误判与重建、Redis 故障查回、暂停接续的组件证据 |
+| [018](018-claim-entry-protection/README.md) | 抢券入口主库读保护 | 热活动前置 SQL 计数、布隆误判、重建参数与分页、Redis 故障查回、暂停接续的组件证据 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

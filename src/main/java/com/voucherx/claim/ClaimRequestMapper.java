@@ -18,11 +18,12 @@ import com.voucherx.reservation.ClaimReservation;
 public interface ClaimRequestMapper {
 
     /**
-     * 按二进制主键顺序分页读取所有状态的原号，每页最多 256 个。
+     * 按二进制主键顺序分页读取所有状态的原号。
      * @param after 上一页最后的 UUID 文本，首页为空
+     * @param limit 每页读取的原号上限
      * @return 用于重建过滤器的规范 UUID 文本
      */
-    List<String> scanFilterIds(@Param("after") String after);
+    List<String> scanFilterIds(@Param("after") String after, @Param("limit") int limit);
 
     /**
      * 按全局原号读取申请归属、状态和原预占版本。

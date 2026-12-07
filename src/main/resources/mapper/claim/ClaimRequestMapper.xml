@@ -30,7 +30,7 @@
     <select id="scanFilterIds" resultType="string">
         SELECT BIN_TO_UUID(request_id) FROM claim_request
         <if test="after != null">WHERE request_id > UUID_TO_BIN(#{after})</if>
-        ORDER BY request_id LIMIT 256
+        ORDER BY request_id LIMIT #{limit}
     </select>
 
     <sql id="pointRead">

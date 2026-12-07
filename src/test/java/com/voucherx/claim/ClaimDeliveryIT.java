@@ -109,6 +109,12 @@ import tools.jackson.databind.ObjectMapper;
                 "voucherx.claim.inspection-scan-delay=1h",
                 "voucherx.claim.zero-quota-sustained=100ms",
                 "voucherx.claim.admission.sample-delay=250ms",
+                "voucherx.claim.filter-rebuild.request-page-size=32",
+                "voucherx.claim.filter-rebuild.binding-page-size=1",
+                "voucherx.claim.filter-rebuild.active-scan-count=7",
+                "voucherx.claim.filter-rebuild.wait-timeout=3s",
+                "voucherx.claim.filter-rebuild.retry-interval=25ms",
+                "voucherx.claim.filter-rebuild.lease-duration=30s",
                 "voucherx.claim.redis.token-capacity=64",
                 "voucherx.claim.redis.tokens-per-second=1"
         })
@@ -766,7 +772,7 @@ final class ClaimDeliveryIT {
         long coupon = awaitCoupon(settled);
         String active = "voucherx:active-claims:" + versions.serverId();
         await().atMost(Duration.ofSeconds(5)).until(() -> redis("HEXISTS", active, settled.toString()).equals("0"));
-        // 旧 CLOSED 原号跨过 256 条的分页边界。用按二进制主键排序后最大的号核对末页。
+        // 历史 CLOSED 跨过多页，以按二进制主键排序后最大的号核对末页。
         List<String> history = java.util.stream.IntStream.range(0, 257)
                 .mapToObj(i -> UUID.randomUUID().toString()).sorted().toList();
         String closed = history.getLast();
@@ -775,10 +781,30 @@ final class ClaimDeliveryIT {
                 VALUES (UUID_TO_BIN(?), ?, 901, 1, 'CLOSED', UNIX_TIMESTAMP())
                 """, history.stream().map(id -> new Object[] { id, activity }).toList());
         assertThat(reserve(command(activity, 902, held))).isInstanceOf(ClaimReservationResult.Held.class);
+        long firstOld = publish(1);
+        long secondOld = publish(1);
+        jdbc.update("UPDATE coupon_activity SET redis_server_id = REPEAT('0', 40) WHERE id IN (?, ?)", firstOld,
+                secondOld);
         String owner = "voucherx:claim-filter:owner";
-        redis("SET", owner, "abandoned-worker", "PX", "10000");
+        redis("SET", owner, "abandoned-worker", "PX", "30000");
         redis("DEL", "voucherx:claim-filter:bits");
         var reads = new AtomicInteger();
+        var largestPage = new AtomicInteger();
+        var bindingPages = new AtomicInteger();
+        var largestBindingPage = new AtomicInteger();
+        sqlProbe.on(ClaimRequestMapper.class, "scanFilterIds", call -> {
+            var page = (List<?>) call.proceed();
+            largestPage.accumulateAndGet(page.size(), Math::max);
+            return page;
+        });
+        sqlProbe.on(CouponActivityMapper.class, "findOtherBindings", call -> {
+            var page = (List<?>) call.proceed();
+            if (!page.isEmpty()) {
+                largestBindingPage.accumulateAndGet(page.size(), Math::max);
+                bindingPages.incrementAndGet();
+            }
+            return page;
+        });
         sqlProbe.on(ClaimRequestMapper.class, "findById", call -> {
             if (settled.equals(((Map<?, ?>) call.getArgs()[1]).get("requestId"))) {
                 reads.incrementAndGet();
@@ -786,16 +812,21 @@ final class ClaimDeliveryIT {
             return call.proceed();
         });
         try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            long started = System.nanoTime();
             var post = callers.submit(() -> submit(activity, settled, "user-fixture", true));
             var get = callers.submit(() -> request("GET", "/api/claims/" + settled, "user-fixture", ""));
-            assertThat(post.get(5, TimeUnit.SECONDS).status()).isEqualTo(503);
-            assertThat(get.get(5, TimeUnit.SECONDS).status()).isEqualTo(503);
+            assertThat(post.get(10, TimeUnit.SECONDS).status()).isEqualTo(503);
+            assertThat(get.get(10, TimeUnit.SECONDS).status()).isEqualTo(503);
+            assertThat(System.nanoTime() - started).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(3));
             assertThat(reads).hasValue(0);
+            redis("PEXPIRE", owner, "1");
+            assertThat(index.lookup(activity, settled).maybe()).isTrue();
+            assertThat(largestPage).hasValue(32);
+            assertThat(largestBindingPage).hasValue(1);
+            assertThat(bindingPages.get()).isGreaterThanOrEqualTo(2);
         } finally {
             sqlProbe.clear();
-            redis("PEXPIRE", owner, "1");
         }
-        assertThat(index.lookup(activity, settled).maybe()).isTrue();
         assertThat(index.lookup(activity, held).maybe()).isTrue();
         assertThat(request("GET", "/api/claims/" + closed, "user-fixture", "").body().path("status").asString())
                 .isEqualTo("CLOSED");

@@ -10,6 +10,7 @@ import java.util.concurrent.TimeoutException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
@@ -25,6 +26,7 @@ import jakarta.annotation.PreDestroy;
 
 /** 在同一 Redis 实例上读取原号过滤器与活动路由。缺键时各请求等待后台唯一持有者完成重建。 */
 @Service
+@EnableConfigurationProperties(ClaimFilterRebuildProperties.class)
 public final class ClaimEntryIndex {
     /** 记录重建的主库错误，后台稍后重试。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(ClaimEntryIndex.class);
@@ -36,6 +38,10 @@ public final class ClaimEntryIndex {
     private final CouponActivityMapper activities;
     /** 过滤器查询的通信熔断器，可信缺键算作依赖正常应答。 */
     private final CircuitBreaker breaker;
+    /** 应用于前台等待、持有者租约和每类分页的启动配置。 */
+    private final ClaimFilterRebuildProperties rebuildConfig;
+    /** Redis 脚本认领和续约均使用此毫秒数字串。 */
+    private final String leaseMillis;
     /** 同一 JVM 的等待者共用的本次任务。 */
     private CompletableFuture<Void> rebuilding;
     /** 可在容器关闭时中断的重建线程。 */
@@ -47,12 +53,15 @@ public final class ClaimEntryIndex {
      * @param requests 普通池主库原号扫描
      * @param activities 原实例基线及条件撤销
      * @param properties Redis 通信参数
+     * @param rebuildConfig 前台等待与后台重建参数
      */
     ClaimEntryIndex(LuaReservationStore store, ClaimRequestMapper requests, CouponActivityMapper activities,
-            RedisClaimProperties properties) {
+            RedisClaimProperties properties, ClaimFilterRebuildProperties rebuildConfig) {
         this.store = store;
         this.requests = requests;
         this.activities = activities;
+        this.rebuildConfig = rebuildConfig;
+        this.leaseMillis = Long.toString(rebuildConfig.leaseDuration().toMillis());
         breaker = new DependencyCircuitBreaker(properties.breakerWindow(), properties.breakerCooldown(),
                 properties.breakerMinimum(), properties.breakerFailurePercent(), properties.breakerProbes());
     }
@@ -68,7 +77,7 @@ public final class ClaimEntryIndex {
      */
     public Probe lookup(long activity, UUID request)
             throws ResultUnavailableException, InterruptedException, TimeoutException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        long deadline = System.nanoTime() + TimeUnit.NANOSECONDS.convert(rebuildConfig.waitTimeout());
         while (true) {
             var acquired = breaker.tryAcquire();
             if (acquired.isEmpty()) {
@@ -171,7 +180,7 @@ public final class ClaimEntryIndex {
     private void rebuild() throws InterruptedException, ResultUnavailableException {
         while (!Thread.currentThread().isInterrupted()) {
             String owner = UUID.randomUUID().toString();
-            String server = store.call("index-begin", owner);
+            String server = store.call("index-begin", owner, leaseMillis);
             if ("READY".equals(server)) {
                 return;
             }
@@ -187,7 +196,7 @@ public final class ClaimEntryIndex {
                     LOGGER.warn("重建原号过滤器的主库分页失败，将重新认领", failure);
                 }
             }
-            Thread.sleep(100);
+            Thread.sleep(rebuildConfig.retryInterval());
         }
         throw new InterruptedException("过滤器重建已停止");
     }
@@ -206,7 +215,8 @@ public final class ClaimEntryIndex {
         }
         String cursor = "0";
         do {
-            cursor = store.call("index-active", owner, server, cursor);
+            cursor = store.call("index-active", owner, server, leaseMillis, cursor,
+                    Integer.toString(rebuildConfig.activeScanCount()));
             if ("LOST".equals(cursor)) {
                 return false;
             }
@@ -214,13 +224,13 @@ public final class ClaimEntryIndex {
 
         String after = null;
         do {
-            List<String> page = requests.scanFilterIds(after);
-            var arguments = new ArrayList<>(List.of("index-add", owner, server));
+            List<String> page = requests.scanFilterIds(after, rebuildConfig.requestPageSize());
+            var arguments = new ArrayList<>(List.of("index-add", owner, server, leaseMillis));
             arguments.addAll(page);
             if (!"OK".equals(store.call(arguments.toArray(String[]::new)))) {
                 return false;
             }
-            if (page.size() < 256) {
+            if (page.size() < rebuildConfig.requestPageSize()) {
                 break;
             }
             after = page.getLast();
@@ -238,11 +248,11 @@ public final class ClaimEntryIndex {
      */
     private boolean fencePreviousInstances(String owner, String server) throws ResultUnavailableException {
         while (true) {
-            var page = activities.findOtherBindings(server);
+            var page = activities.findOtherBindings(server, rebuildConfig.bindingPageSize());
             if (page.isEmpty()) {
                 return true;
             }
-            if (!"OK".equals(store.call("index-add", owner, server))) {
+            if (!"OK".equals(store.call("index-add", owner, server, leaseMillis))) {
                 return false;
             }
             for (var old : page) {

@@ -62,11 +62,12 @@ public interface CouponActivityMapper {
     }
 
     /**
-     * 找出仍可用旧进程凭据登记的活动，每页最多 128 条。
+     * 分页找出仍可用旧进程凭据登记的活动。
      * @param server 唯一 Redis 端点当前运行标识
+     * @param limit 本页返回的活动数上限
      * @return 主库中与当前进程不同的活动绑定
      */
-    List<RedisBinding> findOtherBindings(@Param("server") String server);
+    List<RedisBinding> findOtherBindings(@Param("server") String server, @Param("limit") int limit);
 
     /**
      * 按查询时的三项条件撤销旧实例，活动在等待封版期间保留原暂停待办。

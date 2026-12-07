@@ -124,10 +124,36 @@ name = "admission-aimd-1"
         settings = result.rounds["admission-aimd-1"].options.app
         self.assertEqual((75, 75), (settings[RATE], settings[ADMISSION + "maximum-rate"]))
 
+    def test_filter_rebuild_round_overrides_packaged_defaults(self):
+        result = self.parse("""
+version = 1
+mode = "capacity"
+[app]
+"voucherx.claim.filter-rebuild.request-page-size" = 64
+[[rounds]]
+name = "standard"
+[[rounds]]
+name = "small"
+[rounds.app]
+"voucherx.claim.filter-rebuild.wait-timeout" = "3s"
+"voucherx.claim.filter-rebuild.retry-interval" = "25ms"
+"voucherx.claim.filter-rebuild.lease-duration" = "30s"
+"voucherx.claim.filter-rebuild.request-page-size" = 32
+"voucherx.claim.filter-rebuild.active-scan-count" = 7
+"voucherx.claim.filter-rebuild.binding-page-size" = 1
+""")
+        keys = ("wait-timeout", "retry-interval", "lease-duration", "request-page-size",
+                "active-scan-count", "binding-page-size")
+        for name, expected in (("standard", ["2s", "100ms", "10s", 64, 256, 128]),
+                               ("small", ["3s", "25ms", "30s", 32, 7, 1])):
+            settings = result.rounds[name].options.effective_app
+            self.assertEqual(expected, [settings["voucherx.claim.filter-rebuild." + key] for key in keys])
+
     def test_invalid_plan_never_creates_output(self):
         cases = (
             ('[load]\nrate = 20\n[app]\n"voucherx.claim.redis.tokens-per-second" = 21', ""),
             ('[app]\n"voucherx.claim.redis.uri" = "redis://elsewhere"', ""),
+            ('[app]\n"voucherx.claim.filter-rebuild.lease-duration" = "999us"', ""),
             ('[app]\n"voucherx.claim.delivery.consumer-concurrncy" = 4', ""),
             ('[[rounds]]\nname = "a"\n[rounds.app]\n"voucherx.claim.delivery.consumer-concurrency" = true', ""),
             ('[fixtures]\nbuckets = 257', ""),

@@ -29,7 +29,7 @@ WARMUP_RATES = (50, 100)
 WARMUP_STAGE_SECONDS = 45
 
 
-def instrument(source, destination):
+def instrument(source, destination, wrapper=HERE / "observe-result.lua"):
     """保留 Boot 嵌套依赖存储方式，在新制品里包装实际装载的 Lua。"""
     with ZipFile(source) as src, ZipFile(destination, "x") as dst:
         if src.namelist().count(RESOURCE) != 1:
@@ -37,7 +37,7 @@ def instrument(source, destination):
         for entry in src.infolist():
             data = src.read(entry)
             if entry.filename == RESOURCE:
-                data = b'local function voucherx_original()\n' + data + b'\nend\n' + (HERE / "observe-result.lua").read_bytes()
+                data = b'local function voucherx_original()\n' + data + b'\nend\n' + wrapper.read_bytes()
             dst.writestr(entry, data)
 
 
@@ -75,25 +75,31 @@ def poll_claim(app, row, receipts):
         time.sleep(.10)
 
 
-def trace_target(app, row, server):
+def observe_original(app, row, server, trace):
+    """独立读取原占用、主库和只读 GET，将已取得的取证逐项保留。"""
     db = app.services
     key, user, activity = row["request_id"], row["user"], row["activity"]
     meta = f"voucherx:activity:{activity}:1"
+    trace["observe_start"] = run.iso(timespec="microseconds")
+    script = ("return {redis.call('HGET',KEYS[1],ARGV[1]) or '-',"
+              "redis.call('HGET',KEYS[2],ARGV[2]) or '-',"
+              "redis.call('ZSCORE',KEYS[3],ARGV[1]..':'..ARGV[2]) or '-'}")
+    holder, binding, due_ms = redis(db, "EVAL", script, 3, meta + ":holders",
+                                    "voucherx:active-claims:" + server, meta + ":due", user, key)
+    trace.update(holder=holder, binding=binding, due_ms=due_ms)
+    binary = f"UNHEX('{UUID(key).hex}')"
+    counts, = db.sql(f"SELECT (SELECT COUNT(*) FROM claim_request WHERE request_id={binary}),"
+                     f"(SELECT COUNT(*) FROM user_coupon WHERE claim_request_id={binary})")
+    trace["claim_rows"], trace["coupon_rows"] = map(int, counts)
+    trace["observe_end"] = run.iso(timespec="microseconds")
+    trace["lookup"] = call(app, "/api/claims/" + key, user)
+
+
+def trace_target(app, row, server):
+    key, user, activity = row["request_id"], row["user"], row["activity"]
     trace = {"request_id": key, "polls": []}
     try:
-        trace["observe_start"] = run.iso(timespec="microseconds")
-        script = ("return {redis.call('HGET',KEYS[1],ARGV[1]) or '-',"
-                  "redis.call('HGET',KEYS[2],ARGV[2]) or '-',"
-                  "redis.call('ZSCORE',KEYS[3],ARGV[1]..':'..ARGV[2]) or '-'}")
-        holder, binding, due_ms = redis(db, "EVAL", script, 3, meta + ":holders",
-                                        "voucherx:active-claims:" + server, meta + ":due", user, key)
-        trace.update(holder=holder, binding=binding, due_ms=due_ms)
-        binary = f"UNHEX('{UUID(key).hex}')"
-        counts, = db.sql(f"SELECT (SELECT COUNT(*) FROM claim_request WHERE request_id={binary}),"
-                         f"(SELECT COUNT(*) FROM user_coupon WHERE claim_request_id={binary})")
-        trace["claim_rows"], trace["coupon_rows"] = map(int, counts)
-        trace["observe_end"] = run.iso(timespec="microseconds")
-        trace["lookup"] = call(app, "/api/claims/" + key, user)
+        observe_original(app, row, server, trace)
         trace["verify"] = call(app, run.CLAIM_PATH.format(activity), user,
                                {"requestId": key, "verifyExistingReservation": True})
         poll_claim(app, row, trace["polls"])

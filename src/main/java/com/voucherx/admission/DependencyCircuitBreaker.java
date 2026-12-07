@@ -6,10 +6,16 @@ import java.util.Deque;
 import java.util.Optional;
 import java.util.function.LongSupplier;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 /**
  * 按最近调用结果开放或暂停一种依赖。以单调时钟计算窗口和冷却时间。
  */
 public final class DependencyCircuitBreaker implements CircuitBreaker {
+    /** 记录每个依赖实例在锁内发生的阶段切换。 */
+    private static final Logger LOGGER = LoggerFactory.getLogger(DependencyCircuitBreaker.class);
+
     /**
      * 一次完成的调用及结果。
      * @param time 完成时的单调时刻
@@ -144,6 +150,11 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
      * @param now 当前单调时刻
      */
     private void transition(State next, long now) {
+        LOGGER.atDebug().addKeyValue("event", "dependency_transition")
+                .addKeyValue("breaker_id", System.identityHashCode(this)).addKeyValue("from", state)
+                .addKeyValue("to", next).addKeyValue("round", round + 1)
+                .addKeyValue("samples", samples.size()).addKeyValue("failures", failures)
+                .addKeyValue("mono_ns", now).log("依赖熔断阶段切换");
         state = next;
         round++;
         issued = 0;

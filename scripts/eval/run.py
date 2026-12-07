@@ -159,6 +159,8 @@ class Services:
             conf = self.out / "broker.conf"
             conf.write_text(f"brokerIP1=127.0.0.1\nlistenPort={self.broker_port}\n"
                             "brokerClusterName=VoucherXTrial\nbrokerName=voucherx-trial\n")
+            # The image runs as a different UID. Nightly jobs may inherit umask 077.
+            conf.chmod(0o644)
             self.container("broker", "-p", f"127.0.0.1:{self.broker_port}:{self.broker_port}",
                            "-v", f"{conf}:/home/rocketmq/trial.conf:ro", "-e", "NAMESRV_ADDR=namesrv:9876",
                            "-e", "HEAP_OPTS=-Xms256m -Xmx256m -Xmn64m", MQ,
@@ -168,9 +170,14 @@ class Services:
             self.namesrv_port = self.mapped_port("namesrv", 9876)
             eventually(lambda: self.sql("SELECT 1", check=False) == [["1"]], 60)
             self.mysql_pid = int(self.docker("inspect", "-f", "{{.State.Pid}}", self.name("mysql")).stdout)
-            eventually(lambda: self.docker("exec", self.name("broker"), "bash", "-c",
-                                          f"echo >/dev/tcp/127.0.0.1/{self.broker_port}",
-                                          check=False).returncode == 0, 40)
+            def broker_ready():
+                state = self.docker("inspect", "-f", "{{.State.Status}}", self.name("broker")).stdout.strip()
+                if state in ("dead", "exited"):
+                    raise RuntimeError(f"Broker exited during startup ({state}), see broker.log")
+                return self.docker("exec", self.name("broker"), "bash", "-c",
+                                   f"echo >/dev/tcp/127.0.0.1/{self.broker_port}",
+                                   check=False).returncode == 0
+            eventually(broker_ready, 90)
             return self
         except BaseException:
             self.close()
@@ -183,7 +190,8 @@ class Services:
         for name in reversed(self.containers):
             for role in ("broker", "mysql"):
                 if name == self.name(role):
-                    (self.out / f"{role}.log").write_text(self.docker("logs", name, check=False).stderr)
+                    logs = self.docker("logs", name, check=False)
+                    (self.out / f"{role}.log").write_text(logs.stdout + logs.stderr)
             self.docker("rm", "-f", "-v", name, check=False)
         self.docker("network", "rm", self.prefix, check=False)
 

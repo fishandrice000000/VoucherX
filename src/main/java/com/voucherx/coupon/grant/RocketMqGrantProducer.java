@@ -59,6 +59,8 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
         this.metrics = metrics;
         this.breaker = new DependencyCircuitBreaker(properties.breakerWindow(), properties.breakerCooldown(),
                 properties.breakerMinimum(), properties.breakerFailurePercent(), properties.breakerProbes());
+        LOGGER.atDebug().addKeyValue("event", "grant_breaker_created")
+                .addKeyValue("breaker_id", System.identityHashCode(breaker)).log("已创建发券发送熔断器");
         this.first = new ThreadPoolExecutor(properties.firstThreads(), properties.firstThreads(), 0, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(properties.firstQueueCapacity()),
                 Thread.ofPlatform().name("voucherx-first-grant-", 0).factory());
@@ -82,7 +84,8 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
             }));
             return true;
         } catch (RejectedExecutionException failure) {
-            LOGGER.atWarn().addKeyValue("claim_request_id", message.claimRequestId()).log("首投队列不可用，等待到期补发");
+            LOGGER.atWarn().addKeyValue("event", "grant_first_queue_full")
+                    .addKeyValue("claim_request_id", message.claimRequestId()).log("首投队列不可用，等待到期补发");
             return false;
         }
     }
@@ -111,6 +114,9 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
         metrics.recordBreakerState(Operation.GRANT_MESSAGE_SEND, breaker.state());
         if (permit.isEmpty()) {
             metrics.recordBreakerRejection(Operation.GRANT_MESSAGE_SEND);
+            LOGGER.atDebug().addKeyValue("event", "grant_send_rejected")
+                    .addKeyValue("claim_request_id", message.claimRequestId()).addKeyValue("first", firstAttempt)
+                    .log("发券发送未取得熔断许可");
         }
         return permit.map(value -> new BrokerPermit(message, value, firstAttempt));
     }
@@ -235,7 +241,8 @@ final class RocketMqGrantProducer implements CouponGrantProducer {
             metrics.recordBreakerState(Operation.GRANT_MESSAGE_SEND, breaker.state());
             LOGGER.atInfo().addKeyValue("event", "claim_message_sent")
                     .addKeyValue("claim_request_id", message.claimRequestId())
-                    .addKeyValue("send_result", result)
+                    .addKeyValue("send_result", result).addKeyValue("phase", permit.phaseAtAcquisition())
+                    .addKeyValue("first", firstAttempt).addKeyValue("started_ns", started)
                     .log("发券消息发送结束");
             return result;
         }

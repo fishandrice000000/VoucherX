@@ -157,7 +157,10 @@ final class DefaultClaimRateControl implements ClaimRateControlJob {
                 publish(sample, paused);
             }
             metrics.recordAdmissionRate(effective.round(), effective.tokensPerSecond());
-            LOGGER.atDebug().addKeyValue("admission_round", effective.round())
+            LOGGER.atDebug().addKeyValue("event", "admission_decision")
+                    .addKeyValue("admission_round", effective.round())
+                    .addKeyValue("pending", sample.pending()).addKeyValue("accepted", sample.accepted())
+                    .addKeyValue("completed", sample.completed()).addKeyValue("overload", sample.rejected())
                     .addKeyValue("tokens_per_second", effective.tokensPerSecond()).addKeyValue("paused", paused)
                     .addKeyValue("sample_age_ms", Duration.between(observed, clock.instant()).toMillis())
                     .log("已确认入口调速轮次");

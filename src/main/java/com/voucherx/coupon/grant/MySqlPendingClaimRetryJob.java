@@ -56,6 +56,7 @@ final class MySqlPendingClaimRetryJob implements PendingClaimRetryJob {
         if (properties.enabled()) {
             LOGGER.atDebug().addKeyValue("event", "claim_retry_scan").log("开始查询到期待发申请");
             retryDue(properties.retryBatch());
+            LOGGER.atDebug().addKeyValue("event", "claim_retry_scan_end").log("本轮到期待发扫描结束");
         }
     }
 

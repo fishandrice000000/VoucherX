@@ -103,11 +103,11 @@ class Services(run.Services):
 
 
 @contextmanager
-def transport(db):
+def transport(db, topic=TOPIC):
     with (db.out / "link.log").open("x") as log:
         proc = subprocess.Popen([sys.executable, "-B", str(HERE / "broker_link.py"), str(db.out),
                                  str(db.broker_port), str(db.mapped_port("broker", db.broker_port)),
-                                 TOPIC, *map(str, sorted(db.cpu.collector))], stdout=log, stderr=log)
+                                 topic, *map(str, sorted(db.cpu.collector))], stdout=log, stderr=log)
         try:
             def ready():
                 if proc.poll() is not None:
@@ -143,13 +143,13 @@ class Application(run.Application):
         self.metadata["app"] = self.settings
 
 
-def broker_lag(db):
+def broker_lag(db, topic=TOPIC, group=GROUP):
     last = ""
     for attempt in range(6):
         result = db.docker("exec", db.name("broker"), "sh", "mqadmin", "consumerProgress",
-                           "-n", "namesrv:9876", "-g", GROUP, check=False, timeout=25)
+                           "-n", "namesrv:9876", "-g", group, check=False, timeout=25)
         last = result.stdout + result.stderr
-        rows = [line.split() for line in last.splitlines() if line.split()[:1] == [TOPIC]]
+        rows = [line.split() for line in last.splitlines() if line.split()[:1] == [topic]]
         # mqadmin prints Topic, Broker, QID, BrokerOffset, ConsumerOffset, ClientIP, Diff, LastTime.
         if len(rows) == 8 and {int(r[2]) for r in rows} == set(range(8)) and all(r[3] == r[4] for r in rows):
             return True, last
@@ -219,6 +219,12 @@ def measure(case, app, rows, activities, seconds):
             if enabled:
                 gc.enable()
         tasks[0].result()
+    finish_measurement(app, activity, replies, samples, load)
+
+
+def finish_measurement(app, activity, replies, samples, load, *, topic=TOPIC, group=GROUP):
+    """保存只读查回、主库排空和独立新用户领券核销证据。"""
+    db, work = app.services, app.work
     write_json(db.out / "phase.json", {"phase":"recovery","at":run.iso()})
     write_json(work / "responses.json", replies)
     write_json(work / "admission.json", samples)
@@ -249,7 +255,7 @@ def measure(case, app, rows, activities, seconds):
         proof += [probe["redemption"] | probe[k] | {"method": method} for k,method in (("redeem","POST"),("readback","GET"))]
     write_json(work / "probe-db.json", dict(claim=coupon, redemption=redemption, buckets=balances(db,target),
                                             errors=inspect_receipts(proof, final), violations=final["violations"]))
-    lag, detail = broker_lag(db)
+    lag, detail = broker_lag(db, topic, group)
     (work / "consumer-progress.txt").write_text(detail)
     write_json(work / "broker-drain.json", {"zero_lag":lag})
 

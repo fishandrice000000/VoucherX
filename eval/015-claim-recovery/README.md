@@ -58,3 +58,34 @@ scripts/remote-test/start-job.sh claim-recovery bash -ec '
 每笔列出首次受理确认到恢复后首次补发调度、调度到首次发券成功、受理到成功的毫秒数，以及 JVM 退出、重新启动两个起点到成功的时间。若强停截断了受理确认日志，用主库登记时刻单列等待上界。正常场统计已补发原号数、已完成的消费回调次数、额外回调数及受理分母。中断场另列边界名单以外原号的相同指标。旧进程被杀时尚未写出 ACK/RETRY 日志的回调可能缺少回执。
 
 两类场次在发流前后采集 MySQL 摘要，复算业务点读、写语句及锁等待，单列补发扫描 SELECT 和延期 UPDATE 的调用数、检查行数、影响行数及总耗时。中断场另存排空时主库 PENDING 检查结果。停发到最后终态确认的精确等待要求每个受理原号均有终态时间，缺少确认时记为未知。
+
+## B2 在线漏首投设施
+
+B2 的正式配对预留编号 015-4。每场预热 90 秒，随后 120 秒按每秒 175 笔抢券、10 笔核销发流。从正式段每 35 笔抢券里选第 18 笔，共 600 个不同原号。两场使用同一份派生 JAR 和名单。对照场正常入队，故障场跳过目标首次入队。两场均采用 JAR 默认的 5 秒首检、每批 64 笔、轮后等待 500 毫秒、复检 10 秒和 MQ 冷却 3 秒。
+
+| 文件 | 用途 |
+| --- | --- |
+| [b2.py](b2.py) | 展开计划、构建实验制品、独立运行两场、查询首次到期前的主库状态、收集原号 GET 和 Broker 全部队列 |
+| [B2FirstSendProbe.java](B2FirstSendProbe.java) | 仅加入派生 JAR 的发送方，记录名单中原号的第一次入队，按分组放行或跳过 |
+| [b2_review.py](b2_review.py) | 核对 HTTP、主库、SEND 与 Broker 位点，逐号分别计算漏首投命中和最终发券，输出分段耗时及恢复探针结果 |
+| [test_b2.py](test_b2.py) 和 [B2ProbeCheck.java](B2ProbeCheck.java) | 离线验证两组的 Spring 装配和委托、600 个目标的到达分布、命中分母、时序及归档反例 |
+
+[WSL 设施验收回执](raw/015-0/pair-01/task.log)包含打包、离线回归和计划展开。以下命令不会启动 VoucherX 服务或中间件。
+
+```bash
+scripts/remote-test/start-job.sh b2-fixture bash -euc '
+    mvn -B -DskipTests package
+    python3 -B -m unittest discover -s eval/015-claim-recovery
+    python3 -B eval/015-claim-recovery/b2.py plan
+'
+```
+
+后续获准正式实测时，在已同步、已构建的 WSL 源码副本执行下列入口。两场独立创建中间件，场间静置 60 秒。结束后回收到 `raw/015-4/`。未通过的试次保留原件。
+
+```bash
+scripts/remote-test/start-job.sh b2 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/015-claim-recovery/b2.py run
+# 在 thinkpad-server 回收后复核
+python3 -B eval/015-claim-recovery/b2.py review --out eval/015-claim-recovery/raw/015-4/report
+```
+
+每场的 `windows.jsonl` 记录到期前读到的申请、用户、活动、券数、主库时刻及初始到期时间，独立 GET 回执存入 `target-get.jsonl`。用应用的跳过事件、全量出站 SEND 和带来源的八队列连续历史证实首投缺失，再核对补发调度、首次存储和发券终态。首次 HTTP 异常和后续没有发券的已命中原号继续计入漏投分母。逐号结果存入 `target-results.json`，`pair.json` 分列计量、正确性与完整时延门槛。

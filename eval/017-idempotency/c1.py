@@ -177,42 +177,56 @@ def measure(app, rows, activities, seconds):
                 gc.enable()
             write_json(work / "proxy.json", proxy.receipts)
             write_json(work / "followups.json", [task.result() for task in futures])
-    b1.finish_measurement(app, activity, replies, samples, load, topic=TOPIC, group=GROUP)
+    finish(app, activity, targets, replies, samples, load, TOPIC, GROUP)
+
+
+def finish(app, activity, targets, replies, samples, load, topic, group):
+    b1.finish_measurement(app, activity, replies, samples, load, topic=topic, group=group)
     with ThreadPoolExecutor(8) as readers:
         finished = list(readers.map(lambda row: row | call(app, "/api/claims/" + row["request_id"], row["user"]),
                                     targets.values()))
     write_json(work / "target-final.json", finished)
 
 
+def instrument(jar, artifact, build, *additional_classes):
+    grant = b2.compile_probe(jar, build, HERE / "C1GrantProbe.java")
+    shutil.copyfile(jar, artifact)
+    with ZipFile(artifact, "a") as bundle:
+        for compiled in (grant, *additional_classes):
+            for path in sorted(compiled.parent.glob(f"{compiled.stem}*.class")):
+                bundle.write(path, "BOOT-INF/classes/" + path.relative_to(build).as_posix())
+
+
+def run_trial(out, jar, artifact, name, measure, **plan_fields):
+    topic, _ = run.round_route(name)
+    args, trial = b2.settings(out, artifact, name)
+    out.mkdir(parents=True, exist_ok=False)
+    targets = target_rows(trial.options.workload.rows)
+    (out / "targets.txt").write_text("".join(rid + "\n" for rid in targets))
+    (out / "releases").mkdir()
+    plan = b2.plan(trial)
+    del plan["arms"]
+    write_json(out / "expanded-plan.json", plan | {"commit": run.command("git", "rev-parse", "HEAD").stdout.strip(),
+               "jar": digest(artifact), "source_jar": digest(jar), "target_hold_ms": 2500} | plan_fields)
+    run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "发生器")
+    with b1.Services(out, args.redis, args.cpu) as db, b1.transport(db, topic):
+        masks = db.observe_cpus()
+        write_json(out / "cpus.json", masks)
+        for role, mask in masks.items():
+            for value in mask.values():
+                run.require_cpu_mask(run.parse_cpu_list(value, role), args.cpu.service, role)
+        with patch.object(run, "Application", Application), patch.object(run, "sample_admission", b1.sample):
+            run.run_round(db, trial, measure=measure)
+        broker_archive(db, jar, out / name, topic=topic)
+
+
 def execute(out, jar):
     from c1_review import review
     with tempfile.TemporaryDirectory(prefix="vx-c1-") as scratch:
         build = Path(scratch)
-        compiled = b2.compile_probe(jar, build, HERE / "C1GrantProbe.java")
         artifact = build / "c1.jar"
-        shutil.copyfile(jar, artifact)
-        with ZipFile(artifact, "a") as bundle:
-            for path in compiled.parent.glob("C1GrantProbe*.class"):
-                bundle.write(path, "BOOT-INF/classes/" + str(path.relative_to(build)))
-        args, trial = b2.settings(out, artifact, NAME)
-        out.mkdir(parents=True, exist_ok=False)
-        targets = target_rows(trial.options.workload.rows)
-        (out / "targets.txt").write_text("".join(rid + "\n" for rid in targets))
-        (out / "releases").mkdir()
-        plan = b2.plan(trial)
-        del plan["arms"]
-        write_json(out / "expanded-plan.json", plan | {"commit": run.command("git", "rev-parse", "HEAD").stdout.strip(),
-                   "jar": digest(artifact), "source_jar": digest(jar), "target_hold_ms": 2500})
-        run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "发生器")
-        with b1.Services(out, args.redis, args.cpu) as db, b1.transport(db, TOPIC):
-            masks = db.observe_cpus()
-            write_json(out / "cpus.json", masks)
-            for role, mask in masks.items():
-                for value in mask.values():
-                    run.require_cpu_mask(run.parse_cpu_list(value, role), args.cpu.service, role)
-            with patch.object(run, "Application", Application), patch.object(run, "sample_admission", b1.sample):
-                run.run_round(db, trial, measure=measure)
-            broker_archive(db, jar, out / NAME, topic=TOPIC)
+        instrument(jar, artifact, build)
+        run_trial(out, jar, artifact, NAME, measure)
     return review(out, save=True)["passed"]
 
 

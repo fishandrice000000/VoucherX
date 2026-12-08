@@ -1,6 +1,6 @@
 # 017 极端时序下的幂等与恢复
 
-本系列验证预占或受理回执丢失后，原申请和对应名额的最终去向。
+本系列验证回执丢失、同号重提等时序下，原申请、库存和用户券的一致性。
 
 | 归档编号 | 场景 | 已有结果 | 原始回执 |
 | --- | --- | --- | --- |
@@ -23,6 +23,19 @@
 | [test_c1.py](test_c1.py) | 校验本地连接断开和窗口命中分母 |
 
 同步并在 WSL 持锁构建后，先执行 `python3 -B eval/017-idempotency/test_c1.py` 和 `python3 -B eval/017-idempotency/c1.py plan`。实际评测用 `scripts/remote-test/start-job.sh c1 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/c1.py run`。回收后用 `python3 -B eval/017-idempotency/c1.py review --out <归档目录>/report` 离线复算。
+
+## C2 待发申请的八路同号重提
+
+沿用 C1 的混合负载和发券取证。600 个目标各收到首次 `202 PENDING` 后查主库，再让 8 次普通 POST 在服务端入口汇合。探针记录业务入口收到与完成处理的单调时间，回执收齐后放行发券。逐号复算实际重叠区间、一次成功扣桶、来源券和原号查回。
+
+| 文件 | 用途 |
+| --- | --- |
+| [c2.py](c2.py) | 并发发流、合成实验制品和回收端到端证据 |
+| [C2RetryProbe.java](C2RetryProbe.java) | 在业务逻辑之前汇合 8 次同号重提并采集处理区间 |
+| [c2_review.py](c2_review.py) | 根据服务端区间和逐笔回执复算实际命中 |
+| [test_c2.py](test_c2.py) | 核验重叠区间及重试错误的判定 |
+
+同步并在 WSL 持锁构建后，用 `python3 -B eval/017-idempotency/test_c2.py` 检查设施，用 `python3 -B eval/017-idempotency/c2.py plan` 展开计划。实际评测用 `scripts/remote-test/start-job.sh c2 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/c2.py run`。回收后用 `python3 -B eval/017-idempotency/c2.py review --out <归档目录>/report` 离线复算。
 
 ## A1 原号核实
 

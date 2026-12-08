@@ -55,14 +55,23 @@ def target_result(row, first, proxy, follow, final, stored, logs, messages):
 
 
 def review(base, *, save=False):
-    work = base / "c1"
+    proxy = read(base / "c1/proxy.json")
+
+    def inspect(row, first, follow, final, stored, logs, messages):
+        return target_result(row, first, proxy.get(row["request_id"], {}), follow, final, stored, logs, messages)
+
+    fields = ("sent", "cut", "disconnected", "pending", "lookup_sent", "retry_sent", "hit", "passed")
+    return review_trial(base, "c1", inspect, fields, save=save, observed_ids=proxy.keys())
+
+
+def review_trial(base, name, inspect, fields, *, save=False, observed_ids=()):
+    work = base / name
     plan, rows, db, fixture = (read(work / name) for name in
                               ("plan.json", "responses.json", "database.json", "fixtures.json"))
     activity = fixture["activity"]
     targets = target_rows(plan["rows"])
     manifest = (base / "targets.txt").read_text().splitlines()
     replies = {key(r): r for r in rows}
-    proxy = read(work / "proxy.json")
     followups, finals = (read(work / name) for name in ("followups.json", "target-final.json"))
     follow = {r["request_id"]: r for r in followups}
     final = {r["request_id"]: r for r in finals}
@@ -70,7 +79,7 @@ def review(base, *, save=False):
     planned = {key(r): r for r in plan["rows"]}
     if len(targets) != 600 or list(targets) != manifest or len(replies) != len(rows) or replies.keys() != planned.keys():
         invalid.append("manifest_or_plan")
-    if (Counter(r["request_id"] for r in finals) != Counter(targets.keys()) or proxy.keys() - targets.keys()
+    if (Counter(r["request_id"] for r in finals) != Counter(targets.keys()) or set(observed_ids) - targets.keys()
             or Counter(r["request_id"] for r in followups) != Counter(k for k in targets if replies.get(k, {}).get("sent"))
             or any(any(r.get(k) != v for k, v in planned[key(r)].items()) for r in rows if key(r) in planned)):
         invalid.append("identity_or_trace_coverage")
@@ -93,11 +102,10 @@ def review(base, *, save=False):
         invalid.append(f"broker_history: {exc}")
         messages = {}
 
-    details = {rid: target_result(row, replies.get(rid, {}), proxy.get(rid, {}), follow.get(rid, {}),
-                                 final.get(rid, {}), db["claims"].get(rid, {}), by_id[rid], messages.get(rid, []))
+    details = {rid: inspect(row, replies.get(rid, {}), follow.get(rid, {}), final.get(rid, {}),
+                            db["claims"].get(rid, {}), by_id[rid], messages.get(rid, []))
                for rid, row in targets.items()}
-    counts = {field: sum(r[field] for r in details.values())
-              for field in ("sent", "cut", "disconnected", "pending", "lookup_sent", "retry_sent", "hit", "passed")}
+    counts = {field: sum(r[field] for r in details.values()) for field in fields}
     if counts["hit"] != len(targets):
         invalid.append("target_window_coverage")
     if any(r["errors"] for r in details.values() if r["hit"]):

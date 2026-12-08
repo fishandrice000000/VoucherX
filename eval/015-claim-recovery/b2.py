@@ -67,19 +67,20 @@ def plan(trial):
                 defaults=DEFAULTS, logical_sha256=trial.options.workload.logical_sha256)
 
 
-def compile_probe(jar, build, source=HERE / "B2FirstSendProbe.java"):
+def compile_probe(jar, build, source=HERE / "B2FirstSendProbe.java", *, package=PACKAGE, dependencies=()):
     """直接从将要运行的 JAR 取接口和编译依赖，探针不进入应用构建。"""
+    class_roots = tuple("BOOT-INF/classes/" + name for name in (package, *dependencies))
     with ZipFile(jar) as bundle:
         for entry in bundle.namelist():
             if entry.startswith("BOOT-INF/lib/") and entry.endswith(".jar"):
                 (build / Path(entry).name).write_bytes(bundle.read(entry))
-            elif entry.startswith("BOOT-INF/classes/" + PACKAGE) and entry.endswith(".class"):
+            elif entry.startswith(class_roots) and entry.endswith(".class"):
                 dest = build / entry.removeprefix("BOOT-INF/classes/")
                 dest.parent.mkdir(exist_ok=True, parents=True)
                 dest.write_bytes(bundle.read(entry))
     subprocess.run(["javac", "-proc:none", "-cp", f"{build}:{build}/*", "-d", str(build),
                     str(source)], check=True)
-    return build / PACKAGE / (source.stem + ".class")
+    return build / package / (source.stem + ".class")
 
 
 def instrument(jar, destination, build):

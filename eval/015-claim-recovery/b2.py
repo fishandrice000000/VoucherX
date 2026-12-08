@@ -154,12 +154,12 @@ def measure(app, rows, activities, seconds):
 
 def execute(out, jar):
     from b2_review import pair
-    out.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as tmp:
         build = Path(tmp)
         artifact = build / "b2.jar"
         instrument(jar, artifact, build)
         args, trial = settings(out, artifact)
+        out.mkdir(parents=True, exist_ok=False)
         targets = target_rows(trial.options.workload.rows)
         write_json(out / "plan.json", {**plan(trial), "commit": run.command("git", "rev-parse", "HEAD").stdout.strip(),
                                        "source_jar": digest(jar), "jar": digest(artifact)})

@@ -9,6 +9,8 @@ set +a
 export SPRING_DATASOURCE_URL="jdbc:mysql://127.0.0.1:${BETHERE_MYSQL_PORT:-13316}/${BETHERE_DB_NAME:-bethere}"
 export SPRING_DATASOURCE_USERNAME="${BETHERE_DB_USER:-bethere}"
 export SPRING_DATASOURCE_PASSWORD="${BETHERE_DB_PASSWORD:?}"
+export BETHERE_REDIS_URI="redis://127.0.0.1:${BETHERE_REDIS_PORT:-16389}"
+export BETHERE_MQ_NAMESERVER="127.0.0.1:${BETHERE_ROCKETMQ_NAMESRV_PORT:-19876}"
 exec java -jar "$root/target/bethere-0.1.0-SNAPSHOT.jar" \
     --spring.profiles.active=dev --server.port="${BETHERE_PLATFORM_PORT:-18089}" \
     --spring.config.additional-location="optional:file:$state/application.properties" "$@"

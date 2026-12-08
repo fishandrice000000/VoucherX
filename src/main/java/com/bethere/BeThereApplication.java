@@ -1,6 +1,10 @@
 package com.bethere;
 
 import java.time.Clock;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import com.bethere.purchase.PurchaseProcessingProperties;
+import com.bethere.order.lock.LockDeliveryProperties;
+import com.bethere.reservation.RedisPurchaseProperties;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -10,6 +14,8 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 /**
  * 启动 BeThere 单体应用，并为 HTTP 入口提供统一的服务端时钟。
  */
+@EnableConfigurationProperties({ PurchaseProcessingProperties.class, LockDeliveryProperties.class,
+        RedisPurchaseProperties.class })
 @SpringBootApplication
 @EnableScheduling
 public class BeThereApplication {

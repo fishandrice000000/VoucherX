@@ -132,9 +132,14 @@
         </constructor>
     </resultMap>
 
+    <select id="readOrderOwners" resultType="com.bethere.session.TicketSessionMapper$OrderOwner">
+        SELECT id AS orderId, account_id AS accountId, BIN_TO_UUID(purchase_request_id) AS requestId
+        FROM ticket_order WHERE session_id = #{sessionId} AND returned_at IS NULL AND id > #{after}
+        ORDER BY id LIMIT #{limit}
+    </select>
     <select id="readRecoveryStock" resultMap="recoveryStock">
         SELECT COUNT(*) AS buckets, COALESCE(SUM(remaining_quantity), 0) AS available,
-            (SELECT COUNT(*) FROM ticket_order WHERE session_id = #{sessionId}) AS locked
+            (SELECT COUNT(*) FROM ticket_order WHERE session_id = #{sessionId} AND returned_at IS NULL) AS locked
         FROM inventory_bucket WHERE session_id = #{sessionId}
     </select>
 

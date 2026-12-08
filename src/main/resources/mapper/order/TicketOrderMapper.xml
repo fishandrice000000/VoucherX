@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.bethere.order.TicketOrderMapper">
+    <resultMap id="ticket" type="com.bethere.order.TicketOrder">
+        <constructor>
+            <idArg name="id" column="id" javaType="_long"/>
+            <arg name="purchaseRequestId" column="purchase_request_id" javaType="java.util.UUID"
+                 typeHandler="com.bethere.purchase.PurchaseRequestIdTypeHandler"/>
+            <arg name="userId" column="account_id" javaType="_long"/>
+            <arg name="sessionId" column="session_id" javaType="_long"/>
+            <arg name="sourceBucketNo" column="source_bucket_no" javaType="_int"/>
+            <arg name="priceCents" column="price_cents" javaType="_long"/>
+            <arg name="lockedAt" column="locked_at" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+            <arg name="paymentWindowSeconds" column="payment_window_seconds" javaType="java.math.BigDecimal"/>
+            <arg name="paymentDeadline" column="payment_deadline" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+            <arg name="status" column="status" javaType="string"/>
+            <arg name="ticketId" column="ticket_id" javaType="java.lang.Long"/>
+        </constructor>
+    </resultMap>
+
+    <select id="findByPurchaseRequest" resultMap="ticket">
+        SELECT id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents, locked_at, payment_window_seconds, payment_deadline, status, ticket_id
+        FROM ticket_order
+        WHERE purchase_request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
+    </select>
+
+    <select id="findForUser" resultMap="ticket">
+        SELECT id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents, locked_at, payment_window_seconds, payment_deadline, status, ticket_id
+        FROM ticket_order
+        WHERE session_id = #{sessionId} AND account_id = #{userId} AND qualification = 1
+    </select>
+
+    <select id="winnerAtConflict" resultType="java.util.UUID" flushCache="true" useCache="false">
+        SELECT purchase_request_id FROM ticket_order
+        WHERE session_id=#{sessionId} AND account_id=#{accountId} AND qualification=1
+    </select>
+
+    <select id="hasPaymentWindow" resultType="boolean" flushCache="true" useCache="false">
+        SELECT EXISTS(SELECT 1 FROM ticket_session WHERE id = #{sessionId} AND admission_end >=
+            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> + #{window})
+    </select>
+
+    <insert id="insertIfPayable">
+        INSERT INTO ticket_order (id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents,
+                                  locked_at, payment_window_seconds, payment_deadline, status)
+        SELECT #{orderId}, #{source.requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler},
+            #{source.userId}, id, #{bucketNo}, price_cents, <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>,
+            #{window}, <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> + #{window}, 'AWAITING_PAYMENT'
+        FROM ticket_session WHERE id = #{source.sessionId} AND admission_end >=
+            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> + #{window}
+    </insert>
+</mapper>

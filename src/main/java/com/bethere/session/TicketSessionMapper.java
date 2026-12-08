@@ -13,6 +13,25 @@ import org.apache.ibatis.annotations.Param;
 public interface TicketSessionMapper {
 
     /**
+     * 读取换版时仍占账号资格的原单，按订单号稳定分页。
+     * @param sessionId 待重建的场次
+     * @param after 已读最后一个订单号，首批为零
+     * @param limit 单批订单上限
+     * @return 本批账号到建单申请号的绑定
+     */
+    List<OrderOwner> readOrderOwners(@Param("sessionId") long sessionId, @Param("after") long after,
+            @Param("limit") int limit);
+
+    /**
+     * Redis 重建所需的有效订单归属。
+     * @param orderId 翻页游标
+     * @param accountId 购票账号
+     * @param requestId 建单申请号的 UUID 文本
+     */
+    record OrderOwner(long orderId, long accountId, String requestId) {
+    }
+
+    /**
      * 读取场次版本已经持久化的 Redis 实例标识。
      * @param version 目标场次及版本
      * @return 已绑定时为该实例标识

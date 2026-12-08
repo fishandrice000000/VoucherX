@@ -1,0 +1,197 @@
+package com.bethere.purchase;
+
+import java.beans.PropertyEditorSupport;
+import java.time.Instant;
+import java.util.UUID;
+import java.util.concurrent.TimeoutException;
+
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.WebDataBinder;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.InitBinder;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+
+import com.bethere.common.ResultUnavailableException;
+import com.bethere.reservation.PurchaseEntryIndex;
+import com.bethere.http.ApiProblem;
+import com.bethere.http.ApiProblemException;
+
+/** 将可信入口参数交给购票服务，将申请结果写成已约定的 HTTP 答复。 */
+@RestController
+final class PurchaseHttpController implements PurchaseController {
+    /** 负责原号查询与登记编排的提交服务。 */
+    private final PurchaseSubmissionService submissions;
+    /** 按本人从主库读取原申请。 */
+    private final PurchaseQueryService queries;
+
+    /** GET 以可信阴性快速答复，可能存在时再核对本人详情。 */
+    private final PurchaseEntryIndex index;
+    /** GET 独立预留的故障查回预算。 */
+    private final PurchaseEntryReads reads;
+
+    /**
+     * 初始化两个用户入口。
+     * @param submissions 购票提交服务
+     * @param queries 主库查询服务
+     * @param index 全局原号过滤器
+     * @param reads GET 故障回查额度
+     */
+    PurchaseHttpController(PurchaseSubmissionService submissions, PurchaseQueryService queries,
+            PurchaseEntryIndex index,
+            PurchaseEntryReads reads) {
+        this.submissions = submissions;
+        this.queries = queries;
+        this.index = index;
+        this.reads = reads;
+    }
+
+    /**
+     * 严格转换 GET 的原申请号路径文本。
+     * @param binder Spring 当前请求的参数绑定器
+     */
+    @InitBinder
+    void uuidBinding(WebDataBinder binder) {
+        binder.registerCustomEditor(UUID.class, new PropertyEditorSupport() {
+            /**
+             * 将完整 UUIDv4 写入绑定结果。
+             * @param text 路径中传入的原号
+             */
+            @Override
+            public void setAsText(String text) {
+                setValue(PurchaseSubmitRequestDeserializer.parseId(text));
+            }
+        });
+    }
+
+    /**
+     * 根据主库申请或当前预占裁决返回成功状态，也允许返回本人另一在途号。
+     * @param userId 认证层绑定的用户
+     * @param sessionId 用户申领的场次
+     * @param arrivedAt 服务端捕获的入口到达时刻
+     * @param request 原号和本次提交意图
+     * @return 已确认的申请详情
+     * @throws ApiProblemException 请求与场次或者已知业务结果不符
+     */
+    @Override
+    public ResponseEntity<PurchaseDetails> submit(long userId, long sessionId, Instant arrivedAt,
+            SubmitRequest request) {
+        if (sessionId < 1) {
+            throw new ApiProblemException(HttpStatus.BAD_REQUEST, ApiProblem.Code.INVALID_REQUEST);
+        }
+        return switch (submissions.submit(new SubmitPurchaseCommand(userId, sessionId, request.requestId(),
+                arrivedAt, request.verifyExistingReservation()))) {
+            case PurchaseSubmissionResult.Recorded recorded -> ResponseEntity
+                    .status(recorded.purchase().status() == PurchaseStatus.PENDING ? HttpStatus.ACCEPTED
+                            : HttpStatus.OK)
+                    .body(recorded.purchase());
+            case PurchaseSubmissionResult.OtherRequestInProgress other ->
+                throw new InProgress(other.existingRequestId());
+            case PurchaseSubmissionResult.Problem problem -> throw map(problem);
+        };
+    }
+
+    /**
+     * 只查本人并要求客户端不缓存本次主库结果。
+     * @param userId 服务端认证的用户
+     * @param requestId 需要查回的全局申请号
+     * @return 已核实的本人申请详情
+     * @throws ApiProblemException 未查到本人记录或主库无法核实
+     */
+    @Override
+    public ResponseEntity<PurchaseDetails> find(long userId, UUID requestId) {
+        PurchaseEntryReads.Permit fallback = null;
+        try {
+            if (!index.lookup(0, requestId).maybe()) {
+                throw new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.PURCHASE_NOT_FOUND);
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
+        } catch (TimeoutException rebuilding) {
+            throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
+        } catch (ResultUnavailableException unavailable) {
+            fallback = reads.acquire(true);
+            if (fallback == null) {
+                throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
+            }
+        }
+        try (var permit = fallback) {
+            PurchaseDetails purchase = queries.findForUser(userId, requestId).orElseThrow(
+                    () -> new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.PURCHASE_NOT_FOUND));
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(purchase);
+        } catch (ResultUnavailableException failure) {
+            throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
+        }
+    }
+
+    /**
+     * 转换提交拒绝，保证依赖故障、预占未知和业务冲突保持原口径。
+     * @param problem 提交服务的裁决
+     * @return 公开的 HTTP 问题
+     */
+    private static ApiProblemException map(PurchaseSubmissionResult.Problem problem) {
+        HttpStatus status = switch (problem) {
+            case SESSION_NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case BUSY, ENTRY_NOT_READY, UNAVAILABLE, OUTCOME_UNKNOWN -> HttpStatus.SERVICE_UNAVAILABLE;
+            default -> HttpStatus.CONFLICT;
+        };
+        ApiProblem.Code code = problem == PurchaseSubmissionResult.Problem.UNAVAILABLE
+                ? ApiProblem.Code.TEMPORARILY_UNAVAILABLE
+                : ApiProblem.Code.valueOf(problem.name());
+        return new ApiProblemException(status, code);
+    }
+
+    /**
+     * 返回认证、业务拒绝及依赖失败的统一响应。
+     * @param problem 公开错误状态及错误码
+     * @return 适用于提交及查询的错误体
+     */
+    @ExceptionHandler(ApiProblemException.class)
+    ResponseEntity<ApiProblem> replyProblem(ApiProblemException problem) {
+        var response = ResponseEntity.status(problem.status()).cacheControl(CacheControl.noStore());
+        if (problem.status() == HttpStatus.UNAUTHORIZED) {
+            response.header(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
+        }
+        return response.body(new ApiProblem(problem.code(), null));
+    }
+
+    /**
+     * 处理正文或者路径解析错误。
+     * @return HTTP 400 和统一错误体
+     */
+    @ExceptionHandler({ HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class })
+    ResponseEntity<ApiProblem> invalidRequest() {
+        return replyProblem(new ApiProblemException(HttpStatus.BAD_REQUEST, ApiProblem.Code.INVALID_REQUEST));
+    }
+
+    /**
+     * 同账号在途时携带已核实归属的另一申请号。
+     * @param conflict 同一场次另一笔在途事实
+     * @return HTTP 409 及可继续查询的号
+     */
+    @ExceptionHandler(InProgress.class)
+    ResponseEntity<ApiProblem> replyInProgress(InProgress conflict) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(new ApiProblem(ApiProblem.Code.OTHER_REQUEST_IN_PROGRESS, conflict.requestId));
+    }
+
+    /** 只在已证实为本人的另一在途号时构造的 HTTP 答复依据。 */
+    @SuppressWarnings("serial")
+    private static final class InProgress extends RuntimeException {
+        /** 可以告知用户的本人另一号。 */
+        private final UUID requestId;
+
+        /**
+         * 保存经 Redis 验证的本人另一号。
+         * @param requestId 同账号同场次持有预占的其他号
+         */
+        private InProgress(UUID requestId) {
+            this.requestId = requestId;
+        }
+    }
+}

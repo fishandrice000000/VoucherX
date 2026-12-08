@@ -35,3 +35,14 @@ bethere.dev-auth.credentials[0].organizer-id=101
 ## 验证与历史
 
 在 WSL 执行 `mvn -B test` 运行单元测试，`mvn -B verify` 同时运行组件测试。远程执行和回收入口见[远程测试指南](scripts/remote-test/README.md)。券版交接源码保存在 Git 提交 `8213fee`，原场实测见[历史评测索引](eval/README.md)。
+
+## 购票与锁票
+
+先在票务库创建 `audience_account` 并给开发凭据配置 `role=user` 和 `user-id`。平台使用 `bethere.redis.uri` 和 `bethere.mq.nameserver` 连接本部署。创建业务主题后启动 JVM。
+
+```bash
+docker compose --env-file "$state/.env" exec -T rocketmq-broker sh mqadmin updateTopic \
+  -n rocketmq-namesrv:9876 -c BeThere -t BeThere_TicketWork
+```
+
+观众以 Bearer 凭据提交 `POST /api/sessions/{sessionId}/purchase-requests`，正文为 `{"requestId":"<首次发送前保存的 UUIDv4>"}`。收到 202 后按原号调用 `GET /api/purchase-requests/{requestId}`。锁票后可从 `order` 取得原单、来源桶、成交价和绝对付款截止。默认付款窗口为 10 分钟。入口按已受理待锁的积压调速，部署参数 `bethere.admission.mode=fixed` 可切换为固定速率。

@@ -25,6 +25,12 @@ class OrdinaryDatabaseConfig {
      */
     @Bean
     static BeanPostProcessor ordinaryMySqlTimeouts(Environment environment, ObjectProvider<PoolLeaseProbe> probes) {
+        int minimum = environment.getRequiredProperty("spring.datasource.hikari.minimum-idle", Integer.class);
+        int maximum = environment.getRequiredProperty("spring.datasource.hikari.maximum-pool-size", Integer.class);
+        if (minimum < 0 || maximum < 1 || minimum > maximum) {
+            throw new IllegalArgumentException(
+                    "spring.datasource.hikari.minimum-idle 须在 0 与 spring.datasource.hikari.maximum-pool-size 之间且最大连接数为正");
+        }
         int connect = environment.getRequiredProperty("bethere.database.ordinary.connect-timeout-millis",
                 Integer.class);
         int socket = environment.getRequiredProperty("bethere.database.ordinary.socket-timeout-millis", Integer.class);

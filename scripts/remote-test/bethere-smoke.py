@@ -77,6 +77,30 @@ def exercise(tokens):
     print(json.dumps({"stage": "publish", "sessionId": session, "publishRequestNo": fixture["publish"]["publishRequestNo"],
                       "requestId": fixture["requestId"], "replay": status, "buckets": remaining.splitlines()}))
 
+    sql("INSERT INTO audience_account VALUES(902,'BeThere smoke') ON DUPLICATE KEY UPDATE id=id")
+    request = fixture["requestId"]
+    for _ in range(120):
+        status, accepted = api("POST", f"/api/sessions/{session}/purchase-requests", tokens[1],
+                               {"requestId": request})
+        if status in (200, 202):
+            break
+        if status != 503:
+            raise AssertionError((status, accepted))
+        time.sleep(.25)
+    assert status in (200, 202), (status, accepted)
+    assert sql(f"SELECT COUNT(*) FROM purchase_request WHERE request_id=UUID_TO_BIN('{request}')") == "1"
+    for _ in range(120):
+        result_code, result = api("GET", f"/api/purchase-requests/{request}", tokens[1])
+        if result_code == 200 and result.get("order"):
+            break
+        time.sleep(.25)
+    order = result["order"]
+    assert order["priceCents"] == 18000 and order["purchaseRequestId"] == request
+    assert fixture.get("orderId", order["id"]) == order["id"]
+    fixture["orderId"] = order["id"]
+    FIXTURE.write_text(json.dumps(fixture))
+    print(json.dumps({"stage": "lock", "submissionStatus": status, "requestId": request, "order": order}))
+
 
 def main():
     tokens = [secrets.token_hex(24), secrets.token_hex(24)]
@@ -85,7 +109,7 @@ def main():
         prefix = f"--bethere.dev-auth.credentials[{i}]."
         auth.extend([prefix + "token=" + tokens[i], prefix + "role=" + role, prefix + field + "=" + str(ident)])
     with (RESULT / "platform.log").open("w") as log:
-        process = subprocess.Popen([str(ROOT / "scripts/remote-test/run-bethere.sh"), *auth], stdout=log, stderr=log)
+        process = subprocess.Popen([str(ROOT / "scripts/remote-test/run-bethere.sh"), "--bethere.order.payment-window=2h", *auth], stdout=log, stderr=log)
         try:
             wait_platform(process)
             exercise(tokens)

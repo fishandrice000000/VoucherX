@@ -8,7 +8,7 @@ import java.util.List;
 public interface BucketPlan {
 
     /**
-     * 计算一个桶的发布初值。先均分总量，再从零号桶起依次给前几个桶各分一张余券。
+     * 计算一个桶的发布初值。先均分总量，再从零号桶起依次给前几个桶各分一张余票。
      *
      * @param totalQuantity 场次总发行量，至少一张
      * @param bucketCount 从一到总发行量的桶数

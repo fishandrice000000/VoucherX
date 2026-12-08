@@ -10,6 +10,19 @@ import java.util.UUID;
  */
 public record ApiProblem(Code code, UUID existingRequestId) {
 
+    /** Redis 名额为零或锁票时无库存时，给观众的统一提示。 */
+    public static final String TEMPORARILY_SOLD_OUT = "暂时没有余票";
+
+    /**
+     * 入口暂时没有可抢名额时说明库存仍可能重新放出。
+     * @return 无余票提示，其他状态为空
+     */
+    @com.fasterxml.jackson.annotation.JsonProperty
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public String message() {
+        return code == Code.NO_QUOTA_AVAILABLE ? TEMPORARILY_SOLD_OUT : null;
+    }
+
     /**
      * 对调用方公开的业务码。错误体只给出调用方处理本次操作所需的信息。
      */
@@ -35,7 +48,7 @@ public record ApiProblem(Code code, UUID existingRequestId) {
         INVALID_CONFIGURATION,
 
         /**
-         * 409。原号与本次场次、主办方发布配置或验票券不匹配，或购票申请号归属冲突。
+         * 409。原号与本次场次、主办方发布配置或电子票不匹配，或购票申请号归属冲突。
          */
         REQUEST_CONFLICT,
 
@@ -55,9 +68,9 @@ public record ApiProblem(Code code, UUID existingRequestId) {
         OTHER_REQUEST_IN_PROGRESS,
 
         /**
-         * 409。本用户已领过该场次的券。
+         * 409。本用户已持有该场次的订单。
          */
-        ALREADY_PURCHASEED,
+        ALREADY_ORDERED,
 
         /**
          * 409。本次入口到达时刻不在售票窗口内。
@@ -85,22 +98,22 @@ public record ApiProblem(Code code, UUID existingRequestId) {
         PURCHASE_NOT_FOUND,
 
         /**
-         * 404。券无效或不适用于本主办方，二者答复相同。
+         * 404。票无效或不适用于本主办方，二者答复相同。
          */
         INVALID_TICKET,
 
         /**
-         * 409。券已被另一笔请求验票。
+         * 409。电子票已被另一笔请求验票。
          */
         ALREADY_CHECKED_IN,
 
         /**
-         * 409。本次调用到达时券尚未开始使用。
+         * 409。本次调用到达时尚未开始入场。
          */
         NOT_YET_VALID,
 
         /**
-         * 409。本次调用到达时券已过使用截止。
+         * 409。本次调用到达时已过入场截止。
          */
         EXPIRED,
 

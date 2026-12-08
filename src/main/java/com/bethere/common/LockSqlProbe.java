@@ -23,7 +23,7 @@ final class LockSqlProbe {
     }
 
     /**
-     * 在准备阶段识别两次点查，在写入阶段识别插券和申请成功更新。
+     * 在准备阶段识别两次点查，在写入阶段识别建单和申请成功更新。
      * @param statement 原预编译语句
      * @param sql MyBatis 交给驱动的 SQL
      * @param preparation 当前连接是否用于锁票准备

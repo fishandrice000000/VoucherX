@@ -22,6 +22,8 @@ from d3_parallel import run_parallel, sleep_until, stub, summary
 
 PARALLEL_CPUS = "8,12,14,16"
 STUB_CPU = 18
+BUDGET = {"voucherx.claim.lookup.post-per-second": 200, "voucherx.claim.lookup.get-per-second": 200,
+          "voucherx.claim.lookup.concurrency": 8}
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ class Load:
     post: int
     seconds: int = 180
     parallel: bool = False
+    bounded: bool = False
 
     @property
     def get(self):
@@ -48,6 +51,8 @@ def settings(out, jar, load):
     doc["app"].update({"voucherx.claim.delivery.scan-delay": "500ms", "voucherx.claim.delivery.retry-batch": 64})
     if load.parallel:
         doc["environment"]["cpu"]["driver_cpus"] = PARALLEL_CPUS
+    if load.bounded:
+        doc["app"].update(BUDGET)
     args = d1.configure({"config": d1.TEMPLATE, "out": out, "jar": jar}, d1.ROOT, document_override=doc)
     opts = args.rounds["d3"].options
     opts.workload = replace(opts.workload, claim_users=opts.workload.claim_users + load.get * load.seconds + 1)
@@ -256,14 +261,15 @@ def execute(out, load):
     jar = out.parent / "d3.jar"
     if out.exists() or jar.exists():
         raise ValueError("D3 需要独占的新输出目录")
-    manifest = build(jar)
+    manifest = build(jar, bounded=load.bounded)
     args = settings(out, jar, load)
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "build.json", manifest)
     trial = args.rounds["d3"]
     write_json(out / "settings.json", dict(duration=load.seconds, post=load.post, get=load.get, redeem=load.redeem,
-               parallel=load.parallel, app=trial.options.effective_app,
-               instrumentation="ClaimEntryReads.acquire unconditionally permits"))
+               parallel=load.parallel, bounded=load.bounded, app=trial.options.effective_app,
+               instrumentation=("observe original ClaimEntryReads.Budget.acquire" if load.bounded
+                                else "ClaimEntryReads.acquire unconditionally permits")))
     run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "driver")
     if load.parallel:
         verify_driver(out, args, trial, load)
@@ -287,9 +293,10 @@ if __name__ == "__main__":
     parser.add_argument("--post-rate", type=int, default=500, help="全新 POST/s，GET 为其 5%%，核销为其 2%%")
     parser.add_argument("--seconds", type=int, default=180, help="正式段秒数")
     parser.add_argument("--parallel", action="store_true", help="多进程发流，先用本地 HTTP 服务校验供量")
+    parser.add_argument("--bounded", action="store_true", help="使用真实故障回查预算，POST/GET 各 200/s、各最多 8 笔在查")
     cli = parser.parse_args()
     if cli.post_rate <= 0 or cli.post_rate % 100:
         parser.error("--post-rate 需为 100 的正整数倍，使三路请求速率均为整数")
     if cli.seconds <= 0:
         parser.error("--seconds 必须大于零")
-    sys.exit(execute(cli.out.resolve(), Load(cli.post_rate, cli.seconds, cli.parallel)))
+    sys.exit(execute(cli.out.resolve(), Load(cli.post_rate, cli.seconds, cli.parallel, cli.bounded)))

@@ -1,4 +1,4 @@
-"""从当前应用源码构建 D3 临时制品，只旁路故障回查许可并观察实际 SQL。"""
+"""从当前应用源码构建 D3 临时制品，观察真实预算或旁路模式的故障回查。"""
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from d1_build import HERE, digest, replace_once
 
 
-def build(out):
+def build(out, bounded=False):
     root = HERE.parents[1]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     with TemporaryDirectory() as temp:
@@ -42,13 +42,20 @@ def build(out):
      */
     private ResponseEntity<ClaimDetails> observedFind(long userId, UUID requestId) {
         ClaimEntryReads.Permit fallback = null;""")
-        replace_once(java / "claim/ClaimEntryReads.java", "return (queryOnly ? get : post).acquire();",
-                     'D1ReadProbe.mark(queryOnly ? "fallback_get" : "fallback_post");\n        return () -> {};')
+        budget = java / "claim/ClaimEntryReads.java"
+        acquire = "return (queryOnly ? get : post).acquire();"
+        actual = acquire if bounded else "return () -> {};"
+        replace_once(budget, acquire, 'D1ReadProbe.mark(queryOnly ? "fallback_get" : "fallback_post");\n        ' + actual)
+        if bounded:
+            reject = "if (tokens < 1 || running >= parallel) {"
+            replace_once(budget, reject, reject + '\n                D1ReadProbe.mark(tokens < 1'
+                         ' ? (running >= parallel ? "deny_both" : "deny_rate") : "deny_parallel");')
+            replace_once(budget, "running++;", 'running++;\n            D1ReadProbe.mark("inflight_" + running);')
         index = java / "reservation/ClaimEntryIndex.java"
         for anchor, event in [('throw new ResultUnavailableException(new IllegalStateException("过滤器查询熔断"));',
                                "short_circuit"), ("permit.complete(false);", "redis_failure")]:
             replace_once(index, anchor, f'com.voucherx.claim.D1ReadProbe.mark("{event}");\n                {anchor}')
         subprocess.run(["mvn", "-B", "-Dmaven.test.skip=true", "package"], cwd=stage, check=True)
         shutil.copyfile(stage / "target/voucherx-0.1.0-SNAPSHOT.jar", out)
-        return dict(commit=commit, application_source_sha256=digest(archive), jar_sha256=digest(out),
+        return dict(commit=commit, bounded=bounded, application_source_sha256=digest(archive), jar_sha256=digest(out),
                     instrumentation_sha256=digest(Path(__file__)), read_probe_sha256=digest(HERE / probe.name))

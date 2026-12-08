@@ -31,8 +31,23 @@ def channels(replies, seconds):
     return counts
 
 
-def traces(work, replies, window):
-    keys = {r["request_id"]: r["kind"] for r in replies if r["sent"] and r["kind"] in ("claim", "get")}
+def bounded_decision_matches(reply, events, max_inflight):
+    denied = events["deny_rate"] + events["deny_parallel"] + events["deny_both"]
+    grants = [int(k.removeprefix("inflight_")) for k in events.elements() if k.startswith("inflight_")]
+    if events["activity_sql"]:
+        return False
+    if denied:
+        return (denied == 1 and not grants and not events["request_sql"] and not events["coupon_sql"]
+                and reply["status"] == 503 and reply_code(reply) == "TEMPORARILY_UNAVAILABLE")
+    if len(grants) != 1 or not 1 <= grants[0] <= max_inflight or events["request_sql"] != 1:
+        return False
+    if reply["kind"] == "get":
+        return events["coupon_sql"] == 1 and reply["status"] == 200
+    return events["coupon_sql"] == 0 and reply["status"] == 503 and reply_code(reply) == "BUSY"
+
+
+def traces(work, replies, window, bounded_concurrency=None):
+    keys = {r["request_id"]: r for r in replies if r["sent"] and r["kind"] in ("claim", "get")}
     start = int(datetime.fromisoformat(window["window_start_at"]).timestamp() * 1000)
     seen = set()
     counts = {kind: Counter() for kind in ("claim", "get")}
@@ -42,12 +57,16 @@ def traces(work, replies, window):
             key, *entries = line.rstrip().split(",")
             if key not in keys or int(entries[0].split("@")[1]) < start:
                 continue
-            kind = keys[key]
+            reply = keys[key]
+            kind = reply["kind"]
             events = Counter(e.partition("@")[0] for e in entries)
             counts[kind].update(events)
             branch = "fallback_get" if kind == "get" else "fallback_post"
-            if (key in seen or events[branch] != 1 or events["request_sql"] != 1
-                    or events["coupon_sql"] != int(kind == "get")
+            if bounded_concurrency is None:
+                matched = events["request_sql"] == 1 and events["coupon_sql"] == int(kind == "get")
+            else:
+                matched = bounded_decision_matches(reply, events, bounded_concurrency)
+            if (key in seen or events[branch] != 1 or not matched
                     or events["redis_failure"] + events["short_circuit"] != 1):
                 mismatches.append(key)
             seen.add(key)
@@ -65,7 +84,8 @@ def review(out):
     before, after, final = (data(n + "-db") for n in ("before", "after", "final"))
     fault, window, probe = data("fault"), data("window"), data("recovery")
     counts = channels(replies, cfg["duration"])
-    trace = traces(work, replies, window)
+    bounded = cfg.get("bounded", False)
+    trace = traces(work, replies, window, cfg["app"]["voucherx.claim.lookup.concurrency"] if bounded else None)
     invalid, violations = [], {}
     for kind, rate in (("claim", "post"), ("get", "get"), ("redeem", "redeem")):
         c = counts[kind]
@@ -81,6 +101,8 @@ def review(out):
         invalid.append("redis_fault_window")
     if trace["missing"] or trace["mismatch"]:
         invalid.append("read_evidence_incomplete")
+    if bounded and not read(out / "build.json").get("bounded"):
+        invalid.append("bounded_artifact_unverified")
     successful = []
     for r in replies:
         if r["kind"] == "claim":
@@ -138,6 +160,10 @@ def review(out):
     query_slo = (gets["sent"] > 0 and gets["success"] >= .99 * gets["sent"]
                  and gets["success_p99_ms"] is not None and gets["success_p99_ms"] <= 150)
     new_rejected = counts["claim"]["statuses"] == {"503 BUSY": counts["claim"]["planned"]}
+    if bounded:
+        statuses = counts["claim"]["statuses"]
+        new_rejected = (statuses.get("503 BUSY", 0) + statuses.get("503 TEMPORARILY_UNAVAILABLE", 0)
+                        == counts["claim"]["planned"])
     redemptions_available = counts["redeem"]["success"] == counts["redeem"]["planned"]
     passed = (not invalid and not violations and query_slo and recovery and new_rejected and redemptions_available
               and drain["mysql"] and drain["mq"] and not drain["redis"])

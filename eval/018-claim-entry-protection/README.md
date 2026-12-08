@@ -41,7 +41,7 @@ SQL 计数和恢复步骤见 [HTTP 组件用例](../../src/test/java/com/voucher
 
 发生器沿用 100ms 迟发预算，漏发、两场逻辑计划不同、入口计量缺失或校准未覆盖两类点查，均保留原件并标记无效。成功受理逐号核对 MySQL 的成功申请、同账号同活动来源券和库存净扣减。对未知回执执行原号 GET，停压后核对 MySQL 待发、Redis 在途和 MQ 位点。恢复探针用另一合格账号从本场活动剩余库存领券，核销并按商家原号查回。首场业务违规或无效时保留现场回执并停止配对。两场业务与计量均通过后才计算配对差值。
 
-WSL 持锁完成两版构建、真实 MyBatis 处理器与 JDBC 替身检查、6 项合成数据验收。两版各展开 6,750 笔预热和 120,000 笔正式请求，计划摘要均为 `d072dcfe5d72bc11d62a15f5192038778f4ad8e0c435745eb900e5ef3aef916e`。018-0 归档设施回执，018-8 记录正式配对。[构建日志](raw/018-0/pair-01/task.log) · [最终设施检查](raw/018-0/pair-02/task.log) · [两版制品摘要](raw/018-0/pair-02/build.json)
+WSL 持锁完成两版构建、真实 MyBatis 处理器与 JDBC 替身检查、6 项合成数据验收。两版各展开 6,750 笔预热和 120,000 笔正式请求，计划摘要均为 `d072dcfe5d72bc11d62a15f5192038778f4ad8e0c435745eb900e5ef3aef916e`。018-0 归档设施回执，018-8 收录四对有效试次，两种执行顺序各两对。[构建日志](raw/018-0/pair-01/task.log) · [最终设施检查](raw/018-0/pair-02/task.log) · [两版制品摘要](raw/018-0/pair-02/build.json)
 
 ### 使用
 
@@ -65,5 +65,7 @@ scripts/remote-test/start-job.sh d1-pair scripts/remote-test/with-clock-sync-pau
   python3 -B eval/018-claim-entry-protection/d1.py pair "$HOME/voucherx-runner/state/d1/build-v1" "$VOUCHERX_RESULT_DIR/report"
 '
 ```
+
+正式入口可传 `--first current` 先测新版，默认先测旧版。实际顺序记录在 `report/order.json`。
 
 如果旧版已通过业务与计量验收且新版尚未启动，可对同一构建目录使用 `pair ... --resume <原试次的 report 目录>`。接跑前复算旧版回执和计划摘要，并核对制品。

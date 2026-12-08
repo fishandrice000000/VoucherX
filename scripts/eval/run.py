@@ -618,7 +618,7 @@ def observe_admission(app, stop, observations, starting):
         stop.wait(max(0, interval - (time.monotonic() - starting - sample["at_s"])))
 
 
-def run_load(options, app, rows, seconds, during=None):
+def run_load(options, app, rows, seconds, during=None, *, worker=None):
     stop = threading.Event()
     readings = []
     monotonic_anchor, utc_anchor = time.monotonic(), datetime.now(timezone.utc)
@@ -629,7 +629,7 @@ def run_load(options, app, rows, seconds, during=None):
     if during:
         during(starting)
     with ThreadPoolExecutor(options.concurrency) as pool:
-        futures, omissions = dispatch_rows(pool, options, app, rows, starting)
+        futures, omissions = dispatch_rows(pool, options, app, rows, starting, worker=worker)
         stop.wait(max(0, starting + seconds - time.monotonic()))
         measured = {"java_cpu": cpu_seconds(app.process.pid), "mysql_cpu": cpu_seconds(app.services.mysql_pid),
                     "window_start_at": iso(utc_start, timespec="microseconds"),

@@ -1,6 +1,6 @@
 # 017 极端时序下的幂等与恢复
 
-本系列验证 Redis 已预占、MySQL 尚未受理时，原申请和对应名额的最终去向。
+本系列验证预占或受理回执丢失后，原申请和对应名额的最终去向。
 
 | 归档编号 | 场景 | 已有结果 | 原始回执 |
 | --- | --- | --- | --- |
@@ -9,6 +9,19 @@
 | [017-2](017-2.md) | 历史 A2，用户离场后后台自然巡检 | 首场通过。600/600 个目标原号关闭并各归还一个名额，另一次末张转领和核销通过 | [单场验收回执](raw/017-2/pair-01/report/review.json) |
 | [017-3](017-3.md) | 新版 A2 定向验收 | WSL 定向测试与真实两张券联调 | [两张券的故障窗口](raw/017-3/pair-04/two-coupon-check/a2/windows.jsonl) |
 | [017-4](017-4.md) | 新版 A2 正式验收 | 前两轮各少发一笔，第三轮通过。故障组 600/600 个目标原号由巡检补受理并各发一张券，末张归原持有人，独立活动领券与核销通过 | [有效单场回执](raw/017-4/pair-03/report/review.json) |
+
+## C1 受理回执丢失后同号重提
+
+单场预热 90 秒，正式段 120 秒。每秒 175 笔抢券中固定选择 5 个目标原号，背景核销每秒 10 笔。目标首次 POST 由本地代理取得完整的上游 `202 PENDING`，随后关闭连接。客户端独立读取 MySQL 待发状态，再 GET 原号、普通 POST 原号。测试制品只在目标进入发券事务前等待，每笔最多 2.5 秒。客户端完成重提后放行，MQ 首投照常执行。待发和 MQ 积压排空后，独立账号用可用库存领券，实际核销并按原号查回。
+
+| 文件 | 用途 |
+| --- | --- |
+| [c1.py](c1.py) | 制作临时 JAR、截断首次 HTTP 回执、采集主库窗口并执行单场 |
+| [C1GrantProbe.java](C1GrantProbe.java) | 控制目标进入发券事务的时机，记录真实提交的扣桶 |
+| [c1_review.py](c1_review.py) | 从原件复算计划、实发、截断、命中和业务结果 |
+| [test_c1.py](test_c1.py) | 校验本地连接断开和窗口命中分母 |
+
+同步并在 WSL 持锁构建后，先执行 `python3 -B eval/017-idempotency/test_c1.py` 和 `python3 -B eval/017-idempotency/c1.py plan`。实际评测用 `scripts/remote-test/start-job.sh c1 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/c1.py run`。回收后用 `python3 -B eval/017-idempotency/c1.py review --out <归档目录>/report` 离线复算。
 
 ## A1 原号核实
 

@@ -185,7 +185,7 @@ def finish(app, activity, targets, replies, samples, load, topic, group):
     with ThreadPoolExecutor(8) as readers:
         finished = list(readers.map(lambda row: row | call(app, "/api/claims/" + row["request_id"], row["user"]),
                                     targets.values()))
-    write_json(work / "target-final.json", finished)
+    write_json(app.work / "target-final.json", finished)
 
 
 def instrument(jar, artifact, build, *additional_classes):

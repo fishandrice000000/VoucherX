@@ -1,9 +1,14 @@
 """验证服务端并发证明与业务结果的复算口径。"""
 from collections import defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from c2 import RETRIES
+from c2 import RETRIES, c1
 from c2_review import inspect
+from a1_review import read
 
 RID = "00000000-0000-4000-8000-000000000001"
 ROW = dict(kind="claim", user=1, activity=1, request_id=RID)
@@ -32,6 +37,13 @@ def run_inspection(*, serial=False, bad_receipt=False):
 
 
 class C2Tests(unittest.TestCase):
+    def test_finish_archives_the_target_readback(self):
+        with TemporaryDirectory() as tmp:
+            app = SimpleNamespace(work=Path(tmp))
+            with patch.object(c1.b1, "finish_measurement"), patch.object(c1, "call", return_value=FINAL):
+                c1.finish(app, 1, {RID: ROW}, [], [], {}, "topic", "group")
+            self.assertEqual(read(app.work / "target-final.json"), [ROW | FINAL])
+
     def test_all_eight_overlapping_intervals_pass(self):
         result = run_inspection()
         self.assertTrue(result["hit"])

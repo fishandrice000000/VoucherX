@@ -1,6 +1,7 @@
 """D3 单场整库失联摸底，构建临时制品，采用正式 HTTP 鉴权和受理回执。"""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import gc
 import gzip
 import json
@@ -17,25 +18,38 @@ import d1
 from d1 import Application, balances, call, fixture_preflight, recovery_probe, redis, run, write_json
 from d3_build import build
 
-SECONDS, POST, GET, REDEEM = 180, 500, 25, 10
+@dataclass(frozen=True)
+class Load:
+    post: int
+    seconds: int = 180
+
+    @property
+    def get(self):
+        return self.post // 20
+
+    @property
+    def redeem(self):
+        return self.post // 50
 
 
-def settings(out, jar):
+def settings(out, jar, load):
     doc = tomllib.loads(d1.TEMPLATE.read_text())
     doc["rounds"] = [{"name": "d3"}]
-    doc["load"].update(seconds=SECONDS, claim_rate=POST, redemption_rate=REDEEM, seed=1809, drain_timeout_seconds=60)
-    doc["fixtures"]["max_users"] = (POST + GET + REDEEM) * SECONDS + 1
+    doc["load"].update(seconds=load.seconds, claim_rate=load.post, redemption_rate=load.redeem,
+                       seed=1809, drain_timeout_seconds=60)
+    doc["fixtures"]["max_users"] = (load.post + load.get + load.redeem) * load.seconds + 1
     doc["app"].update({"voucherx.claim.delivery.scan-delay": "500ms", "voucherx.claim.delivery.retry-batch": 64})
     args = d1.configure({"config": d1.TEMPLATE, "out": out, "jar": jar}, d1.ROOT, document_override=doc)
     opts = args.rounds["d3"].options
-    opts.workload = replace(opts.workload, claim_users=opts.workload.claim_users + GET * SECONDS + 1)
+    opts.workload = replace(opts.workload, claim_users=opts.workload.claim_users + load.get * load.seconds + 1)
     return args
 
 
-def historical(activity):
-    return [dict(kind="get", method="GET", user=POST * SECONDS + i + 1, activity=activity,
-                 request_id=str(UUID(bytes=uuid5(NAMESPACE_OID, f"voucherx-d3-accepted-{i}").bytes, version=4)), offset=(i + .5) / GET)
-            for i in range(GET * SECONDS)]
+def historical(activity, load):
+    return [dict(kind="get", method="GET", user=load.post * load.seconds + i + 1, activity=activity,
+                 request_id=str(UUID(bytes=uuid5(NAMESPACE_OID, f"voucherx-d3-accepted-{i}").bytes, version=4)),
+                 offset=(i + .5) / load.get)
+            for i in range(load.get * load.seconds)]
 
 
 def prepare(app, activity, queries):
@@ -44,7 +58,7 @@ def prepare(app, activity, queries):
     checks = fixture_preflight(app.options, json.loads((app.work / "observed-config.json").read_text()), stock, [activity])
     coupons = run.redemption_fixture_counts(db, app.options, [activity])
     write_json(app.work / "fixtures.json", dict(checks=checks, redemption=coupons))
-    if not checks["passed"] or coupons["eligible"] != REDEEM * SECONDS:
+    if not checks["passed"] or coupons["eligible"] != app.options.workload.redemption_coupons:
         raise RuntimeError("正式夹具与配置不符")
     path = run.CLAIM_PATH.format(activity)
     def accept(row):
@@ -118,11 +132,11 @@ def save_replies(work, replies):
             output.write(json.dumps(row, separators=(",", ":")) + "\n")
 
 
-def measure(app, rows, activities, seconds):
+def measure(app, rows, activities, seconds, load):
     db, work = app.services, app.work
     activity, = activities
-    queries = historical(activity)
-    print("准备已受理原号与核销夹具", flush=True)
+    queries = historical(activity, load)
+    print(f"准备 {len(queries)} 个真实受理原号，核销夹具 {load.redeem * seconds} 张已造数", flush=True)
     prepare(app, activity, queries)
     sequence = sorted(rows + queries, key=lambda r: r["offset"])
     write_json(work / "queries.json", queries)
@@ -148,7 +162,7 @@ def measure(app, rows, activities, seconds):
         write_json(work / "sql-before.json", db.database_counters())
         gc.collect()
         gc.disable()
-        print(f"开始单场正式发流 {POST}/{GET}/{REDEEM}，{seconds}秒", flush=True)
+        print(f"开始单场正式发流 {load.post}/{load.get}/{load.redeem}，{seconds}秒", flush=True)
         try:
             replies, samples, window, _ = run.run_load(app.options, app, sequence, seconds, worker=worker)
         finally:
@@ -187,17 +201,17 @@ def measure(app, rows, activities, seconds):
     write_json(work / "stock-final.json", balances(db, activity))
 
 
-def execute(out):
+def execute(out, load):
     from d3_review import review
     jar = out.parent / "d3.jar"
     if out.exists() or jar.exists():
         raise ValueError("D3 需要独占的新输出目录")
     manifest = build(jar)
-    args = settings(out, jar)
+    args = settings(out, jar, load)
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "build.json", manifest)
     trial = args.rounds["d3"]
-    write_json(out / "settings.json", dict(duration=SECONDS, post=POST, get=GET, redeem=REDEEM,
+    write_json(out / "settings.json", dict(duration=load.seconds, post=load.post, get=load.get, redeem=load.redeem,
                app=trial.options.effective_app, instrumentation="ClaimEntryReads.acquire unconditionally permits"))
     run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "driver")
     with run.Services(out, args.redis, args.cpu) as db:
@@ -208,11 +222,17 @@ def execute(out):
         write_json(out / "cpu.json", dict(driver=sorted(os.sched_getaffinity(0)), services=cpus,
                                           collector=sorted(args.cpu.collector)))
         with patch.object(run, "Application", Application), patch.object(run, "sample_admission", sample):
-            run.run_round(db, trial, measure=measure)
+            run.run_round(db, trial, measure=lambda *args: measure(*args, load=load))
     result = review(out)
     write_json(out / "result.json", result)
     return 0 if result["passed"] else 2
 
 
 if __name__ == "__main__":
-    sys.exit(execute(Path(sys.argv[1]).resolve()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--post-rate", type=int, default=500, help="全新 POST/s，GET 为其 5%%，核销为其 2%%")
+    cli = parser.parse_args()
+    if cli.post_rate <= 0 or cli.post_rate % 100:
+        parser.error("--post-rate 需为 100 的正整数倍，使三路请求速率均为整数")
+    sys.exit(execute(cli.out.resolve(), Load(cli.post_rate)))

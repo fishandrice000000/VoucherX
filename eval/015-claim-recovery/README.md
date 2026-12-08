@@ -61,7 +61,7 @@ scripts/remote-test/start-job.sh claim-recovery bash -ec '
 
 ## B2 在线漏首投设施
 
-B2 的正式配对预留编号 015-4。每场预热 90 秒，随后 120 秒按每秒 175 笔抢券、10 笔核销发流。从正式段每 35 笔抢券里选第 18 笔，共 600 个不同原号。两场使用同一份派生 JAR 和名单。对照场正常入队，故障场跳过目标首次入队。两场均采用 JAR 默认的 5 秒首检、每批 64 笔、轮后等待 500 毫秒、复检 10 秒和 MQ 冷却 3 秒。
+[015-4 正式结果](015-4.md)中，600/600 个漏首投原号通过后台补发各拿到一张券，等券 P99 为 5.600 秒。每场预热 90 秒，随后 120 秒按每秒 175 笔抢券、10 笔核销发流。从正式段每 35 笔抢券里选第 18 笔，共 600 个不同原号。两场使用同一份派生 JAR 和名单。对照场正常入队，故障场跳过目标首次入队。两场均采用 JAR 默认的 5 秒首检、每批 64 笔、轮后等待 500 毫秒、复检 10 秒和 MQ 冷却 3 秒。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -80,12 +80,12 @@ scripts/remote-test/start-job.sh b2-fixture bash -euc '
 '
 ```
 
-后续获准正式实测时，在已同步、已构建的 WSL 源码副本执行下列入口。两场独立创建中间件，场间静置 60 秒。结束后回收到 `raw/015-4/`。未通过的试次保留原件。
+在已同步、已构建的 WSL 源码副本执行下列入口。两场独立创建中间件，场间静置 60 秒。结束后回收到 `raw/015-4/`。未通过的试次保留原件。
 
 ```bash
 scripts/remote-test/start-job.sh b2 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/015-claim-recovery/b2.py run
 # 在 thinkpad-server 回收后复核
-python3 -B eval/015-claim-recovery/b2.py review --out eval/015-claim-recovery/raw/015-4/report
+python3 -B eval/015-claim-recovery/b2.py review --out eval/015-claim-recovery/raw/015-4/pair-03/report
 ```
 
 每场的 `windows.jsonl` 记录到期前读到的申请、用户、活动、券数、主库时刻及初始到期时间，独立 GET 回执存入 `target-get.jsonl`。用应用的跳过事件、全量出站 SEND 和带来源的八队列连续历史证实首投缺失，再核对补发调度、首次存储和发券终态。首次 HTTP 异常和后续没有发券的已命中原号继续计入漏投分母。逐号结果存入 `target-results.json`，`pair.json` 分列计量、正确性与完整时延门槛。

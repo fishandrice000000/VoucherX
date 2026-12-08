@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""展开 BeThere 十批试次及每条独立到达，逻辑身份在同一配对内固定。"""
+
+import argparse
+import collections
+import functools
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+NAMES = (
+    "idempotency",
+    "admission-rate",
+    "stock-buckets",
+    "entry-read-protection",
+    "reservation-recovery",
+    "message-recovery",
+    "redis-breaker",
+    "mq-breaker",
+    "payment-breaker",
+    "redis-fallback",
+)
+BATCHES = [f"bt-{n:03}" for n in range(1, 11)]
+COUNTS = (4, 12, 12, 8, 4, 8, 8, 8, 8, 8)
+BUCKETS = [(1, 64, 128), (128, 64, 1), (64, 1, 128), (128, 1, 64)]
+WINDOWS = [(55, 111), (61, 122), (43, 94), (73, 127)]
+HASHES = (
+    "f75c5746001c3ce184476fb7597e2e2d111ec4986ef7710e2f33df492e122e71",
+    "cc96dadd112d1582176775b866c2d07f0b9fc2b909e87588b003ee51d9123127",
+    "7b88e28ecf8e0e4396c27e7ee6158a2f2c2a0c540bca0cea8e73d5104a851119",
+    "687c17c77576730c9d04dfd52f9f34149c39d42db7199cc51e7375841f3fc1ed",
+)
+DIRECTED = {
+    1: ("last-device", "dual-accepted", "checkin-race", "issue-replay"),
+    4: ("read-calibration",),
+    5: ("last-return",),
+    6: ("notice-recovery", "issue-recovery"),
+    9: ("payment-recovery", "mock-outage"),
+}
+# 各路使用不相交的账号区间。各场使用独立数据库，匹配的两侧保留同一身份。
+BASES = {
+    "purchase": 1000,
+    "gate": 300000,
+    "pending-get": 400000,
+    "issued-get": 500000,
+    "payment": 600000,
+    "directed": 700000,
+}
+ORGANIZER = 900001
+
+
+@functools.lru_cache(maxsize=4)
+def frozen(seed):
+    raw = gzip.decompress((ROOT / f"eval/013-admission-rate/scenario-6/{seed}.json.gz").read_bytes())
+    if hashlib.sha256(raw).hexdigest() != HASHES[seed - 131701]:
+        raise ValueError(f"冻结输入摘要不符 {seed}")
+    return json.loads(raw)
+
+
+def trial_config(batch, trial, kind="formal", case=None):
+    n = BATCHES.index(batch) + 1
+    if not 1 <= trial <= COUNTS[n - 1]:
+        raise ValueError("场次越界")
+    i = trial - 1
+    group, pos = divmod(i, 2)
+    pos ^= group % 2
+    arm = "single"
+    condition = "fixed"
+    seed = (1701, 131701, 131701, 1808, 1701, 1701, 1904, 19001, 19009, 1809)[n - 1]
+    buckets = 128
+    fault_kind, start, duration = "none", 0, 0
+    app = {"bethere.eval.probes": "true"}
+    if n in (4, 7):
+        app["bethere.admission.mode"] = "fixed"
+    if n == 2:
+        group, pos = divmod(i, 2)
+        s, degraded = divmod(group, 2)
+        condition = "degraded" if degraded else "healthy"
+        arm = ["fixed", "aimd"][pos ^ ((s + degraded) % 2)]
+        seed += s
+        start, end = WINDOWS[s]
+        duration = end - start
+        fault_kind = "lock-pacing" if degraded else "none"
+        app["bethere.admission.mode"] = arm
+        app["bethere.eval.lock-pacing"] = "true"
+    if n == 3:
+        group, pos = divmod(i, 3)
+        seed += group
+        buckets = BUCKETS[group][pos]
+        arm = str(buckets)
+        condition = "random"
+        app.update({"bethere.admission.mode": "fixed", "bethere.admission.fixed-rate": "500"})
+    if n in (1, 5):
+        group = i
+        fault_kind = "pause-lock" if n == 1 else "lose-reservation"
+    if n == 4:
+        arm = ["front", "protected"][pos]
+        app["bethere.eval.front-reads"] = str(arm == "front").lower()
+    if n == 6:
+        arm = ["normal", "skip"][pos]
+        fault_kind = "skip-lock" if arm == "skip" else "none"
+    if n >= 7:
+        arm = ["enabled", "bypass"][pos]
+        fault_kind = ["redis-reserve", "mq-lock", "mock-pay", "redis-all"][n - 7]
+        start, duration = (0, 60) if n == 10 else (30, 30)
+        if n == 8 and group >= 2:
+            seed, start, condition = 131702, 20, "random"
+        if n != 10:
+            key = ["redis-reserve", "mq-send", "new-payment"][n - 7]
+            app["bethere.breaker." + key + ".enabled"] = str(arm == "enabled").lower()
+        else:
+            app["bethere.eval.fallback-bypass"] = str(arm == "bypass").lower()
+    if n in (5, 8):
+        app.update(
+            {"bethere.recovery.lock-order.batch-size": "32", "bethere.recovery.lock-order.scan-delay": "1s"}
+        )
+    if kind not in ("formal", "rerun", "prerun", "smoke", "directed"):
+        raise ValueError("未识别运行类型")
+    if kind == "directed" and case not in DIRECTED.get(n, []):
+        raise ValueError("此批不含该定向场")
+    if kind != "directed" and case:
+        raise ValueError("仅定向场可指定 case")
+    if kind == "directed" and n == 9:
+        app["bethere.breaker.new-payment.enabled"] = "true"
+    if kind == "prerun":
+        fault_kind = "none"
+    random = n in (2, 3) or (n == 8 and group >= 2)
+    warmup, formal, valley = 90, (180 if random else 60 if n == 10 else 120), (60 if random else 0)
+    if kind in ("smoke", "directed"):
+        warmup, formal, valley = 0, 1, 0
+        if case in ("mock-outage", "payment-recovery"):
+            formal = 30 if case == "mock-outage" else 3
+            fault_kind = "mock-all" if case == "mock-outage" else "mock-pay"
+            start, duration = 0, formal
+        if kind == "smoke" and n not in (1, 5):
+            fault_kind = "none"
+    return dict(
+        batch=batch,
+        name=NAMES[n - 1],
+        trial=trial,
+        kind=kind,
+        case=case,
+        group=group + 1,
+        arm=arm,
+        condition=condition,
+        seed=seed,
+        random=random,
+        app=app,
+        fault=dict(kind=fault_kind, start=start, duration=duration),
+        load=dict(
+            warmupSeconds=warmup,
+            formalSeconds=formal,
+            valleySeconds=valley,
+            purchasePerSecond=3000 if n == 10 else 1000 if n == 4 else 175,
+            gatePerSecond=60 if n == 10 else 0 if n in (4, 9) else 10,
+            pollMs=250,
+            httpTimeoutMs=4000,
+            maxInflight=256,
+            paymentInflight=128,
+        ),
+        fixtures=dict(
+            quantity=27751 if n == 5 else 100000,
+            buckets=buckets,
+            omitBuckets=n == 3 and buckets == 128,
+            prelockedOrders=6000 if n == 9 else 0,
+        ),
+        otelRatio=0.05 if n in (2, 3) else 0,
+    )
+
+
+def identifier(seed, account, kind):
+    # 逻辑标识不依赖 Python 的随机实现或进程 hash seed。
+    digest = hashlib.sha256(f"BeThere/{seed}/{account}/{kind}".encode()).digest()
+    return str(uuid.UUID(bytes=digest[:16], version=4))
+
+
+def actor_token(account):
+    return hmac.new(os.environ["BT_AUTH_SECRET"].encode(), str(account).encode(), "sha256").hexdigest()
+
+
+def make_row(t, action, index, offset, phase, target=False):
+    source = "payment" if action == "recovery" else action
+    account = BASES[source] + index
+    seed = t["seed"]
+    return dict(
+        actionId=f"{action}-{index:06}",
+        action=action,
+        phase=phase,
+        offsetUs=offset,
+        accountId=account,
+        requestId=identifier(seed, account, "purchase"),
+        attemptId=identifier(seed, account, "pay"),
+        checkInNo=identifier(seed, account, "gate"),
+        target=target,
+    )
+
+
+def regular(seconds, rate, start=0):
+    return ((start * 1000000 + i * 1000000 // rate) for i in range(seconds * rate))
+
+
+def arrivals(t):
+    n = BATCHES.index(t["batch"]) + 1
+    warm, formal, valley = (t["load"][k] for k in ("warmupSeconds", "formalSeconds", "valleySeconds"))
+    if t["kind"] in ("smoke", "directed"):
+        if t["kind"] == "smoke":
+            yield make_row(t, "purchase", 0, 0, "formal", target=n in (1, 5))
+        return
+    streams = collections.defaultdict(list)
+    if t["random"]:
+        plan = frozen(t["seed"])
+        streams["purchase"] += [v - warm * 1000000 for v in plan["regular_offsets_us"]["warmup_claim"]]
+        start = 0
+        for s in plan["stages"]:
+            streams["purchase"] += [start + v for v in plan["claim_offsets_us"][s["name"]]]
+            start += 1000000 * s["seconds"]
+        streams["gate"] += [v - warm * 1000000 for v in plan["regular_offsets_us"]["redeem"]]
+    elif n == 9:
+        streams["payment"].extend(regular(warm, 50, -warm))
+        streams["payment"].extend(regular(formal, 50))
+        # 恢复检查与故障窗首次付款使用同一个原单和原尝试。
+    else:
+        streams["purchase"].extend(regular(45, 50, -90))
+        streams["purchase"].extend(regular(45, 100, -45))
+        streams["purchase"].extend(regular(formal, t["load"]["purchasePerSecond"]))
+        if n == 10:
+            for act in ("pending-get", "issued-get"):
+                streams[act].extend(regular(formal, 75))
+            streams["gate"].extend(regular(formal, 60))
+        elif t["load"]["gatePerSecond"]:
+            streams["gate"].extend(regular(warm + formal + valley, t["load"]["gatePerSecond"], -warm))
+    if n in (7, 8):
+        # 各组另备旧单，在线端超时期间也有健康的原号查询、付款与出票。
+        fault_start = t["fault"]["start"]
+        for seconds in (-5, 5, 15, 25, 35):
+            streams["payment"].append((fault_start + seconds) * 1000000)
+            streams["pending-get"].append((fault_start + seconds) * 1000000 + 250000)
+    import heapq
+
+    def stream(action, offsets):
+        for i, offset in enumerate(offsets):
+            phase = "warmup" if offset < 0 else "valley" if offset >= formal * 1000000 else "formal"
+            target = n in (1, 5, 6) and action == "purchase" and phase == "formal" and (i - 6750) % 35 == 17
+            yield make_row(t, action, i, offset, phase, target)
+
+    sequence = [stream(action, offsets) for action, offsets in streams.items()]
+    if n == 9:
+        sequence.append(
+            (
+                make_row(t, "recovery", (warm + 30) * 50 + i, 60000000 + i * 20000, "formal")
+                for i in range(1500)
+            )
+        )
+    yield from heapq.merge(*sequence, key=lambda r: r["offsetUs"])
+
+
+def write_json(path, value):
+    with path.open("x") as f:
+        json.dump(value, f, indent=2)
+        f.write("\n")
+
+
+def accounts(t):
+    ids = {r["accountId"] for r in arrivals(t)}
+    # 最多 1700 笔 Mock 整体失联用例；预热/校准与恢复样本独立。
+    ids.update(
+        range(
+            BASES["directed"],
+            BASES["directed"] + (2200 if t["case"] in ("mock-outage", "payment-recovery") else 80),
+        )
+    )
+    return sorted(ids)
+
+
+def validate(trials):
+    """实际展开各组冻结输入并校核身份、顺序、正式分母及组内摘要。"""
+    cache = {}
+    reports = []
+    pairs = {}
+    for t in trials:
+        load = t["load"]
+        key = (t["batch"], t["seed"], t["random"], tuple(load.items()))
+        if key not in cache:
+            counts = collections.Counter()
+            ids = set()
+            request_owners = {}
+            targets = collections.Counter()
+            digest = hashlib.sha256()
+            last = -(10**20)
+            for r in arrivals(t):
+                aid = r["actionId"]
+                if aid in ids or r["offsetUs"] < last:
+                    raise ValueError(("计划重复或时序逆序", t["batch"], aid))
+                ids.add(aid)
+                rid = r["requestId"]
+                if request_owners.setdefault(rid, r["accountId"]) != r["accountId"]:
+                    raise ValueError(("申请号映射到多个账号", rid))
+                last = r["offsetUs"]
+                if r["phase"] == "formal":
+                    counts[r["action"]] += 1
+                if r["target"]:
+                    targets[r["offsetUs"] // 1000000] += 1
+                digest.update((json.dumps(r, separators=(",", ":")) + "\n").encode())
+            b = t["batch"]
+            if b in ("bt-001", "bt-005", "bt-006") and targets != collections.Counter(
+                {i: 5 for i in range(120)}
+            ):
+                raise ValueError(("故障名册不是每秒五号", b))
+            if b == "bt-009":
+                expected = {"payment": 6000, "recovery": 1500}
+            elif b == "bt-010":
+                expected = {"purchase": 180000, "gate": 3600, "pending-get": 4500, "issued-get": 4500}
+            else:
+                purchase = (
+                    (39022, 37955, 39745, 38366)[t["seed"] - 131701]
+                    if t["random"]
+                    else load["purchasePerSecond"] * load["formalSeconds"]
+                )
+                expected = {"purchase": purchase}
+                if load["gatePerSecond"]:
+                    expected["gate"] = load["gatePerSecond"] * load["formalSeconds"]
+                if b in ("bt-007", "bt-008"):
+                    expected.update({"payment": 5, "pending-get": 5})
+            if counts != expected:
+                raise ValueError((b, counts, expected))
+            cache[key] = {
+                "count": len(ids),
+                "formal": dict(counts),
+                "targetCount": sum(targets.values()),
+                "sha256": digest.hexdigest(),
+            }
+        summary = cache[key]
+        if pairs.setdefault((t["batch"], t["group"]), summary["sha256"]) != summary["sha256"]:
+            raise ValueError(("匹配组输入不同", t["batch"], t["group"]))
+        reports.append(
+            dict(
+                batch=t["batch"],
+                trial=t["trial"],
+                arm=t["arm"],
+                condition=t["condition"],
+                seed=t["seed"],
+                **summary,
+            )
+        )
+    return {
+        "trials": len(trials),
+        "batches": dict(collections.Counter(t["batch"] for t in trials)),
+        "directed": DIRECTED,
+        "inputs": reports,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("list", "validate", "show", "expand", "credentials"))
+    parser.add_argument("--batch", choices=BATCHES)
+    parser.add_argument("--trial", type=int, default=1)
+    parser.add_argument(
+        "--kind", default="formal", choices=("formal", "smoke", "prerun", "rerun", "directed")
+    )
+    parser.add_argument("--case")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.command in ("list", "validate"):
+        trials = [
+            trial_config(b, i)
+            for b, c in zip(BATCHES, COUNTS)
+            for i in range(1, c + 1)
+            if not args.batch or args.batch == b
+        ]
+        if args.command == "validate":
+            report = validate(trials)
+            if args.output:
+                write_json(args.output, report)
+            else:
+                print(json.dumps(report, ensure_ascii=False))
+        else:
+            print(json.dumps(trials, indent=2))
+        return
+    if not args.batch:
+        parser.error("--batch 必填")
+    t = trial_config(args.batch, args.trial, args.kind, args.case)
+    if args.command == "show":
+        if args.output:
+            write_json(args.output, t)
+        else:
+            print(json.dumps(t, indent=2))
+    elif not args.output:
+        parser.error("--output 必填")
+    elif args.command == "expand":
+        with args.output.open("x") as f:
+            for r in arrivals(t):
+                f.write(json.dumps(r, separators=(",", ":")) + "\n")
+    else:
+        with os.fdopen(os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+            f.write(f"{actor_token(ORGANIZER)}\tORGANIZER\t{ORGANIZER}\n")
+            for i in accounts(t):
+                f.write(f"{actor_token(i)}\tUSER\t{i}\n")
+
+
+if __name__ == "__main__":
+    main()

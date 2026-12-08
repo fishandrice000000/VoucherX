@@ -1,0 +1,216 @@
+"""实验夹具对独立数据库/Redis 的读取。所有写入限于本场新库及真实业务 API。"""
+
+import asyncio
+import datetime as dt
+import json
+import os
+import time
+import uuid
+from bt_plan import ORGANIZER, accounts, identifier
+
+
+class Stores:
+    def __init__(self):
+        project = os.environ["BT_PROJECT"]
+        if project in ("voucherx", "bethere") or not project.startswith("bt"):
+            raise ValueError("实验需要独立的 bt Compose 项目")
+        self.cmd = ["docker", "compose", "-p", project, "--env-file", os.environ["BT_ENV_FILE"]]
+        for p in os.environ["BT_COMPOSE_FILE"].split(os.pathsep):
+            self.cmd.extend(["-f", p])
+
+    async def exec(self, service, cmd, data=None):
+        proc = await asyncio.create_subprocess_exec(
+            *self.cmd,
+            "exec",
+            "-T",
+            service,
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate(data.encode() if data else None)
+        if proc.returncode:
+            raise RuntimeError(f"{service} 查询失败: {err.decode(errors='replace')[:500]}")
+        return out.decode().strip()
+
+    async def sql(self, sql, service="mysql"):
+        return await self.exec(
+            service,
+            [
+                "sh",
+                "-ec",
+                'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --batch --raw --skip-column-names -u "$MYSQL_USER" "$MYSQL_DATABASE"',
+            ],
+            sql,
+        )
+
+    async def seed(self, t):
+        # 同场只允许空库。账号预置不更改任何业务事实。
+        if (
+            await self.sql(
+                "SELECT (SELECT COUNT(*) FROM ticket_session)+(SELECT COUNT(*) FROM organizer)+(SELECT COUNT(*) FROM audience_account)"
+            )
+            != "0"
+        ):
+            raise ValueError("本场平台库已有夹具")
+        if await self.sql("SELECT COUNT(*) FROM channel_payment", "channel-mysql") != "0":
+            raise ValueError("本场渠道库已有原单")
+        await self.sql(f"INSERT INTO organizer VALUES ({ORGANIZER},'BeThere eval')")
+        ids = accounts(t)
+        for pos in range(0, len(ids), 2000):
+            values = ",".join(f"({i},'bt-{i}')" for i in ids[pos : pos + 2000])
+            await self.sql("INSERT INTO audience_account VALUES " + values)
+
+    async def witness(self, row, session, version, redis=False):
+        rid = str(uuid.UUID(row["requestId"]))
+        i = int(row["accountId"])
+        q = f"UUID_TO_BIN('{rid}')"
+        statement = f"""SELECT JSON_OBJECT('requests',COUNT(*),'status',MAX(status),'acceptedAt',MAX(accepted_at),
+        'nextRetryAt',MAX(next_retry_at),'orders',(SELECT COUNT(*) FROM ticket_order WHERE purchase_request_id={q}),
+        'tickets',(SELECT COUNT(*) FROM electronic_ticket t JOIN ticket_order o ON t.order_id=o.id WHERE o.purchase_request_id={q}),
+        'dbTime', UNIX_TIMESTAMP(NOW(6))) FROM purchase_request WHERE request_id={q}"""
+        receipt = dict(
+            requestId=rid,
+            accountId=i,
+            phase=row["phase"],
+            action=row["action"],
+            sessionId=session,
+            startedNs=time.time_ns(),
+        )
+        if redis:
+            base = f"bethere:session:{int(session)}:{int(version)}"
+            script = """local tm=redis.call('TIME'); local function h(k,f) return redis.call('HGET',k,f) or '' end
+            local run=string.match(redis.call('INFO','server'),'run_id:([0-9a-f]+)')
+            return cjson.encode({owner=h(KEYS[1]..':holders',ARGV[1]),originalArrival=h(KEYS[1]..':arrivals',ARGV[2]),
+            active=h('bethere:active-purchases:'..run,ARGV[2]),quota=h(KEYS[1],'quota'),version=ARGV[3],
+            redisTime=tm[1]..'.'..string.format('%06d',tonumber(tm[2])),
+            dueMs=redis.call('ZSCORE',KEYS[1]..':due',ARGV[1]..':'..ARGV[2]) or ''})"""
+            receipt["redis"] = json.loads(
+                await self.exec(
+                    "redis", ["redis-cli", "--raw", "EVAL", script, "1", base, str(i), rid, str(version)]
+                )
+            )
+        receipt["db"] = json.loads(await self.sql(statement))
+        receipt["observedNs"] = time.time_ns()
+        return receipt
+
+
+async def wait_for_admission(d, session):
+    """只读等待已发布场次的 Redis 绑定和 JVM 已解除暂停的有效样本。"""
+    stores = Stores()
+    inspect = """
+        local run = string.match(redis.call('INFO','server'), 'run_id:([0-9a-f]+)')
+        local version = redis.call('GET', KEYS[1]..':current')
+        local meta = KEYS[1]..':'..(version or '')
+        local ledger = 'bethere:reservation-ledger:'..run
+        return cjson.encode({version=version, server=redis.call('HGET',meta,'server'),
+          state=redis.call('HGET',meta,'state'), quota=redis.call('HGET',meta,'quota'), run=run,
+          rate=redis.call('HGET',ledger,'rate'), round=redis.call('HGET',ledger,'rate-round')})
+    """
+    end = time.monotonic() + 25
+    witness = {}
+    with (d.out / "session-readiness.jsonl").open("a", encoding="utf-8") as stream:
+        while time.monotonic() < end:
+            actual = json.loads(
+                await stores.exec(
+                    "redis", ["redis-cli", "--raw", "EVAL", inspect, "1", f"bethere:session:{session}"]
+                )
+            )
+            response = await d.control("GET", "/actuator/evalsample")
+            meters = (
+                {
+                    m["name"]: m["value"]
+                    for m in response["body"]
+                    if isinstance(m, dict) and m.get("name", "").startswith("bethere.admission.")
+                }
+                if response["status"] == 200
+                else {}
+            )
+            expected = await stores.sql(
+                f"SELECT CONCAT(entry_state,':',reservation_version,':',COALESCE(redis_server_id,'')) FROM ticket_session WHERE id={int(session)}"
+            )
+            witness = dict(
+                atNs=time.time_ns(), sessionId=session, main=expected, redis=actual, admission=meters
+            )
+            stream.write(json.dumps(witness) + "\n")
+            if (
+                actual.get("state") == "ENABLED"
+                and actual.get("server") == actual.get("run")
+                and expected == f"OPEN:{actual['version']}:{actual['run']}"
+                and int(actual.get("quota") or 0) > 0
+                and int(actual.get("rate") or 0) > 0
+                and meters.get("bethere.admission.rate") == int(actual["rate"])
+                and meters.get("bethere.admission.round") == int(actual.get("round") or 0)
+                and meters.get("bethere.admission.paused") == 0
+                and 0 <= meters.get("bethere.admission.sample.age.seconds", float("inf")) < 5
+            ):
+                return
+            await asyncio.sleep(0.25)
+    raise TimeoutError(f"场次未完成开放、Redis 放行或 JVM 准入恢复: {witness}")
+
+
+async def publish(d, t, label, qty, buckets):
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def window(hours):
+        return dict(
+            start=(now - dt.timedelta(minutes=5)).isoformat(),
+            end=(now + dt.timedelta(hours=hours)).isoformat(),
+        )
+
+    body = dict(
+        publishRequestNo=identifier(t["seed"], ORGANIZER, label),
+        name=f"BeThere {t['batch']} {label}",
+        priceCents=18000,
+        totalQuantity=qty,
+        saleWindow=window(4),
+        admissionWindow=window(5),
+    )
+    if buckets is not None:
+        body["bucketCount"] = buckets
+    r = await d.control("POST", "/api/organizer/sessions", body)
+    if r["status"] not in (200, 201):
+        raise RuntimeError(f"发布 {label} 失败 {r['body']}")
+    session = int(r["body"]["sessionId"])
+    await wait_for_admission(d, session)
+    return session
+
+
+async def prepare_order(d, row, session, issue):
+    r = dict(row, phase="fixture")
+    rid = r["requestId"]
+    for seq in range(120):
+        resp = await d.call(
+            r, f"prepare-post-{seq}", "POST", f"/api/sessions/{session}/purchase-requests", {"requestId": rid}
+        )
+        if resp["status"] in (200, 202):
+            break
+        if resp["status"] not in (503, 409):
+            raise ValueError((rid, resp["body"]))
+        await asyncio.sleep(0.25)
+    else:
+        raise TimeoutError(f"夹具未受理 {rid}")
+    paid = False
+    for seq in range(160):
+        await asyncio.sleep(0.25)
+        resp = await d.call(r, f"prepare-get-{seq}", "GET", f"/api/purchase-requests/{rid}")
+        order = resp["body"].get("order") or {}
+        if resp["status"] == 200 and order.get("purchaseRequestId") == rid:
+            state = order["status"]
+            if state == "AWAITING_PAYMENT" and not paid:
+                if not issue:
+                    return order
+                pay = await d.call(
+                    r,
+                    "prepare-pay",
+                    "POST",
+                    f"/api/orders/{order['id']}/payments",
+                    {"attemptId": r["attemptId"]},
+                )
+                if pay["status"] != 200:
+                    raise ValueError((rid, pay["body"]))
+                paid = True
+            if state == "ISSUED" and issue:
+                return order
+    raise TimeoutError(f"夹具未就绪 {rid}")

@@ -236,7 +236,7 @@ def finish_measurement(app, activity, replies, samples, load, *, topic=TOPIC, gr
             path = "/api/claims/" + row["request_id"] if claim else run.REDEEM_PATH + "?requestNo=" + row["request_no"]
             checks.append({**row, **call(app, path, row["user"] if claim else "merchant"), "method": "GET"})
     write_json(work / "rechecks.json", checks)
-    drained = run.drained(db, activities, 120)
+    drained = run.drained(db, [activity], 120)
     snapshot = db.snapshot()
     snapshot["stock_buckets"] = balances(db, activity)
     write_json(work / "database.json", snapshot)

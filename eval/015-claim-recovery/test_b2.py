@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import b2
@@ -31,6 +32,24 @@ def target(**overrides):
 
 
 class B2Test(unittest.TestCase):
+    def test_shared_finish_measurement_drains_the_load_activity(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            db = Mock(out=out)
+            db.snapshot.side_effect = [{"claims": {}}, {"claims": {}, "redemptions": {}, "violations": {}}]
+            app = Mock(services=db, work=out, options=SimpleNamespace(workload=SimpleNamespace(claim_users=7)))
+            app.publish.return_value = 23
+            claim = {"kind": "claim", "request_id": RID, "activity": 23, "user": 7}
+            probe = {"claim": claim, "submit": {"status": 503}, "polls": []}
+            with (patch.object(b2.run, "drained", return_value=True) as drained,
+                  patch.object(b2.b1, "balances", return_value={}),
+                  patch.object(b2.b1, "recovery_probe", return_value=probe),
+                  patch.object(b2.b1, "broker_lag", return_value=(True, "ready")) as broker_lag):
+                b2.b1.finish_measurement(app, 22, [], [], {}, topic=b2.TOPIC, group=b2.GROUP)
+            drained.assert_called_once_with(db, [22], 120)
+            broker_lag.assert_called_once_with(db, b2.TOPIC, b2.GROUP)
+            self.assertTrue(json.loads((out / "drain.json").read_text())["drained"])
+
     def test_real_probe_wiring_without_services(self):
         with TemporaryDirectory() as tmp:
             build = Path(tmp)

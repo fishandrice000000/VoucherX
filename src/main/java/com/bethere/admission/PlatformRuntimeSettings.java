@@ -1,0 +1,147 @@
+package com.bethere.admission;
+
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+import javax.sql.DataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.context.ApplicationContext;
+import org.springframework.context.event.EventListener;
+import org.springframework.stereotype.Component;
+import com.bethere.order.OrderPaymentWindow;
+import com.bethere.order.lock.LockDeliveryProperties;
+import com.bethere.payment.PaymentSettings;
+import com.bethere.purchase.PurchaseProcessingProperties;
+import com.bethere.reservation.RedisPurchaseProperties;
+import com.bethere.session.PublicationInventorySettings;
+import com.zaxxer.hikari.HikariDataSource;
+import tools.jackson.databind.json.JsonMapper;
+
+/** 实例就绪时按设计 10 的业务键白名单记录本次平台预算，包含实际消费的内部覆盖。 */
+@Component
+public class PlatformRuntimeSettings {
+    /** 归档器从标记之后截取一整行 JSON。 */
+    private static final Logger LOG = LoggerFactory.getLogger(PlatformRuntimeSettings.class);
+
+    /** 从最终完成装配的业务组件读取预算，写入可独立归档的单行 JSON。
+     * @param event 已完成初始化的平台上下文
+     * @throws SQLException 数据源不能提供平台使用的 Hikari 连接预算
+     */
+    @EventListener
+    public void ready(ApplicationReadyEvent event) throws SQLException {
+        LOG.info("BETHERE_RUNTIME_SETTINGS {}", snapshot(event.getApplicationContext()));
+    }
+
+    /** 只向快照填入业务数值、模式和时长，按完整键排序方便比对两次运行。
+     * @param app 已装配数据源和业务参数的应用
+     * @return 可直接解析的单行 JSON
+     * @throws SQLException 数据源不能展开为 Hikari 池
+     */
+    static String snapshot(ApplicationContext app) throws SQLException {
+        var out = new TreeMap<String, Object>();
+        var bind = Binder.get(app.getEnvironment());
+        var admission = app.getBean(PurchaseAdmissionProperties.class);
+        var redis = app.getBean(RedisPurchaseProperties.class);
+        var mq = app.getBean(LockDeliveryProperties.class);
+        var processing = app.getBean(PurchaseProcessingProperties.class);
+        var inventory = app.getBean(PublicationInventorySettings.class);
+        var payment = app.getBean(PaymentSettings.class);
+        var ordinary = app.getBean(DataSource.class).unwrap(HikariDataSource.class);
+        var checkin = app.getBean("checkinDataSource", DataSource.class).unwrap(HikariDataSource.class);
+        out.put("spring.datasource.hikari.minimum-idle", ordinary.getMinimumIdle());
+        out.put("spring.datasource.hikari.maximum-pool-size", ordinary.getMaximumPoolSize());
+        out.put("bethere.check-in.datasource.hikari.minimum-idle", checkin.getMinimumIdle());
+        out.put("bethere.check-in.datasource.hikari.maximum-pool-size", checkin.getMaximumPoolSize());
+        out.put("bethere.order.payment-window", app.getBean(OrderPaymentWindow.class).paymentWindow());
+        out.put("bethere.inventory.default-bucket-count", inventory.defaultBucketCount());
+        out.put("bethere.inventory.max-bucket-count", inventory.maxBucketCount());
+        out.put("bethere.inventory.max-bucket-attempts", processing.maxBucketAttempts());
+        out.put("bethere.background.concurrency", mq.consumerConcurrency());
+        out.put("bethere.redis.command-timeout", redis.timeout());
+        out.put("bethere.mq.send-timeout", mq.sendTimeout());
+
+        String key = "bethere.admission.";
+        out.put(key + "mode", admission.mode().name().toLowerCase(Locale.ROOT));
+        out.put(key + "initial-rate",
+                admission.adaptive() ? redis.tokensPerSecond() : bind.bind(key + "initial-rate", Integer.class).get());
+        out.put(key + "fixed-rate",
+                admission.adaptive() ? bind.bind(key + "fixed-rate", Integer.class).get() : redis.tokensPerSecond());
+        out.put(key + "token-capacity", redis.tokenCapacity());
+        out.put(key + "minimum-rate", admission.minimumRate());
+        out.put(key + "maximum-rate", admission.maximumRate());
+        out.put(key + "resume-rate", admission.resumeRate());
+        out.put(key + "increase-step", admission.increaseStep());
+        out.put(key + "decrease-factor", admission.decreaseFactor());
+        out.put(key + "resume-limit", admission.resumeLimit());
+        out.put(key + "warning-limit", admission.warningLimit());
+        out.put(key + "protection-limit", admission.protectionLimit());
+        out.put(key + "sample-delay", admission.sampleDelay());
+        out.put(key + "sample-validity", admission.sampleValidity());
+        out.put(key + "resume-samples", admission.resumeSamples());
+        out.put(key + "growth-samples", admission.growthSamples());
+        for (String branch : new String[] { "post", "get", "verification" }) {
+            for (String dimension : new String[] { "per-second", "concurrency" }) {
+                String property = "bethere.lookup." + branch + "-" + dimension;
+                out.put(property, bind.bind(property, Integer.class).get());
+            }
+        }
+        breaker(out, "redis-reserve", new BreakerConfiguration.Settings(redis.breakerEnabled(), redis.breakerWindow(),
+                redis.breakerCooldown(), redis.breakerMinimum(), redis.breakerFailurePercent(), redis.breakerProbes()));
+        for (String name : new String[] { "mq-send", "new-payment" }) {
+            breaker(out, name, bind.bindOrCreate("bethere.breaker." + name, BreakerConfiguration.Settings.class));
+        }
+
+        out.put("bethere.reservation.first-check-delay", redis.inspectionDelay());
+        out.put("bethere.reservation.per-version-limit", redis.inspectionPerVersionLimit());
+        out.put("bethere.reservation.scan-delay",
+                bind.bind("bethere.purchase.inspection-scan-delay", Duration.class).get());
+        out.put("bethere.reservation.batch-size", bind.bind("bethere.purchase.inspection-batch", Integer.class).get());
+        out.put("bethere.recovery.lock-order.first-check-delay", processing.firstCheckDelay());
+        out.put("bethere.recovery.lock-order.batch-size", mq.retryBatch());
+        out.put("bethere.recovery.lock-order.scan-delay",
+                bind.bind("bethere.purchase.delivery.scan-delay", Duration.class).get());
+        out.put("bethere.recovery.lock-order.retry-interval", mq.retryInterval());
+        for (String group : new String[] { "order.close", "refund", "recovery.payment-notice",
+                "recovery.issue-ticket" }) {
+            String prefix = "bethere." + group + ".";
+            out.put(prefix + "batch-size", bind.bind(prefix + "batch-size", Integer.class).get());
+            out.put(prefix + "scan-delay", bind.bind(prefix + "scan-delay", Duration.class).get());
+            if (!group.equals("order.close")) {
+                out.put(prefix + "retry-interval", bind.bind(prefix + "retry-interval", Duration.class).get());
+            }
+            if (group.startsWith("recovery.")) {
+                out.put(prefix + "first-check-delay", bind.bind(prefix + "first-check-delay", Duration.class).get());
+            }
+        }
+        out.put("bethere.payment.http.connect-timeout", payment.http().connectTimeout());
+        out.put("bethere.payment.http.call-timeout", payment.http().callTimeout());
+        key = "bethere.payment.reconcile.";
+        out.put(key + "rate-per-second", payment.reconcile().ratePerSecond());
+        out.put(key + "burst-capacity", payment.reconcile().burstCapacity());
+        out.put(key + "concurrency", payment.reconcile().concurrency());
+        out.put(key + "first-check-delay", payment.reconcile().firstCheckDelay());
+        out.put(key + "retry-interval", payment.reconcile().retryInterval());
+        out.replaceAll((k, v) -> v instanceof Duration duration ? duration.toString() : v);
+        return JsonMapper.builder().build().writeValueAsString(Map.of("process", "platform", "settings", out));
+    }
+
+    /** 将一路熔断器的绑定预算加入快照。
+     * @param out 平台键值快照
+     * @param name 依赖操作的固定名称
+     * @param settings 该操作的有效参数
+     */
+    private static void breaker(Map<String, Object> out, String name, BreakerConfiguration.Settings settings) {
+        String prefix = "bethere.breaker." + name + ".";
+        out.put(prefix + "enabled", settings.enabled());
+        out.put(prefix + "window", settings.window());
+        out.put(prefix + "cooldown", settings.cooldown());
+        out.put(prefix + "minimum-calls", settings.minimumCalls());
+        out.put(prefix + "failure-percent", settings.failurePercent());
+        out.put(prefix + "half-open-probes", settings.halfOpenProbes());
+    }
+}

@@ -1,9 +1,16 @@
 package com.bethere.payment;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import com.bethere.messaging.BusinessMessages;
+import com.bethere.ticket.TicketIssuance;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.bethere.order.OrderInventoryReturn;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
@@ -25,6 +32,12 @@ class PaymentLedgerIT {
     private static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.0");
     /** 已迁移的普通池 SQL 入口。 */
     private JdbcClient db;
+    /** 与恢复器及出票器共享的普通池入口。 */
+    private JdbcTemplate jdbc;
+    /** 本组用例共用的支付参数。 */
+    private PaymentSettings settings;
+    /** 记录按原支付号访问的渠道替身。 */
+    private ChannelClient channel;
     /** 原单支付业务。 */
     private PaymentLedger ledger;
     /** 读写原通知。 */
@@ -41,16 +54,19 @@ class PaymentLedgerIT {
     void open() {
         var source = new DriverManagerDataSource(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword());
         Flyway.configure().dataSource(source).load().migrate();
-        var jdbc = new JdbcTemplate(source);
+        jdbc = new JdbcTemplate(source);
         var inventory = new OrderInventoryReturn(jdbc);
         var manager = new DataSourceTransactionManager(source);
         db = JdbcClient.create(jdbc);
-        var settings = new PaymentSettings(null,
+        settings = new PaymentSettings(null,
                 new PaymentSettings.Http(Duration.ofMillis(300), Duration.ofSeconds(1)),
                 new PaymentSettings.Reconcile(20, 20, 4, Duration.ofSeconds(5), Duration.ofSeconds(5)));
         ledger = new PaymentLedger(db, inventory, settings, Duration.ofSeconds(5));
         notices = new NoticeLedger(db, ledger, JsonMapper.builder().build(), Duration.ofSeconds(5));
-        refunds = new RefundSettlement(inventory, ledger, db, null, null, manager, 32, Duration.ofSeconds(10),
+        channel = mock(ChannelClient.class);
+        var budget = new ReconcileBudget(settings.reconcile(), System::nanoTime);
+        refunds = new RefundSettlement(inventory, ledger, db, channel, new PaymentLookupGate(db, budget, settings),
+                manager, 1, Duration.ofMinutes(5),
                 Duration.ofSeconds(1));
         tx = new TransactionTemplate(manager);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -237,6 +253,146 @@ class PaymentLedgerIT {
         tx.executeWithoutResult(t -> ledger.direct(id, "a1", decline));
         assertThat(tx.execute(t -> ledger.prepare(id, ACTOR, "a1")).attemptStatus()).isEqualTo("DECLINED");
         assertThat(ledger.snapshot(id).status()).isEqualTo("PAID_PENDING_ISSUE");
+    }
+
+    /** 通知首投丢失、首次补投延期后仍未抵达，第二轮从主库取出同一原通知号。 */
+    @Test
+    void recoversOriginalNoticeAfterFirstSendAndFirstRetryWereLost() {
+        long id = 106;
+        fixture(id);
+        var payment = tx.execute(t -> ledger.prepare(id, ACTOR, "lost-notice"));
+        tx.execute(t -> ledger.markSending(id, "lost-notice"));
+        var paid = receipt(id, payment.paymentId(), "lost-notice", "PAID");
+        var n = new ChannelProtocol.Notice(UUID.randomUUID().toString(), paid);
+        var messages = mock(BusinessMessages.class);
+        var endpoint = new PaymentNotifications(notices, messages);
+        var delivered = new AtomicReference<String>();
+        // 首次调用 first 未交付。第一次补投只执行生产代码给出的延期更新；第二次才把消息交给消费者。
+        when(messages.retry(eq(endpoint.kind()), eq(n.noticeId()), any(BooleanSupplier.class)))
+                .thenAnswer(call -> {
+                    assertThat(call.getArgument(2, BooleanSupplier.class).getAsBoolean()).isTrue();
+                    return false;
+                }).thenAnswer(call -> {
+                    assertThat(call.getArgument(2, BooleanSupplier.class).getAsBoolean()).isTrue();
+                    delivered.set(call.getArgument(1, String.class));
+                    return true;
+                });
+        assertThat(tx.execute(t -> endpoint.receive(n)).getStatusCode().value()).isEqualTo(204);
+        verify(messages).first(endpoint.kind(), n.noticeId());
+        var recovery = new PaymentRecovery(db, ledger, messages, channel,
+                new PaymentLookupGate(db, new ReconcileBudget(settings.reconcile(), System::nanoTime), settings),
+                tx.getTransactionManager(), settings,
+                1, 64, Duration.ofMinutes(5), Duration.ofSeconds(1), Duration.ofSeconds(1));
+        try {
+            String due = "UPDATE ticket_payment_notice SET next_retry_at=0 WHERE notice_id=?";
+            db.sql(due).param(n.noticeId()).update();
+            recovery.notices();
+            assertThat(noticeStatus(n.noticeId())).isEqualTo("PENDING");
+            assertThat(ledger.snapshot(id).transactionId()).isNull();
+            assertThat(
+                    db.sql("SELECT next_retry_at>UNIX_TIMESTAMP(NOW(6)) FROM ticket_payment_notice WHERE notice_id=?")
+                            .param(n.noticeId()).query(Boolean.class).single())
+                    .isTrue();
+            recovery.notices();
+            verify(messages, times(1)).retry(eq(endpoint.kind()), eq(n.noticeId()), any(BooleanSupplier.class));
+            assertThat(delivered.get()).isNull();
+
+            db.sql(due).param(n.noticeId()).update();
+            recovery.notices();
+            assertThat(delivered.get()).isEqualTo(n.noticeId());
+            assertThat((Boolean) tx.execute(t -> endpoint.handle(delivered.get()))).isTrue();
+            assertThat((Boolean) tx.execute(t -> endpoint.handle(delivered.get()))).isTrue();
+            assertThat(noticeStatus(n.noticeId())).isEqualTo("DONE");
+            assertThat(ledger.snapshot(id).status()).isEqualTo("PAID_PENDING_ISSUE");
+            assertThat(ledger.snapshot(id).transactionId()).isEqualTo(paid.transactionId());
+            assertThat(db.sql("""
+                    SELECT confirmation_notice_id FROM ticket_payment
+                    WHERE order_id=? AND confirmation_source='NOTICE' AND received_cents=18000
+                    """)
+                    .param(id).query(String.class).single()).isEqualTo(n.noticeId());
+            assertThat(balance(id)).isZero();
+            recovery.notices();
+            verify(messages, times(2)).retry(eq(endpoint.kind()), eq(n.noticeId()), any(BooleanSupplier.class));
+            verify(messages).first("ISSUE_TICKET", Long.toString(id));
+        } finally {
+            recovery.shutdown();
+        }
+    }
+
+    /** 首次退款已在渠道提交但回复丢失，下一轮只查原 P 并结清原退款，迟到出票重放也不再归桶。
+     * @throws IOException 配置或核对渠道替身调用时发生通信异常
+     */
+    @Test
+    void recoversCommittedRefundByOriginalPaymentAfterResponseLoss() throws IOException {
+        long id = 107;
+        fixture(id);
+        String p = tx.execute(t -> ledger.prepare(id, ACTOR, "lost-refund")).paymentId();
+        tx.execute(t -> ledger.markSending(id, "lost-refund"));
+        var paid = receipt(id, p, "lost-refund", "PAID");
+        assertThat((Boolean) tx.execute(t -> ledger.apply(ledger.lock(id), paid, true))).isTrue();
+        tx.executeWithoutResult(t -> refunds.register(id));
+        assertThat(balance(id)).isEqualTo(1);
+        var refundRequest = new ChannelProtocol.Refund(paid.transactionId(), 18000);
+        var refunded = new ChannelProtocol.Statement(p, id, 18000, paid.deadline(), "REFUNDED", paid.attemptId(),
+                "PAID", paid.transactionId(), paid.paidAt(), UUID.randomUUID().toString(),
+                paid.paidAt().add(BigDecimal.ONE),
+                18000L, 18000L);
+        var channelLedger = new AtomicReference<ChannelProtocol.Statement>();
+        when(channel.call(p, refundRequest, "refund")).thenAnswer(call -> {
+            assertThat(channelLedger.compareAndSet(null, refunded)).isTrue();
+            throw new IOException("渠道全额退款已提交，模拟 HTTP 回复丢失");
+        });
+        when(channel.call(p, null)).thenAnswer(call -> channelLedger.get());
+
+        // 将本单下次到期设为零，由扫描器优先领取该单。
+        String due = "UPDATE ticket_refund SET next_retry_at=0 WHERE order_id=?";
+        db.sql(due).param(id).update();
+        refunds.scan();
+        assertThat(channelLedger.get().refundId()).isEqualTo(refunded.refundId());
+        assertThat(ledger.snapshot(id).status()).isEqualTo("REFUND_PENDING");
+        assertThat(db.sql("""
+                SELECT COUNT(*) FROM ticket_refund WHERE order_id=? AND refund_id IS NULL
+                AND attempts=1 AND next_retry_at>UNIX_TIMESTAMP(NOW(6))
+                """)
+                .param(id).query(Long.class).single()).isEqualTo(1);
+        verify(channel, never()).call(p, null);
+        var issuance = new TicketIssuance(jdbc, tx.getTransactionManager(), refunds, new SimpleMeterRegistry());
+        assertThat(issuance.handle(Long.toString(id))).isTrue();
+        assertThat(balance(id)).isEqualTo(1);
+
+        // 模拟另一实例的普通核实占用同一个 P。退款已到期，业务待办、实际次数均须保留。
+        db.sql(due).param(id).update();
+        db.sql("UPDATE ticket_payment SET next_verify_at=0 WHERE order_id=?").param(id).update();
+        var other = new PaymentLookupGate(db, new ReconcileBudget(settings.reconcile(), System::nanoTime), settings);
+        var ordinary = other.acquire(id, false);
+        assertThat(ordinary).isNotNull();
+        refunds.scan();
+        verify(channel, never()).call(p, null);
+        other.release(ordinary, true);
+        refunds.scan();
+        verify(channel, never()).call(p, null);
+        assertThat(db.sql("SELECT COUNT(*) FROM ticket_refund WHERE order_id=? AND attempts=1 AND next_retry_at=0")
+                .param(id).query(Integer.class).single()).isEqualTo(1);
+        // 仅在测试库推进原 P 的再次许可时刻，退款首个实际 GET 现在可执行。
+        db.sql("UPDATE ticket_payment SET verify_lease_until=0 WHERE order_id=?").param(id).update();
+        refunds.scan();
+        assertThat(ledger.snapshot(id).status()).isEqualTo("REFUNDED");
+        db.sql("UPDATE ticket_payment SET next_verify_at=0 WHERE order_id=?").param(id).update();
+        assertThat(other.acquire(id, false)).isNull();
+        assertThat(db.sql("""
+                SELECT COUNT(*) FROM ticket_refund WHERE order_id=? AND payment_id=? AND transaction_id=?
+                AND amount_cents=18000 AND refund_id=? AND refunded_at=? AND attempts=2 AND next_retry_at IS NULL
+                """)
+                .params(id, p, paid.transactionId(), refunded.refundId(), refunded.refundedAt()).query(Long.class)
+                .single()).isEqualTo(1);
+        verify(channel).call(p, refundRequest, "refund");
+        verify(channel).call(p, null);
+        tx.executeWithoutResult(t -> refunds.register(id));
+        assertThat(issuance.handle(Long.toString(id))).isTrue();
+        assertThat(balance(id)).isEqualTo(1);
+        assertThat(
+                db.sql("SELECT COUNT(*) FROM electronic_ticket WHERE order_id=?").param(id).query(Long.class).single())
+                .isZero();
     }
 
     /** 查本场原桶实际余额。

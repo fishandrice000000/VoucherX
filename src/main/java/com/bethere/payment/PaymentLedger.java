@@ -40,7 +40,7 @@ public class PaymentLedger {
      * @param issueDelay 首次出票检查延时
      */
     public PaymentLedger(JdbcClient db, OrderInventoryReturn inventory, PaymentSettings settings,
-            @Value("${bethere.recovery.issue-ticket.first-check-delay:5s}") Duration issueDelay) {
+            @Value("${bethere.recovery.issue-ticket.first-check-delay}") Duration issueDelay) {
         this.db = db;
         this.inventory = inventory;
         this.verifyDelay = seconds(settings.reconcile().firstCheckDelay(),

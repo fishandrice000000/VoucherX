@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在独立票务库发布一个真实场次，留下后续批次可以查回的原号。"""
+"""在独立部署按原号完成购票、收款、出票、验票及双库核对。"""
 import json
 import os
 import secrets
@@ -14,7 +14,9 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 STATE = Path(os.environ.get("BETHERE_STATE_DIR", Path.home() / "voucherx-runner/state/bethere"))
 RESULT = Path(os.environ["VOUCHERX_RESULT_DIR"])
-PORT = int(os.environ.get("BETHERE_PLATFORM_PORT", "18089"))
+PORT = int(subprocess.check_output(
+    ["bash", "-euc", 'source "$1"; printf "%s" "${BETHERE_PLATFORM_PORT:-18089}"',
+     "bethere-port", str(STATE / ".env")], text=True))
 BASE = f"http://127.0.0.1:{PORT}"
 COMPOSE = ["docker", "compose", "-p", "bethere", "--env-file", str(STATE / ".env")]
 FIXTURE = STATE / "smoke-order.json"
@@ -52,7 +54,7 @@ def wait_platform(process):
     raise TimeoutError("平台启动超时")
 
 
-def exercise(tokens):
+def exercise(tokens, platform_pid):
     now = datetime.now(timezone.utc)
     def window(hours):
         return {"start": (now - timedelta(minutes=5)).isoformat(), "end": (now + timedelta(hours=hours)).isoformat()}
@@ -125,18 +127,36 @@ def exercise(tokens):
     print(json.dumps({"stage":"payment", "orderId":order["id"], "payment":payment, "receipt":receipt,
                       "progress":progress["progress"], "notification":notice, "confirmedBy":source, "channelReceipt":channel}))
 
+    env = dict(os.environ, BETHERE_AUDIENCE_TOKEN=tokens[1], BETHERE_ORGANIZER_TOKEN=tokens[0])
+    client, ledger = RESULT / "client", RESULT / "ledger"
+    subprocess.run(["python3", "-B", "scripts/eval/bethere_driver.py", "smoke", "--base-url", BASE,
+                    "--fixture", str(FIXTURE), "--output", str(client)], cwd=ROOT, env=env, check=True)
+    subprocess.run(["python3", "-B", "scripts/eval/bethere_ledger.py", "snapshot", "--compose-env", str(STATE / ".env"),
+                    "--platform-pid", str(platform_pid), "--platform-log", str(RESULT / "platform.log"),
+                    "--fault-since", now.isoformat(), "--output", str(ledger)], cwd=ROOT, check=True)
+    verify = ["python3", "-B", "scripts/eval/bethere_ledger.py", "verify", str(ledger), "--client", str(client)]
+    with (ledger / "verification.json").open("x") as report:
+        subprocess.run(verify, cwd=ROOT, stdout=report, check=True)
+    verified = json.loads((ledger / "verification.json").read_text())
+    stage = verified["stages"]["requests"][0]
+    print(json.dumps({"stage": "checkin", "requestId": request, "orderId": order["id"],
+                      "ticketId": stage["ticketId"], "checkInNo": stage["checkInNo"],
+                      "checkedInAt": stage["checkedInAt"], "outcome": stage["outcome"],
+                      "issues": verified["issues"]}))
+
 
 def main():
     tokens = [secrets.token_hex(24), secrets.token_hex(24)]
-    auth = []
-    for i, (role, field, ident) in enumerate([("organizer", "organizer-id", 901), ("user", "user-id", 902)]):
-        prefix = f"--bethere.dev-auth.credentials[{i}]."
-        auth.extend([prefix + "token=" + tokens[i], prefix + "role=" + role, prefix + field + "=" + str(ident)])
+    credentials = [{"token": tokens[0], "role": "organizer", "organizer-id": 901},
+                   {"token": tokens[1], "role": "user", "user-id": 902}]
+    auth_settings = {"bethere": {"dev-auth": {"credentials": credentials}}}
+    environment = dict(os.environ, SPRING_APPLICATION_JSON=json.dumps(auth_settings))
     with (RESULT / "platform.log").open("w") as log:
-        process = subprocess.Popen([str(ROOT / "scripts/remote-test/run-bethere.sh"), "--bethere.order.payment-window=2h", *auth], stdout=log, stderr=log)
+        process = subprocess.Popen([str(ROOT / "scripts/remote-test/run-bethere.sh")],
+                                   stdout=log, stderr=log, env=environment)
         try:
             wait_platform(process)
-            exercise(tokens)
+            exercise(tokens, process.pid)
         finally:
             process.terminate()
             process.wait(timeout=30)

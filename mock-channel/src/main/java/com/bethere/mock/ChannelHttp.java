@@ -57,7 +57,7 @@ public class ChannelHttp {
                 || settings.faultInjection().hits("DECLINE", p.toString()));
         if (settings.faultInjection().hits("LOSE_REPLY", a)
                 || settings.faultInjection().hits("LOSE_REPLY", p.toString())) {
-            LOG.info("fault=LOSE_REPLY payment={} attempt={}", p, a);
+            ChannelFaultHit.record("pay", "LOSE_REPLY", p.toString(), a, null);
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         }
         return result;
@@ -103,6 +103,7 @@ public class ChannelHttp {
     private void before(String operation, UUID p, String a) {
         LOG.info("operation={} payment={} attempt={}", operation, p, a);
         if (settings.faultInjection().hits("UNAVAILABLE", p.toString())) {
+            ChannelFaultHit.record(operation, "UNAVAILABLE", p.toString(), a, null);
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         }
         try {

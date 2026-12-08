@@ -95,3 +95,7 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 ```
 
 渠道 Mock 的 Docker 构建上下文为独立 Maven 工程 `mock-channel/`。在 WSL 先打包该工程，再按[票务启动说明](../../README.md)启动专用 MySQL 和 Mock。
+
+单笔冒烟会在 WSL 启动并关闭一次平台 JVM。重复运行会读取同一夹具，重新验证原收款、原票及原验票回执。每次运行的 `ledger/verification.json` 保存逐笔资金和库存核对结果，`ledger/deployment.json` 保存两端 Flyway 版本、进程实际 CPU 掩码及启动预算。
+
+票务验收结果按独立编号回收。例如 `scripts/remote-test/collect.sh "$JOB" bt-001-checkin bt-001-1` 写入 `eval/bt-001-checkin/raw/bt-001-1/`。回收要求任务日志及实际退出码齐全。只有实际试次产生后才在评测索引登记编号。[票务驱动、采集和逐单核对](../eval/README.md#bethere-购票驱动与账实核对)

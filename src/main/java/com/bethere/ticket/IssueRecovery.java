@@ -30,9 +30,9 @@ public class IssueRecovery {
      * @throws IllegalArgumentException 批量或时间间隔不为正
      */
     public IssueRecovery(JdbcTemplate jdbc, BusinessMessages messages,
-            @Value("${bethere.recovery.issue-ticket.batch-size:64}") int batch,
-            @Value("${bethere.recovery.issue-ticket.retry-interval:10s}") Duration retry,
-            @Value("${bethere.recovery.issue-ticket.scan-delay:500ms}") Duration scan) {
+            @Value("${bethere.recovery.issue-ticket.batch-size}") int batch,
+            @Value("${bethere.recovery.issue-ticket.retry-interval}") Duration retry,
+            @Value("${bethere.recovery.issue-ticket.scan-delay}") Duration scan) {
         if (batch < 1 || !retry.isPositive() || !scan.isPositive()) {
             throw new IllegalArgumentException(
                     "bethere.recovery.issue-ticket.batch-size、retry-interval、scan-delay 须为正");
@@ -44,7 +44,7 @@ public class IssueRecovery {
     }
 
     /** 仅对到期仍未出票的订单提交延期，然后按同一订单号发送。 */
-    @Scheduled(fixedDelayString = "${bethere.recovery.issue-ticket.scan-delay:500ms}")
+    @Scheduled(fixedDelayString = "${bethere.recovery.issue-ticket.scan-delay}")
     public void retryDue() {
         var orders = jdbc.queryForList("""
                 SELECT id FROM ticket_order WHERE status='PAID_PENDING_ISSUE'

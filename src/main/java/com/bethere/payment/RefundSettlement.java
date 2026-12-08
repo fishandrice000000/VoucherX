@@ -29,7 +29,7 @@ public class RefundSettlement {
     /** 渠道 HTTP。 */
     private final ChannelClient channel;
     /** 查询退款结果与主动查、关单共用额度。 */
-    private final ReconcileBudget budget;
+    private final PaymentLookupGate lookup;
     /** 原单更新和本地退款结清同一事务。 */
     private final TransactionTemplate tx;
     /** 本批处理的原单上限。 */
@@ -42,22 +42,22 @@ public class RefundSettlement {
      * @param ledger 原订单锁和进度
      * @param db 普通池
      * @param channel 渠道客户端
-     * @param budget 主动查单许可
+     * @param lookup 与普通查、关单共享的持久租约及实例预算
      * @param manager 普通池事务
      * @param batch 每轮退款数
      * @param interval 再次核实间隔
      * @param delay 扫描周期
      */
     public RefundSettlement(OrderInventoryReturn inventory, PaymentLedger ledger, JdbcClient db,
-            ChannelClient channel, ReconcileBudget budget, PlatformTransactionManager manager,
-            @Value("${bethere.refund.batch-size:32}") int batch,
-            @Value("${bethere.refund.retry-interval:10s}") Duration interval,
-            @Value("${bethere.refund.scan-delay:1s}") Duration delay) {
+            ChannelClient channel, PaymentLookupGate lookup, PlatformTransactionManager manager,
+            @Value("${bethere.refund.batch-size}") int batch,
+            @Value("${bethere.refund.retry-interval}") Duration interval,
+            @Value("${bethere.refund.scan-delay}") Duration delay) {
         this.inventory = inventory;
         this.ledger = ledger;
         this.db = db;
         this.channel = channel;
-        this.budget = budget;
+        this.lookup = lookup;
         this.tx = new TransactionTemplate(manager);
         if (batch <= 0) {
             throw new IllegalArgumentException("bethere.refund.batch-size 必须为正");
@@ -97,37 +97,46 @@ public class RefundSettlement {
     }
 
     /** 首次直接发起原单退款，回复未知时下次先查 P，已退即在本地结清。 */
-    @Scheduled(fixedDelayString = "${bethere.refund.scan-delay:1s}")
+    @Scheduled(fixedDelayString = "${bethere.refund.scan-delay}")
     public void scan() {
         var rows = db.sql("""
-                SELECT order_id,payment_id,transaction_id,amount_cents,attempts FROM ticket_refund
-                WHERE next_retry_at<=UNIX_TIMESTAMP(NOW(6)) ORDER BY next_retry_at LIMIT ?
+                SELECT r.order_id,r.payment_id,r.transaction_id,r.amount_cents,r.attempts FROM ticket_refund r
+                JOIN ticket_payment p ON p.order_id=r.order_id
+                WHERE r.next_retry_at<=UNIX_TIMESTAMP(NOW(6))
+                AND (r.attempts=0 OR p.verify_lease_until IS NULL OR p.verify_lease_until<=UNIX_TIMESTAMP(NOW(6)))
+                ORDER BY r.next_retry_at LIMIT ?
                 """).param(batch).query(Due.class).list();
         for (var row : rows) {
-            int claimed = db.sql("""
-                    UPDATE ticket_refund SET next_retry_at=UNIX_TIMESTAMP(NOW(6))+?,attempts=attempts+1
-                    WHERE order_id=? AND attempts=? AND next_retry_at<=UNIX_TIMESTAMP(NOW(6))
-                    """).params(interval, row.orderId(), row.attempts()).update();
-            if (claimed == 1) {
-                settle(row);
-            }
+            settle(row);
         }
     }
 
-    /** 渠道查询与退款均在本地事务外，重放仅更新已确认的退款进度。
-     * @param row 已领取的退款
+    /** 已发送过的退款先领取原 P 核实机会，许可不足时保持退款行到期且不增加尝试数。
+     * @param row 到期的原单退款
      */
     private void settle(Due row) {
+        PaymentLookupGate.Lease lease = row.attempts() > 0 ? lookup.acquire(row.orderId(), true) : null;
+        if (row.attempts() > 0 && lease == null) {
+            return;
+        }
         try {
             Statement s = null;
-            if (row.attempts() > 0) {
-                if (!budget.acquire()) {
+            boolean queried = false;
+            try {
+                int claimed = db.sql("""
+                        UPDATE ticket_refund SET next_retry_at=UNIX_TIMESTAMP(NOW(6))+?,attempts=attempts+1
+                        WHERE order_id=? AND attempts=? AND next_retry_at<=UNIX_TIMESTAMP(NOW(6))
+                        """).params(interval, row.orderId(), row.attempts()).update();
+                if (claimed == 0) {
                     return;
                 }
-                try {
+                if (lease != null) {
+                    queried = true;
                     s = channel.call(row.paymentId(), null);
-                } finally {
-                    budget.release(true);
+                }
+            } finally {
+                if (lease != null) {
+                    lookup.release(lease, queried);
                 }
             }
             if (s == null || s.refundId() == null) {

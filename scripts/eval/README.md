@@ -1,4 +1,28 @@
-# VoucherX 评测
+# BeThere 与 VoucherX 评测
+
+## BeThere 购票驱动与账实核对
+
+[票务驱动](bethere_driver.py)从冻结的 UUIDv4 发起购票，使用同一个原号查订单、按原尝试号付款，也可继续验票并查原回执。每个客户端原号最多一笔 GET 在途，两次查询相隔至少 250 ms，HTTP 响应超时 4 s。测试账号和主办方凭据从环境变量读取。为同场的不同观众分别绑定账号和凭据。
+
+在 WSL 用一笔新购票检查服务接线时，先设置 `BETHERE_AUDIENCE_TOKEN` 和 `BETHERE_ORGANIZER_TOKEN`。输出目录须尚未存在。若已有跨批保存的原单，可向 smoke 传入 `--fixture fixture.json`，内容为含 `sessionId`、`requestId` 以及可选 `orderId`、`attemptId`、`checkInNo` 的对象。首次提交、付款及验票前即保存计划，HTTP 实发、状态、时间和原始正文写入 `http.jsonl`。
+
+```bash
+python3 scripts/eval/bethere_driver.py smoke --base-url http://127.0.0.1:18089 --output results/client
+python3 scripts/eval/bethere_ledger.py snapshot --compose-env "$HOME/voucherx-runner/state/bethere/.env" --output results/ledger
+python3 scripts/eval/bethere_ledger.py verify results/ledger --client results/client > results/verification.json
+```
+
+[账实复算](bethere_ledger.py)从专用票务验收库和渠道库分别取只读一致性快照，用于本轮独占的两份账本。停发并排空后采集，覆盖包括停发后到账的全部渠道实收、所有电子票和平台退款。平台按原申请核对账号、场次、原订单和来源桶，对每场和每桶分别核对库存。每条验票回执按原票校验主办方及入场时间，要求不早于出票，且落在含开始、不含截止的场次入场窗口。渠道分别读取应付额、独立的实收列 `received_cents` 和实退列 `refunded_cents`。复算逐笔比对平台应收、已确认实收及已确认退款，核对两端唯一成功的付款尝试 (P,A)。回调确认时，原通知须对应这笔成功尝试。复算按原交易核对到账截止、出票或预期全额退款。输出逐号异常和两端笔数、金额，异常返回非零。健康轮禁止退款替代出票，故障轮按事前指定的原订单逐项传 `--expected-refund ORDER_ID`。
+
+复算按原号列出计划、客户端实发、已观测到的服务端入口、首次预占到达、MySQL 受理/锁票、渠道实收、平台确认、出票和客户端首见票。HTTP 无回执时，服务端是否到达留待服务端记录核实。平台库与渠道库不能取得一个跨库快照。跨进程耗时只在提供 `--clock-tolerance-ms` 且两库相对采集机的时钟偏差上下界均在容限内时计算。采集应与客户端位于同一 WSL 主机。按 `confirmation_source` 区分回调和回查。NOTICE 取原通知入库到平台确认的时差，RECONCILE 在两端时钟通过后计算渠道实收到主动核实确认的时差。可用 `--recovery-events events.json` 提供驱动同机实际解除故障的申请号到 Unix 纳秒映射，按该原号首次查见终态计量恢复。渠道只持久记录是否收到回调收悉和发送次数，HTTP 确切往返耗时需从渠道日志或追踪另取。续办既有原单时，仅有本次重放时刻，原首次提交到锁票的时长留空。若续办时首次观察已经有票，同样保留首见边界未知。主库的时间取自事务内写入的字段，提交后可见，不能精确标出物理 COMMIT 返回时刻。用 verify 的 `--window START_EPOCH_S END_EPOCH_S` 可按同一半开窗口分别统计实际扣桶建单与出票数及速率。snapshot 加 `--platform-pid PID` 可在启动平台的 WSL 主机记录独立 JVM 的实际 CPU 掩码。同时传入 `--platform-log PATH` 可从平台和独立 Mock 的启动日志采集各自的生效配置。部署快照保留两个库的 Flyway 版本、代码版本、Git 状态、容器资源预算和实际 CPU 掩码。Mock 的逐次注入命中写入 `channel-faults.jsonl`，包含实际时刻、原号与故障位置。正式轮可传 `--fault-since` 和带时区的本轮开始时刻来过滤早期事件。冻结的故障清单随相应任务归档。
+
+冻结计划用 `plan --seed 23 --count 2 --spacing-ms 250 --token-env AUDIENCE_1 --token-env AUDIENCE_2 --action pay --output plan.json`，执行用 `run --base-url URL --session ID --plan plan.json --workers 2 --output OUTPUT`。同号重提交可加 `--copies 2`，每个原号生成两行同时刻的独立 POST 计划。两个命令均通过 `python3 scripts/eval/bethere_driver.py` 调用。动作 submit 仅提交，lock 轮询至锁票，pay 继续付款与查票，checkin 再核实入场回执。配对使用相同的计划和种子，每场使用独立部署及场次。[单笔与离线回归](test_bethere.py)核对冻结输入、资金反例、票额、健康／故障退款规则和回收目录。
+
+每个计划行有独立的 `submissionNo`。驱动在 `http.jsonl` 记录该行每次购票 POST 的计划时刻、实际起止、状态与响应，冒烟重试会递增 `postAttempt`。
+`submissions.json` 保留每行的最终提交结果，包括本地出错而未发出的行。首次取得原号的成功提交后，驱动为该原号启动一个后续任务，串行查询并按计划最多发起一次付款。若同原号行设置了不同行为，使用第一条要求走到最远阶段的行所指定的付款和验票原号。
+`outcomes.json` 记录每个原号的最终结果。复算分别汇总计划 POST 数、实际发出的 POST 数（含重试）、原号数和实发原号数，锁票、出票及首见耗时每原号只计一次。
+
+## VoucherX 历史评测
 
 `run.py` 启动独立的 MySQL、Redis 和 RocketMQ，运行打包后的 VoucherX，按预生成时刻回放请求。各轮使用相同逻辑账号、请求顺序和新建活动，重新准备预发券并清空隔离库内上一轮数据。结束时清理本次创建的容器、网络和临时卷。每轮保存请求计划、原始回执、应用日志、采样、计量快照、数据库计数及独立主库末态。
 

@@ -6,6 +6,9 @@ import java.util.UUID;
 import java.util.concurrent.*;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.*;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -66,6 +69,34 @@ class ChannelLedgerIT {
         assertThat(ledger.query(p).status()).isEqualTo("REFUNDED");
         assertThat(db.sql("SELECT COUNT(*) FROM channel_notification WHERE payment_id=?").param(p.toString())
                 .query(Integer.class).single()).isEqualTo(2);
+    }
+
+    /** 新拒付提交后记录一次，同号重放、关闭墓碑和事务回滚不计为新命中。
+     * @param output 本次用例的日志
+     */
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void countsOnlyCommittedNewDeclines(CapturedOutput output) {
+        var p = UUID.randomUUID();
+        var b = new ChannelProtocol.Binding(44, 18000, new BigDecimal("3100000000"));
+        tx.execute(t -> {
+            ledger.pay(p, "rolled-back", b, true);
+            t.setRollbackOnly();
+            return null;
+        });
+        tx.execute(t -> ledger.pay(p, "a", b, true));
+        tx.execute(t -> ledger.pay(p, "a", b, true));
+        tx.execute(t -> ledger.close(p, b));
+        tx.execute(t -> ledger.pay(p, "after-close", b, true));
+        var events = ChannelFaultHitTest.events(output);
+        assertThat(events).hasSize(1);
+        var event = events.get(0);
+        assertThat(event.get("paymentId").asString()).isEqualTo(p.toString());
+        assertThat(event.get("attemptId").asString()).isEqualTo("a");
+        assertThat(event.get("operation").asString()).isEqualTo("pay");
+        assertThat(event.get("mode").asString()).isEqualTo("DECLINE");
+        assertThat(db.sql("SELECT notice_id FROM channel_notification WHERE payment_id=? AND attempt_id='a'")
+                .param(p.toString()).query(String.class).single()).isEqualTo(event.get("noticeId").asString());
     }
 
     /** 先到的关闭指令会阻止迟到付款，截止时起不再创建实收。 */

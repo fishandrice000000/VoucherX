@@ -9,6 +9,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -86,6 +88,16 @@ public class ChannelLedger {
         String notice = UUID.randomUUID().toString();
         db.sql("INSERT INTO channel_notification(notice_id,payment_id,attempt_id,payload,next_send_at) VALUES(?,?,?,?,UTC_TIMESTAMP(6))")
                 .params(notice, id, a, json.writeValueAsString(new Notice(notice, outcome))).update();
+        if ("DECLINED".equals(result)) {
+            // 本次新尝试的拒付与待回调一同提交后才记命中，重放已有尝试在前面已经返回。
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                /** 只有本次新拒付的事务已提交才有可核对的渠道事实。 */
+                @Override
+                public void afterCommit() {
+                    ChannelFaultHit.record("pay", "DECLINE", id, a, notice);
+                }
+            });
+        }
         return outcome;
     }
 

@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.Optional;
 
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -44,19 +45,29 @@ public class BreakerConfiguration {
      */
     static CircuitBreaker load(Environment environment, String operation) {
         String key = "bethere.breaker." + operation + ".";
-        var bind = Binder.get(environment);
         try {
-            var breaker = new DependencyCircuitBreaker(
-                    bind.bind(key + "window", Duration.class).orElse(Duration.ofSeconds(10)),
-                    bind.bind(key + "cooldown", Duration.class).orElse(Duration.ofSeconds(3)),
-                    bind.bind(key + "minimum-calls", Integer.class).orElse(8),
-                    bind.bind(key + "failure-percent", Integer.class).orElse(50),
-                    bind.bind(key + "half-open-probes", Integer.class).orElse(2));
-            return bind.bind(key + "enabled", Boolean.class).orElse(true) ? breaker : Bypass.INSTANCE;
+            Settings settings = Binder.get(environment).bindOrCreate("bethere.breaker." + operation, Settings.class);
+            var breaker = new DependencyCircuitBreaker(settings.window(), settings.cooldown(), settings.minimumCalls(),
+                    settings.failurePercent(), settings.halfOpenProbes());
+            return settings.enabled() ? breaker : Bypass.INSTANCE;
         } catch (IllegalArgumentException invalid) {
             throw new IllegalArgumentException(
                     key + "window/cooldown/minimum-calls/half-open-probes 须为正，failure-percent 须在 1 至 100", invalid);
         }
+    }
+
+    /**
+     * MQ 和新付款建立各自的熔断器时采用的绑定契约，启动快照按相同契约读取。
+     * @param enabled 是否启用熔断
+     * @param window 故障样本窗口
+     * @param cooldown 打开后的冷却时间
+     * @param minimumCalls 最少样本数
+     * @param failurePercent 故障比例阈值
+     * @param halfOpenProbes 半开试探总数
+     */
+    record Settings(@DefaultValue("true") boolean enabled, @DefaultValue("10s") Duration window,
+            @DefaultValue("3s") Duration cooldown, @DefaultValue("8") int minimumCalls,
+            @DefaultValue("50") int failurePercent, @DefaultValue("2") int halfOpenProbes) {
     }
 
     /** 对照模式允许调用通过，始终报告关闭。 */

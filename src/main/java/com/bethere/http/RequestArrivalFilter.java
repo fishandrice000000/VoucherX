@@ -57,6 +57,7 @@ public final class RequestArrivalFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
         Instant arrived = clock.instant();
         request.setAttribute(ARRIVED_AT, arrived);
+        response.setHeader("X-BeThere-Received-At", arrived.toString());
         if (purchaseEntryDetails && "POST".equals(request.getMethod())
                 && request.getRequestURI().endsWith("/purchase-requests")) {
             PurchaseEntryProbe entry = PurchaseEntryProbe.sampled(arrived);

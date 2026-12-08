@@ -31,7 +31,7 @@ public class NoticeLedger {
      * @param firstDelay 首次检查等待
      */
     public NoticeLedger(JdbcClient db, PaymentLedger ledger, ObjectMapper json,
-            @Value("${bethere.recovery.payment-notice.first-check-delay:5s}") Duration firstDelay) {
+            @Value("${bethere.recovery.payment-notice.first-check-delay}") Duration firstDelay) {
         this.db = db;
         this.ledger = ledger;
         this.json = json;

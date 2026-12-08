@@ -47,6 +47,14 @@ bethere.dev-auth.credentials[1].user-id=102
 
 独立的 `mock-channel` 服务使用 `channel-mysql` 和渠道自己的 Flyway V1。默认回调平台的 `/api/payment-notifications`，通知收悉后按原号经 MQ 确认收款。变更平台端口时一并修改 `BETHERE_CALLBACK_URL`。渠道池默认为 2–16 个连接。可在票务部署的 `.env` 设置 `BETHERE_MOCK_ENV_FILE` 指向独立的渠道环境文件，覆盖 `BETHERE_MOCK_*`、连接池或回调重试参数。未付关单、已付待出票和全额退款进度均由原订单裁决。
 
+## 取票与验票
+
+平台确认收款后按原订单异步出票。观众用购票原号查询 `GET /api/purchase-requests/{requestId}`。看到 `ISSUED` 时，`order.ticketId` 即为该订单的电子票号。验票后用同一原号可查到 `CHECKED_IN` 和同一张票。
+
+主办方调用 `POST /api/organizer/check-ins`，提交 `{"ticketId":123,"requestNo":"gate-001"}`。成功回执保存原验票号、票号和 `checkedInAt`。终端可用 `GET /api/organizer/check-ins?requestNo=gate-001` 查回本主办方的原回执。原号同票重复提交返回相同回执。
+
+通过 WSL [远程测试入口](scripts/remote-test/README.md)运行单笔冒烟。每个任务目录的 `client/` 保存逐次 HTTP 回执，`ledger/` 保存平台库与渠道库快照、资源配置以及逐原号核对结果。[票务发生器与资金库存复算](scripts/eval/README.md)
+
 ## 验证与历史
 
 在 WSL 执行 `mvn -B test` 运行单元测试，`mvn -B verify` 同时运行组件测试。远程执行和回收入口见[远程测试指南](scripts/remote-test/README.md)。券版交接源码保存在 Git 提交 `8213fee`，原场实测见[历史评测索引](eval/README.md)。

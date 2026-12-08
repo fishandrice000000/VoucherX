@@ -34,29 +34,31 @@ public class CallbackDelivery {
         this.db = db;
         this.settings = settings;
         this.client = HttpClient.newBuilder().connectTimeout(settings.callback().connectTimeout()).build();
-        LOG.info("callback={} artificialDelay={} fault={}", settings.callback(), settings.artificialDelay(),
-                settings.faultInjection());
+
     }
 
     /**
      * 一条已经提交的待回调快照。
      * @param noticeId 原通知号
      * @param paymentId 支付单号
+     * @param attemptId 该通知对应的付款尝试
      * @param payload 固化的 JSON
      * @param sentCount 已领取的发送次数
      */
-    public record Due(String noticeId, String paymentId, String payload, int sentCount) {
+    public record Due(String noticeId, String paymentId, String attemptId, String payload, int sentCount) {
     }
 
     /** 只有成功更新尝试计数的进程才能发送，当次发送前崩溃仍受总次数约束。 */
     @Scheduled(fixedDelay = 100)
     public void scan() {
         var cb = settings.callback();
-        for (Due due : db.sql("""
-                SELECT notice_id,payment_id,CAST(payload AS CHAR) AS payload,sent_count FROM channel_notification
-                 WHERE acknowledged=FALSE AND sent_count<? AND next_send_at<=UTC_TIMESTAMP(6)
-                 ORDER BY next_send_at LIMIT 32
-                """).param(cb.maxAttempts()).query(Due.class).list()) {
+        for (Due due : db
+                .sql("""
+                        SELECT notice_id,payment_id,CONVERT(attempt_id USING utf8mb4) AS attempt_id,CAST(payload AS CHAR) AS payload,sent_count FROM channel_notification
+                         WHERE acknowledged=FALSE AND sent_count<? AND next_send_at<=UTC_TIMESTAMP(6)
+                         ORDER BY next_send_at LIMIT 32
+                        """)
+                .param(cb.maxAttempts()).query(Due.class).list()) {
             if (!slots.tryAcquire()) {
                 return;
             }
@@ -89,11 +91,13 @@ public class CallbackDelivery {
     /** 发出单次通知，失败时从本次实际结束计时。
      * @param due 已原子领取本次发送权的记录
      */
-    private void deliver(Due due) {
+    void deliver(Due due) {
         boolean ok = false;
         try {
-            if (!settings.faultInjection().hits("DROP_CALLBACK", due.paymentId())
-                    && !settings.faultInjection().hits("DROP_CALLBACK", due.noticeId())) {
+            if (settings.faultInjection().hits("DROP_CALLBACK", due.paymentId())
+                    || settings.faultInjection().hits("DROP_CALLBACK", due.noticeId())) {
+                ChannelFaultHit.record("callback", "DROP_CALLBACK", due.paymentId(), due.attemptId(), due.noticeId());
+            } else {
                 var http = HttpRequest.newBuilder(settings.callbackUrl()).timeout(settings.callback().callTimeout())
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(due.payload())).build();

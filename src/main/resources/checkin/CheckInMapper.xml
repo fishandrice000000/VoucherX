@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.bethere.checkin.CheckInMapper">
+    <resultMap id="checkin" type="com.bethere.checkin.TicketCheckIn">
+        <constructor>
+            <idArg name="ticketId" column="ticket_id" javaType="_long"/>
+            <arg name="organizerId" column="organizer_id" javaType="_long"/>
+            <arg name="requestNo" column="request_no" javaType="string"
+                 typeHandler="com.bethere.common.Utf8RequestNoTypeHandler"/>
+            <arg name="checkedInAt" column="checked_in_at" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="admissionWindow" type="com.bethere.session.TimeWindow">
+        <constructor>
+            <arg name="start" column="admission_start" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+            <arg name="end" column="admission_end" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="ticketTerms" type="com.bethere.checkin.CheckInMapper$TicketTerms">
+        <constructor>
+            <arg name="organizerId" column="organizer_id" javaType="_long"/>
+            <arg name="admissionWindow" resultMap="admissionWindow" javaType="com.bethere.session.TimeWindow"/>
+            <arg name="issuedAt" column="issued_at" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+        </constructor>
+    </resultMap>
+
+    <select id="findByRequest" resultMap="checkin">
+        SELECT ticket_id, organizer_id, request_no, checked_in_at
+        FROM ticket_checkin
+        WHERE organizer_id = #{organizerId}
+          AND request_no = #{requestNo,jdbcType=VARBINARY,typeHandler=com.bethere.common.Utf8RequestNoTypeHandler}
+    </select>
+
+    <select id="findTicketTerms" resultMap="ticketTerms">
+        SELECT a.organizer_id, a.admission_start, a.admission_end, c.issued_at
+        FROM electronic_ticket c
+        JOIN ticket_session a ON a.id = c.session_id
+        WHERE c.id = #{ticketId}
+    </select>
+
+    <select id="findByTicket" resultMap="checkin">
+        SELECT ticket_id, organizer_id, request_no, checked_in_at
+        FROM ticket_checkin
+        WHERE ticket_id = #{ticketId}
+    </select>
+
+    <insert id="insert">
+        INSERT INTO ticket_checkin (ticket_id, organizer_id, request_no, checked_in_at)
+        VALUES (#{ticketId}, #{organizerId},
+                #{requestNo,jdbcType=VARBINARY,typeHandler=com.bethere.common.Utf8RequestNoTypeHandler},
+                #{checkedInAt,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler})
+    </insert>
+    <update id="markCheckedIn">
+        UPDATE ticket_order o
+        JOIN electronic_ticket t ON t.order_id = o.id
+        SET o.status = 'CHECKED_IN'
+        WHERE t.id = #{ticketId} AND o.status = 'ISSUED'
+    </update>
+</mapper>

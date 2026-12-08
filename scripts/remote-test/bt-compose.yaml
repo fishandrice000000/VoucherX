@@ -1,0 +1,98 @@
+# 运行器为每一场生成独立 project、私有 env、Broker 配置及命名卷。
+x-mysql: &mysql
+  image: mysql:8.0
+  healthcheck:
+    test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql -h127.0.0.1 -u"$$MYSQL_USER" "$$MYSQL_DATABASE" -e "SELECT 1"']
+    interval: 2s
+    timeout: 3s
+    retries: 45
+services:
+  mysql:
+    <<: *mysql
+    cpuset: 4-7
+    environment:
+      MYSQL_DATABASE: bethere
+      MYSQL_USER: bethere
+      MYSQL_PASSWORD: ${BETHERE_DB_PASSWORD:?}
+      MYSQL_ROOT_PASSWORD: ${BETHERE_DB_ROOT_PASSWORD:?}
+    ports: ["127.0.0.1:23316:3306"]
+    volumes: [platform-data:/var/lib/mysql]
+  channel-mysql:
+    <<: *mysql
+    cpuset: 22-23
+    environment:
+      MYSQL_DATABASE: bethere_channel
+      MYSQL_USER: bethere_channel
+      MYSQL_PASSWORD: ${BETHERE_CHANNEL_PASSWORD:?}
+      MYSQL_ROOT_PASSWORD: ${BETHERE_CHANNEL_ROOT_PASSWORD:?}
+    volumes: [channel-data:/var/lib/mysql]
+  mock-channel:
+    image: bethere-eval-mock:${BT_MOCK_TAG:?}
+    build: ${BT_SOURCE_DIR:?}/mock-channel
+    cpuset: 20-21
+    depends_on:
+      channel-mysql: {condition: service_healthy}
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://channel-mysql:3306/bethere_channel
+      SPRING_DATASOURCE_USERNAME: bethere_channel
+      SPRING_DATASOURCE_PASSWORD: ${BETHERE_CHANNEL_PASSWORD:?}
+      BETHERE_MOCK_CALLBACKURL: http://${BT_CALLBACK_GATEWAY:?}:28092/api/payment-notifications
+    env_file: ${BT_MOCK_SETTINGS:?}
+    ports: ["127.0.0.1:28090:8080"]
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "echo >/dev/tcp/127.0.0.1/8080"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+  redis:
+    image: redis:7.4-alpine
+    cpuset: 4-7
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports: ["127.0.0.1:26389:6379"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.3.4
+    cpuset: 4-7
+    command: ["sh","mqnamesrv"]
+    environment: {HEAP_OPTS: "-Xms128m -Xmx256m -Xmn64m"}
+    ports: ["127.0.0.1:29876:9876"]
+    healthcheck:
+      test: ["CMD","bash","-ec","echo >/dev/tcp/127.0.0.1/9876"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+  rocketmq-broker:
+    image: bethere-eval-broker:5.3.4
+    build: ${BT_SOURCE_DIR:?}/docker/rocketmq
+    cpuset: 4-7
+    command: ["sh","mqbroker","-c","/home/rocketmq/broker.conf"]
+    environment:
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      HEAP_OPTS: "-Xms512m -Xmx512m -Xmn128m -XX:MaxDirectMemorySize=512m"
+    volumes: ["${BT_BROKER_CONF:?}:/home/rocketmq/broker.conf:ro", "mq-data:/home/rocketmq/store"]
+    depends_on:
+      rocketmq-namesrv: {condition: service_healthy}
+    ports: ["127.0.0.1:32912:32911"]
+    healthcheck:
+      test: ["CMD","bash","-ec","echo >/dev/tcp/127.0.0.1/32911"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+  collector:
+    profiles: [otel]
+    image: otel/opentelemetry-collector-contrib:0.128.0
+    cpuset: 10-11
+    user: "${BT_UID:?}:${BT_GID:?}"
+    network_mode: host
+    command: ["--config=/collector.yaml"]
+    volumes: ["${BT_SOURCE_DIR:?}/eval/002-otel-impact/collector.yaml:/collector.yaml:ro", "${BT_OTEL_DIR:?}:/data"]
+volumes:
+  platform-data:
+  channel-data:
+  redis-data:
+  mq-data:

@@ -65,3 +65,7 @@ jq '.rounds[] | {round, steady_http_spans}' "$otel_archives/$otel_5/trace-review
 任意查询可以保存为 SQL 文件，通过 `query --sql` 执行一条 `SELECT`。先从[查询索引](queries/README.md)选模板，再按实际问题修改筛选条件。需要复核 002 或 004 原报告时，使用各自的历史入口。[002 复核脚本](../002-otel-impact/check-traces.py) · [004 复核脚本](../004-otel-capacity/check-traces.py)
 
 入口见 [analyze.py](analyze.py)，表和视图定义见 [schema.sql](schema.sql)，OTLP JSON 展开见 [import-spans.sql](import-spans.sql)。用 `"$otel_python" -B eval/otel-analysis/test_analyze.py -v` 验证小型归档、窗口边界、跨 trace 关联和中断回滚。
+
+## BeThere 票务试次
+
+归档单场目录含 `trial.json`、`client/run.json`、`platform.log` 和 `otel/`。将上文 `prepare` 的报告路径换成这一级目录即可导入。窗口从正式起点起算，终点取该场正式段秒数，排空和预热保留在整场 span 中。bt-002、bt-003 的两侧均使用 5% 采样。SQL 诊断继续使用[操作延迟](queries/operation-latency.sql)等现有查询。业务评分与逐原号资金核对见[票务实验运行说明](../../scripts/eval/bethere-experiments.md)。

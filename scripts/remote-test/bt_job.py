@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""在持有源码锁的 WSL 作业中部署、运行、回收一场或整批票务实验。"""
+
+import argparse
+import contextlib
+import gzip
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+EVAL = ROOT / "scripts/eval"
+sys.path.insert(0, str(EVAL))
+from bt_plan import BATCHES, COUNTS, trial_config
+from bt_observe import api
+
+JAR = ROOT / "target/bethere-0.1.0-SNAPSHOT.jar"
+MOCK = ROOT / "mock-channel/target/bethere-mock-channel-0.1.0-SNAPSHOT.jar"
+COMPOSE = HERE / "bt-compose.yaml"
+TOPIC = "BeThere_TicketWork"
+JAVA = ["-Xms256m", "-Xmx768m", "-XX:ActiveProcessorCount=4"]
+MASKS = {
+    "mysql": "4-7",
+    "redis": "4-7",
+    "rocketmq-broker": "4-7",
+    "rocketmq-namesrv": "4-7",
+    "channel-mysql": "22-23",
+    "mock-channel": "20-21",
+    "collector": "10-11",
+}
+
+
+def run(*args, **kwargs):
+    return subprocess.run(list(map(str, args)), check=True, **kwargs)
+
+
+def output(*args, **kwargs):
+    return run(*args, stdout=subprocess.PIPE, text=True, **kwargs).stdout.strip()
+
+
+def write(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def mask(pid):
+    rows = Path(f"/proc/{pid}/status").read_text().splitlines()
+    return next(s.split()[1] for s in rows if s.startswith("Cpus_allowed_list:"))
+
+
+def until(fn, child=None, timeout=90):
+    end = time.monotonic() + timeout
+    err = None
+    while time.monotonic() < end:
+        if child and child.poll() is not None:
+            raise RuntimeError(f"子进程提前退出 {child.returncode}")
+        try:
+            result = fn()
+            if result:
+                return result
+        except (OSError, ValueError) as exc:
+            err = exc
+        time.sleep(0.15)
+    raise TimeoutError(f"等待接线就绪超时 {err}")
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=35)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def start(stack, log, *args, env=None):
+    stream = stack.enter_context(log.open("x"))
+    proc = subprocess.Popen(list(map(str, args)), stdout=stream, stderr=subprocess.STDOUT, env=env)
+    stack.callback(stop, proc)
+    return proc
+
+
+def inspect_services(compose):
+    ids = output(*compose, "ps", "-q").split()
+    info = json.loads(output("docker", "inspect", *ids))
+    result = {}
+    for row in info:
+        service = row["Config"]["Labels"]["com.docker.compose.service"]
+        pid = row["State"]["Pid"]
+        result[service] = dict(
+            pid=pid, mask=mask(pid), image=row["Image"], configured=row["HostConfig"]["CpusetCpus"]
+        )
+        if result[service]["mask"] != MASKS[service]:
+            raise RuntimeError(f"CPU 掩码错误 {service} {result[service]}")
+    return result
+
+
+def drain_queues(raw, platform):
+    """等待异步回调退出并观察所有有效队列，包括快照时 SDK 尚未持久提交位点的尾部。"""
+    deadline = time.monotonic() + 10
+    while True:
+        sample = api("lockdiagnostics?broker=true")
+        local = {q["queue"]: q for q in sample.get("queues", [])}
+        broker = sample.get("brokerQueues", [])
+        write(raw / "final-queues.json", sample)
+        if len(local) == len(broker) == 8 and all(
+            not local[q["queue"]]["cached"]
+            and not local[q["queue"]]["callbacks"]
+            and (q["maxOffset"] == 0 or q["maxOffset"] == local[q["queue"]]["localConsumedOffset"])
+            for q in broker
+        ):
+            return
+        if platform.poll() is not None or time.monotonic() >= deadline:
+            return
+        time.sleep(0.25)
+
+
+def collector_counters(path):
+    with urllib.request.urlopen("http://127.0.0.1:18888/metrics", timeout=3) as reply:
+        path.write_bytes(reply.read())
+
+
+def archive_broker(raw, classes):
+    with (raw / "broker.tsv").open("x") as out, (raw / "broker-reader.log").open("x") as log:
+        run(
+            "taskset",
+            "-c",
+            "10-11",
+            "java",
+            "-cp",
+            f"{classes}:{classes}/*",
+            "BtTopicEvidence",
+            "127.0.0.1:29876",
+            TOPIC,
+            "8",
+            stdout=out,
+            stderr=log,
+            timeout=300,
+        )
+    queues = {}
+    completed = False
+    with (raw / "broker.jsonl").open("x") as data, (raw / "broker.tsv").open() as lines:
+        for line in lines:
+            row = line.rstrip().split("\t")
+            if row[0] == "QUEUE":
+                q, begin, end = map(int, row[1:])
+                queues[q] = dict(q=q, begin=begin, end=end, read=0)
+            elif row[0] == "MESSAGE":
+                _, q, offset, store, key, kind, origin = row
+                queues[int(q)]["read"] += 1
+                data.write(
+                    json.dumps(
+                        dict(
+                            queue=int(q),
+                            offset=int(offset),
+                            storeMs=int(store),
+                            id=key,
+                            kind=kind,
+                            origin=origin,
+                        )
+                    )
+                    + "\n"
+                )
+            elif row == ["END", "8"]:
+                completed = True
+    if not completed or set(queues) != set(range(8)) or any(v["end"] != v["read"] for v in queues.values()):
+        raise ValueError("八条 Broker 队列的冻结位点不完整")
+    write(raw / "broker-queues.json", list(queues.values()))
+
+
+def freeze_build(classes):
+    stamp = "-Dproject.build.outputTimestamp=" + output("git", "show", "-s", "--format=%ct", "HEAD")
+    run("mvn", "-B", "-ntp", stamp, "-DskipTests", "clean", "package")
+    run("mvn", "-B", "-ntp", stamp, "-f", "mock-channel/pom.xml", "-DskipTests", "clean", "package")
+    with ZipFile(JAR) as bundle:
+        for item in bundle.namelist():
+            if item.startswith("BOOT-INF/lib/") and item.endswith(".jar"):
+                (classes / Path(item).name).write_bytes(bundle.read(item))
+    run("javac", "-cp", str(classes) + "/*", "-d", classes, HERE / "BtTopicEvidence.java")
+
+
+def wait_topic(compose, raw):
+    # Broker 的容器内回环端口是 NameServer 路由公布的地址，WSL 客户端同端口经转发器。
+    admin = [*compose, "exec", "-T", "rocketmq-broker", "sh", "mqadmin"]
+    deadline = time.monotonic() + 180
+    create = [
+        "updateTopic",
+        "-b",
+        "127.0.0.1:32911",
+        "-n",
+        "rocketmq-namesrv:9876",
+        "-t",
+        TOPIC,
+        "-r",
+        "8",
+        "-w",
+        "8",
+    ]
+    inspect = ["topicRoute", "-n", "rocketmq-namesrv:9876", "-t", TOPIC]
+    configured = False
+    with (raw / "topic-admin.log").open("x", buffering=1) as log:
+        while time.monotonic() < deadline:
+            command = inspect if configured else create
+            print(time.time_ns(), *command, file=log)
+            try:
+                res = subprocess.run(
+                    [*admin, *command],
+                    stdout=subprocess.PIPE,
+                    stderr=log,
+                    text=True,
+                    timeout=max(1, min(25, deadline - time.monotonic())),
+                )
+            except subprocess.TimeoutExpired:
+                print("本次命令超时", file=log)
+            else:
+                print(res.stdout, file=log)
+                if res.returncode == 0 and not configured:
+                    configured = True
+                    continue
+                if res.returncode == 0 and '"queueDatas"' in res.stdout:
+                    # RocketMQ 在其他字段使用非标准 Set 字面量，只解码队列数组。
+                    suffix = res.stdout.split('"queueDatas"', 1)[1].split(":", 1)[1].lstrip()
+                    route, _ = json.JSONDecoder().raw_decode(suffix)
+                    if len(route) == 1 and (route[0]["readQueueNums"], route[0]["writeQueueNums"]) == (
+                        8,
+                        8,
+                    ):
+                        return route
+            time.sleep(1)
+    raise RuntimeError("Broker 在 180 秒内未确认业务主题的 8 读/8 写队列，详见 topic-admin.log")
+
+
+def trial(raw, state, env, t, classes):
+    state.mkdir(mode=0o700, parents=True, exist_ok=False)
+    project = "bteval" + secrets.token_hex(8)
+    compose = ["docker", "compose", "-p", project, "-f", str(COMPOSE), "--env-file", str(state / ".env")]
+    env = dict(
+        env,
+        BT_PROJECT=project,
+        BT_COMPOSE_FILE=str(COMPOSE),
+        BT_ENV_FILE=str(state / ".env"),
+        BT_STATE_DIR=str(state),
+        BT_BASE_URL="http://127.0.0.1:28089",
+        BT_AUTH_SECRET=secrets.token_hex(32),
+    )
+    raw.mkdir()
+    write(raw / "trial.json", t)
+    gateway = output(
+        "docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"
+    )
+    (state / "broker.conf").write_text(
+        (ROOT / "docker/rocketmq/broker.conf").read_text().replace("listenPort=11911", "listenPort=32911")
+    )
+    (state / "broker.conf").chmod(0o644)
+    (state / "mock.env").touch()
+    otel = raw / "otel"
+    otel.mkdir()
+    config = dict(
+        BT_SOURCE_DIR=ROOT,
+        BT_MOCK_TAG=digest(MOCK)[:24],
+        BT_UID=os.getuid(),
+        BT_GID=os.getgid(),
+        BT_CALLBACK_GATEWAY=gateway,
+        BT_BROKER_CONF=state / "broker.conf",
+        BT_OTEL_DIR=otel,
+        BT_MOCK_SETTINGS=state / "mock.env",
+    )
+    for key in (
+        "BETHERE_DB_PASSWORD",
+        "BETHERE_DB_ROOT_PASSWORD",
+        "BETHERE_CHANNEL_PASSWORD",
+        "BETHERE_CHANNEL_ROOT_PASSWORD",
+    ):
+        config[key] = secrets.token_hex(24)
+    (state / ".env").write_text("".join(f"{k}={v}\n" for k, v in config.items()))
+    opts = ["--batch", t["batch"], "--trial", str(t["trial"]), "--kind", t["kind"]]
+    if t["case"]:
+        opts.extend(["--case", t["case"]])
+    run(
+        sys.executable,
+        "-B",
+        EVAL / "bt_plan.py",
+        "credentials",
+        *opts,
+        "--output",
+        state / "auth.tsv",
+        env=env,
+    )
+    phases = {}
+    errors = []
+
+    def phase(name):
+        phases[name] = time.time_ns()
+        write(raw / "deployment-phases.json", phases)
+        print(name, raw.name, flush=True)
+
+    def attempt(name, action):
+        try:
+            action()
+        except Exception as exc:
+            errors.append([name, str(exc)])
+            print("采集或执行失败", name, str(exc), flush=True)
+
+    use_otel = bool(t["otelRatio"])
+    profile = ["--profile", "otel"] if use_otel else []
+    props = dict(t["app"])
+    props.update(
+        {
+            "bethere.eval.credentials-file": str(state / "auth.tsv"),
+            "bethere.eval.delivery-generation": "trial",
+            "bethere.eval.lock-pacing": "true",
+            "bethere.observation.lock-diagnostics": "true",
+            "management.endpoints.web.exposure.include": "health,lockpacing,lockdiagnostics,evalsample",
+            "spring.datasource.url": "jdbc:mysql://127.0.0.1:23316/bethere",
+            "spring.datasource.username": "bethere",
+            "spring.datasource.password": config["BETHERE_DB_PASSWORD"],
+            "bethere.redis.uri": "redis://127.0.0.1:" + ("26391" if t["batch"] == "bt-010" else "26389"),
+            "bethere.mq.nameserver": "127.0.0.1:29876",
+            "bethere.payment.channel-base-url": "http://127.0.0.1:28091",
+            "server.port": "28089",
+            "server.address": "127.0.0.1",
+        }
+    )
+    if t["batch"] == "bt-007":
+        props["bethere.eval.reserve-uri"] = "redis://127.0.0.1:26390"
+    java_env = dict(env, SPRING_APPLICATION_JSON=json.dumps(props))
+    jvm = JAVA.copy()
+    if use_otel:
+        agent = Path.home() / "voucherx-runner/state/opentelemetry-javaagent-2.28.1.jar"
+        if not agent.exists():
+            run(
+                "mvn",
+                "-B",
+                "-ntp",
+                "dependency:copy",
+                "-Dartifact=io.opentelemetry.javaagent:opentelemetry-javaagent:2.28.1",
+                "-DoutputDirectory=" + str(state),
+            )
+            downloaded = state / agent.name
+            if digest(downloaded) != "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589":
+                raise ValueError("下载的 OTel Java Agent 摘要不符")
+            os.replace(downloaded, agent)
+        if digest(agent) != "faa89bdeebf9b1f52be4a4374689176717b02a59df2d8f8b6eb9aa39f9292589":
+            raise ValueError("OTel Java Agent 2.28.1 摘要不符")
+        jvm.append("-javaagent:" + str(agent))
+        java_env.update(
+            OTEL_TRACES_SAMPLER="parentbased_traceidratio",
+            OTEL_TRACES_SAMPLER_ARG="0.05",
+            OTEL_SERVICE_NAME="bethere",
+            OTEL_TRACES_EXPORTER="otlp",
+            OTEL_LOGS_EXPORTER="none",
+            OTEL_METRICS_EXPORTER="none",
+            OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf",
+            OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:14318",
+        )
+    phase("deployStart")
+    # 项目名来自本轮随机生成，不接受外部传入的既有项目名。Compose 的 down 只作用于本项目。
+    try:
+        with contextlib.ExitStack() as stack:
+            run(*compose, *profile, "up", "--build", "-d", "--wait", "--wait-timeout", "180")
+            proxy = start(
+                stack,
+                raw / "proxy.log",
+                "taskset",
+                "-c",
+                "10-11",
+                sys.executable,
+                "-B",
+                HERE / "bt_proxy.py",
+                "--out",
+                raw,
+                "--callback-bind",
+                gateway,
+                *(["--fixture"] if t["kind"] == "directed" else []),
+            )
+            until(lambda: (raw / "proxy.ready").exists(), proxy)
+            queues = wait_topic(compose, raw)
+            if use_otel:
+                collector_counters(otel / "before.prom")
+            platform = start(
+                stack,
+                raw / "platform.log",
+                "taskset",
+                "-c",
+                "4-7",
+                "java",
+                *jvm,
+                "-jar",
+                JAR,
+                "--spring.profiles.active=test",
+                env=java_env,
+            )
+            until(lambda: api("health").get("status") == "UP", platform)
+            until(lambda: len(api("lockdiagnostics?broker=false").get("queues", [])) == 8, platform)
+            containers = inspect_services(compose)
+            runtime = dict(
+                project=project,
+                revision=output("git", "rev-parse", "HEAD"),
+                queues=queues,
+                jvm=jvm,
+                requestedApp=t["app"],
+                artifacts={p.name: digest(p) for p in (JAR, MOCK)},
+                containers=containers,
+                otelRatio=t["otelRatio"],
+                parentMask=mask(os.getpid()),
+                masks={k: v["mask"] for k, v in containers.items()},
+                pids={k: v["pid"] for k, v in containers.items()},
+            )
+            for k, pid in [("platform", platform.pid), ("proxy", proxy.pid)]:
+                runtime["masks"][k] = mask(pid)
+                runtime["pids"][k] = pid
+            otel_environ = {}
+            for entry in Path(f"/proc/{platform.pid}/environ").read_bytes().split(b"\0"):
+                key, _, value = entry.partition(b"=")
+                if key in (
+                    b"OTEL_TRACES_SAMPLER",
+                    b"OTEL_TRACES_SAMPLER_ARG",
+                    b"OTEL_EXPORTER_OTLP_ENDPOINT",
+                ):
+                    otel_environ[key.decode()] = value.decode()
+            runtime["actualOtel"] = otel_environ
+            runtime["jvmActual"] = output("jcmd", str(platform.pid), "VM.flags")
+            runtime["topology"] = output("lscpu", "-e=CPU,CORE,SOCKET,ONLINE")
+            write(raw / "runtime.json", runtime)
+            observer = start(
+                stack,
+                raw / "observer.log",
+                "taskset",
+                "-c",
+                "10-11",
+                sys.executable,
+                "-B",
+                HERE / "bt_observe.py",
+                raw,
+                env=env,
+            )
+            until(lambda: (raw / "observer.ready").exists(), observer)
+            runtime["masks"]["collector-process"] = mask(observer.pid)
+            phase("deployEnd")
+            if t["kind"] not in ("smoke", "directed"):
+                time.sleep(60)
+            phase("restEnd")
+            driver_mask = "8,12,14,16,18" if t["batch"] == "bt-010" else "8-9"
+            driver = start(
+                stack,
+                raw / "driver.log",
+                "taskset",
+                "-c",
+                driver_mask,
+                sys.executable,
+                "-B",
+                EVAL / "bt_drive.py",
+                "--out",
+                raw,
+                env=env,
+            )
+            until(lambda: mask(driver.pid) == driver_mask, driver, 5)
+            runtime["masks"]["driver"] = mask(driver.pid)
+            write(raw / "runtime.json", runtime)
+            exit_code = driver.wait()
+            (raw / "driver.exit").write_text(str(exit_code) + "\n")
+            if exit_code:
+                errors.append(["driver", exit_code])
+            phase("driverEnd")
+            attempt("pacing", lambda: write(raw / "pacing.json", api("lockpacing")))
+            attempt("queues", lambda: drain_queues(raw, platform))
+            stop(observer)
+            attempt(
+                "snapshot",
+                lambda: run(
+                    sys.executable,
+                    "-B",
+                    EVAL / "bethere_ledger.py",
+                    "snapshot",
+                    "--compose-env",
+                    state / ".env",
+                    "--compose-file",
+                    COMPOSE,
+                    "--project",
+                    project,
+                    "--platform-pid",
+                    platform.pid,
+                    "--platform-log",
+                    raw / "platform.log",
+                    "--output",
+                    raw / "snapshot",
+                ),
+            )
+            stop(platform)
+            if use_otel:
+                attempt("collector", lambda: collector_counters(otel / "after.prom"))
+            attempt("broker", lambda: archive_broker(raw, classes))
+            if proxy.poll() is not None or any(
+                json.loads(s)["event"] == "error" for s in (raw / "proxy.jsonl").open()
+            ):
+                errors.append(["proxy", "代理退出或出现协议错误"])
+            phase("cleanupStart")
+    finally:
+        with (raw / "services.log").open("x") as log:
+            attempt("serviceLogs", lambda: run(*compose, *profile, "logs", "--no-color", stdout=log))
+        attempt("cleanup", lambda: run(*compose, *profile, "down", "--volumes", "--timeout", "15"))
+        phase("cleanupEnd")
+        write(raw / "execution-errors.json", errors)
+    if (otel / "traces.jsonl").exists():
+        with (otel / "traces.jsonl").open("rb") as src, gzip.open(otel / "traces.jsonl.gz", "xb") as dst:
+            shutil.copyfileobj(src, dst)
+        (otel / "traces.jsonl").unlink()
+    if use_otel and not (otel / "traces.jsonl.gz").is_file():
+        errors.append(["otel", "缺少诊断导出"])
+    report = raw / "report.json"
+    attempt(
+        "score", lambda: run(sys.executable, "-B", EVAL / "bt_score.py", "round", raw, "--output", report)
+    )
+    write(raw / "execution-errors.json", errors)
+    if errors:
+        raise RuntimeError(f"本场存在 {len(errors)} 项执行或采集错误，见 {raw.name}/execution-errors.json")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch", required=True, choices=BATCHES)
+    parser.add_argument("--trial", default="all")
+    parser.add_argument(
+        "--kind", choices=["smoke", "directed", "prerun", "formal", "rerun"], default="formal"
+    )
+    parser.add_argument("--case")
+    args = parser.parse_args()
+    out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
+    runner = Path.home() / "voucherx-runner"
+    if out.parent != runner / "results" or ROOT != runner / "src":
+        raise RuntimeError("需要从 WSL 独立源码副本和 start-job.sh 任务目录启动")
+    os.umask(0o077)
+
+    def interrupted(*_):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, interrupted)
+    trials = range(1, COUNTS[BATCHES.index(args.batch)] + 1) if args.trial == "all" else [int(args.trial)]
+    series = [trial_config(args.batch, n, args.kind, args.case) for n in trials]
+    write(out / "selection.json", series)
+    work = runner / "state" / "bt-experiments" / out.name
+    work.mkdir(parents=True)
+    with TemporaryDirectory(dir=work) as temp:
+        classes = Path(temp)
+        freeze_build(classes)
+        failures = []
+        for t in series:
+            key = f"{args.batch}-{args.kind}-{t['trial']:02}" + ("-" + args.case if args.case else "")
+            raw = out / key
+            try:
+                trial(raw, work / key, os.environ, t, classes)
+                code = 0
+            except Exception as exc:
+                import traceback
+
+                traceback.print_exc()
+                failures.append([key, str(exc)])
+                code = 1
+            raw.mkdir(exist_ok=True)
+            (raw / "exit.status").write_text(str(code) + "\n")
+            with (raw / "sha256.json").open("x") as checks:
+                json.dump(
+                    {
+                        str(p.relative_to(raw)): digest(p)
+                        for p in sorted(raw.rglob("*"))
+                        if p.is_file() and p.name != "sha256.json"
+                    },
+                    checks,
+                    indent=2,
+                )
+            if failures:
+                break
+    write(out / "failures.json", failures)
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

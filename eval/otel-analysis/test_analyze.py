@@ -61,6 +61,17 @@ class AnalysisTest(unittest.TestCase):
                           "startTimeUnixNano": str(START + offset), "endTimeUnixNano": str(START + offset + 10**6)})
         return json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}) + "\n"
 
+    def test_bethere_uses_client_formal_window(self):
+        report = self.root / "one-job" / "bt-002-formal-01"
+        (report / "client").mkdir(parents=True)
+        (report / "otel").mkdir()
+        (report / "trial.json").write_text(json.dumps({"otelRatio": 0.05, "load": {"formalSeconds": 1}}))
+        (report / "client/run.json").write_text(json.dumps({"epochNs": START}))
+        with gzip.open(report / "otel/traces.jsonl.gz", "wt") as stream:
+            stream.write(self.spans())
+        entry, = self.cli("prepare", report, "--db", self.db)["rounds"]
+        self.assertEqual((3, START, 0.05), (entry["span_count"], entry["steady_start_ns"], entry["sample_rate"]))
+
     def test_boundary_counts_and_idempotency(self):
         report = self.archive("first", [("same", True, self.spans())])
         first = self.cli("prepare", report, "--db", self.db)

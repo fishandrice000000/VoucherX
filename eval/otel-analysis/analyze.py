@@ -43,7 +43,8 @@ def read_json(path):
 
 def steady_window(report, row):
     if "start_at_epoch" in row and "end_at_epoch" in row:
-        return (ns(row["start_at_epoch"]), ns(row["end_at_epoch"]), "steady-summary.json")
+        return (ns(row["start_at_epoch"]), ns(row["end_at_epoch"]),
+                "client/run.json + trial.json" if row.get("bethere") else "steady-summary.json")
     if not (report.parent.name == "raw" and report.parent.parent.name == "002-otel-impact"):
         raise ValueError("归档缺少稳态起止时间")
     summary = read_json(report / row["round"] / "summary.json")
@@ -145,7 +146,7 @@ def import_round(db, report, row, run_id, rate):
     start, end, window_source = steady_window(report, row)
     if start >= end:
         raise ValueError("稳态起点必须早于终点")
-    collector = report / "collector" / round_name
+    collector = report / "otel" if row.get("bethere") else report / "collector" / round_name
     span_path = collector / "traces.jsonl.gz"
     count = None
     if span_path.is_file():
@@ -160,7 +161,7 @@ def import_round(db, report, row, run_id, rate):
     else:
         status = "present" if count else "empty"
     before, after, matches = collector_evidence(collector, count)
-    app_log = report / round_name / "app.log"
+    app_log = report / "platform.log" if row.get("bethere") else report / round_name / "app.log"
     dropped, errors = import_events(db, app_log, run_id, round_name)
     pending_window = row.get("pending_growth_window_seconds", 10 if "pending_last_minus_first" in row else None)
     db.execute(
@@ -192,7 +193,17 @@ def prepare(args):
     report = args.report.resolve()
     archive = report.parent
     run_id = args.run or (archive.parent.name if archive.name == "raw" else archive.name)
-    selection = [row for row in read_json(report / "steady-summary.json")["rounds"]
+    if (report / "trial.json").is_file():
+        trial = read_json(report / "trial.json")
+        timing = read_json(report / "client/run.json")
+        start = Decimal(timing["epochNs"]) / 10**9
+        rate = trial["otelRatio"]
+        candidates = [{"round": report.name, "bethere": True, "otel": bool(rate), "rate": rate,
+                       "start_at_epoch": start, "end_at_epoch": start + trial["load"]["formalSeconds"]}]
+        run_id = args.run or archive.name + "-" + report.name
+    else:
+        candidates = read_json(report / "steady-summary.json")["rounds"]
+    selection = [row for row in candidates
                  if args.round is None or row["round"] == args.round]
     if not selection:
         raise ValueError("归档中没有匹配的轮次")
@@ -213,7 +224,7 @@ def prepare(args):
                 reused.append(name)
                 continue
             try:
-                import_round(db, report, row, run_id, sample_rate(sampling, name))
+                import_round(db, report, row, run_id, row.get("rate", sample_rate(sampling, name)))
             except (OSError, ValueError, KeyError, duckdb.Error) as error:
                 raise ValueError(f"导入轮次 {name} 失败，{error}") from error
             imported.append(name)

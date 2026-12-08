@@ -13,13 +13,14 @@ def receipt(archive, job, number):
     root = archive / "report"
     status = int((archive / "exit.status").read_text())
     results = []
+    planned = cases("cooldown" if number == "019-2" else "b1")
     if number == "019-0":
         expected = [("smoke", root)]
     else:
         attempts = read(root/"attempts.json") if (root/"attempts.json").exists() else []
         expected = [(r["name"],root/r["directory"]) for r in attempts]
         seen = {k for k,_ in expected}
-        expected.extend((c["name"], root/c["name"]) for c in cases() if c["name"] not in seen)
+        expected.extend((c["name"], root/c["name"]) for c in planned if c["name"] not in seen)
     for name, work in expected:
         result = work / "result.json"
         if not result.exists():
@@ -32,11 +33,13 @@ def receipt(archive, job, number):
         results.append({"case":name,"directory":work.name,"recorded":True,"measurement_valid":not rebuilt["invalid"],
                         "violations":rebuilt["violations"],"business_pass":rebuilt["business_pass"]})
     compare = root / "comparisons.json"
-    if compare.exists() and comparisons(root,cases()) != read(compare):
+    if compare.exists() and comparisons(root, planned) != read(compare):
         raise ValueError("接收端配对结果与原回执不同")
-    if number == "019-1" and status == 0:
-        if not compare.is_file() or len({r["case"] for r in results if r["recorded"]}) != len(cases()):
+    if number in ("019-1", "019-2") and status == 0:
+        if not compare.is_file() or {r["case"] for r in results if r["recorded"]} != {c["name"] for c in planned}:
             raise ValueError("正式任务报告成功，但归档缺少正式试次或配对回执")
+        if number == "019-2" and not read(compare)["pairs"][0]["eligible"]:
+            raise ValueError("冷却时间配对未通过计量或正确性校验")
     if number == "019-0" and (status or not results[0].get("measurement_valid") or results[0].get("violations")):
         raise ValueError("夜间预检没有完整通过")
     containers = (archive / "containers-after.txt").read_text().splitlines()
@@ -50,7 +53,7 @@ def receipt(archive, job, number):
     return dict(job=job, exit_status=status, verified_at=datetime.now(timezone.utc).isoformat(),
                 sha256_verified=True, timesync_after=clock, remaining_owned_containers=leftovers, manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
                 files=len(manifest.read_text().splitlines()), completed=len({r["case"] for r in results if r["recorded"]}),
-                expected=1 if number=="019-0" else len(cases()), rows=results)
+                expected=1 if number=="019-0" else len(planned), rows=results)
 
 
 if __name__ == "__main__":

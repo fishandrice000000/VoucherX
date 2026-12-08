@@ -24,3 +24,20 @@ AIMD 初始 200/s、范围 10–300/s。保留 500 笔硬保护，4 个核销连
 在已同步并构建的 WSL 副本执行 `python3 -B eval/019-dependency-breaker/b1.py plan` 查看排程，`python3 -B -m unittest discover -s eval/019-dependency-breaker` 验证计划。每场保留原计划、实发、按原号发送/储存/受理/发券证据、失败原因及核销结果。只有时钟、发生器或积压采样计量无效时追加一次同配置试次，保留首场。准备阶段的容器或路由故障会保留日志，静置后重建一次；仍失败就停止批次并回收诊断。业务违规保留证据，不因效果较差或错过尖峰而重跑。
 
 夜间预检归档为 `raw/019-0`，正式批次为 `raw/019-1`。报告中的正常场与历史试次不混用。入口和核销 P99、核销成功率、终态 P99、最终排空采用[现行指标门槛](../metrics.md)。
+
+## 019-2 MQ 冷却时间配对
+
+沿用 F1 的同一冻结输入。依次运行 3 秒和 1 秒冷却各一场，正式段第 30–60 秒注入故障，场间静置 60 秒。两场均开启 AIMD 和 MQ 熔断，配对复核要求应用有效配置的唯一差异为 `voucherx.claim.delivery.breaker-cooldown`。记录故障解除到首次成功发送、旧申请发券完成、恢复头 30 秒的新券和实际丢弃的发送次数。
+
+在同步后用 `python3 -B eval/019-dependency-breaker/b1.py plan --suite cooldown` 查看计划。在 WSL 使用 [start-job.sh](../../scripts/remote-test/start-job.sh) 持锁构建和运行，例如在 WSL 源码副本执行以下命令。
+
+```bash
+scripts/remote-test/start-job.sh b1-cooldown bash -euc '
+    python3 -B -m unittest discover -s eval/019-dependency-breaker
+    mvn -B -DskipTests clean package
+    exec scripts/remote-test/with-clock-sync-paused.sh python3 -B \
+        eval/019-dependency-breaker/b1.py batch --suite cooldown --out "$VOUCHERX_RESULT_DIR/report"
+'
+```
+
+使用 [collect.sh](../../scripts/remote-test/collect.sh) 回收至 `raw/019-2`，校验远端 SHA-256 清单并用 [archive.py](archive.py) 逐场复算。

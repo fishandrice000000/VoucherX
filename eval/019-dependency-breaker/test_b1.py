@@ -61,6 +61,22 @@ class TestB1(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "归档缺少正式试次"):
                 receipt(archive, "sample", "019-1")
 
+    def test_cooldown_pair_changes_only_mq_cooldown(self):
+        baseline, tuned = cases("cooldown")
+        key = "voucherx.claim.delivery.breaker-cooldown"
+        with tempfile.TemporaryDirectory() as parent:
+            _, old = settings(baseline, Path(parent) / baseline["name"], JAR)
+            _, new = settings(tuned, Path(parent) / tuned["name"], JAR)
+        self.assertEqual(old.options.workload.logical_sha256, new.options.workload.logical_sha256)
+        self.assertEqual(old.options.seconds, new.options.seconds)
+        self.assertEqual((30, 30), (baseline["offset"], baseline["duration"]))
+        self.assertEqual((baseline["offset"], baseline["duration"]), (tuned["offset"], tuned["duration"]))
+        previous = dict(old.options.effective_app)
+        candidate = dict(new.options.effective_app)
+        self.assertEqual(("3s", "1s"), (previous.pop(key), candidate.pop(key)))
+        self.assertEqual(8, candidate["voucherx.claim.delivery.breaker-minimum"])
+        self.assertEqual(previous, candidate)
+
     def test_cohort_waiting_at_deadline(self):
         row = dict(kind="claim",request_id=RID,status=202,start_s=0,done_s=.01)
         summary = cohort([row],{RID:1},{RID:31},30,{})

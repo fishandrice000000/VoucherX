@@ -228,14 +228,45 @@ def review(out):
                 evidence=write_detail)
 
 
+def compare_cooldown(out, cases, directories, outcomes):
+    before, after = [case["name"] for case in cases]
+    pair = dict(case=after, against=before, comparison="cooldown", eligible=False)
+    if before not in outcomes or after not in outcomes:
+        return pair
+    baseline, tuned = [outcomes[name] for name in (before, after)]
+    inputs = [read(out / directories[name] / "inputs.json") for name in (before, after)]
+    key = "voucherx.claim.delivery.breaker-cooldown"
+    configs = [meta["config"].copy() for meta in inputs]
+    cooldowns = [config.pop(key) for config in configs]
+    pair["eligible"] = (
+        cooldowns == [case["cooldown"] for case in cases]
+        and configs[0] == configs[1]
+        and all(inputs[0][key] == inputs[1][key] for key in ("commit", "seconds"))
+        and baseline["inputs"] == tuned["inputs"] and baseline["jar"] == tuned["jar"]
+        and all(not row["invalid"] and not row["violations"] for row in (baseline, tuned))
+    )
+    if pair["eligible"]:
+        pair.update(
+            delta_wire_drops=tuned["actual_wire_drops"] - baseline["actual_wire_drops"],
+            delta_first_confirmed_s=tuned["first_confirmed_after_s"] - baseline["first_confirmed_after_s"],
+            delta_drain_release_s=(tuned["drain_release"]["max_ms"] - baseline["drain_release"]["max_ms"]) / 1000,
+            delta_post30_new=(tuned["periods"]["post30"]["cohort_granted_before_end"]
+                              - baseline["periods"]["post30"]["cohort_granted_before_end"]),
+        )
+    return pair
+
+
 def comparisons(out, cases):
     outcomes = {}
     attempts = read(out/"attempts.json") if (out/"attempts.json").is_file() else []
     selected = {attempt["name"]:attempt["directory"] for attempt in attempts}
+    directories = {case["name"]: selected.get(case["name"], case["name"]) for case in cases}
     for case in cases:
-        p = out / selected.get(case["name"],case["name"]) / "result.json"
+        p = out / directories[case["name"]] / "result.json"
         if p.is_file():
             outcomes[case["name"]] = read(p)
+    if "cooldown" in cases[0]:
+        return {"pairs": [compare_cooldown(out, cases, directories, outcomes)]}
     pairs = []
     for case in cases:
         if case["arm"]=="A":

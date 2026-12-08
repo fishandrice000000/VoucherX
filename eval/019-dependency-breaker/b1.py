@@ -30,7 +30,10 @@ RANDOM_GROUPS = [(131702, 20, "ABC"), (131703, 106, "CBA"), (131705, 42, "BCA"),
                  (131701, 2, "ACB"), (131704, 24, "CAB")]
 
 
-def cases():
+def cases(suite="b1"):
+    if suite == "cooldown":
+        return [dict(name=f"F1-{seconds}s", seed=19001, arm="A", warmup=90,
+                     offset=30, duration=30, cooldown=f"{seconds}s") for seconds in (3, 1)]
     items = []
     for kind, groups in [("F", [(19001, 30, "AB"), (19002, 30, "BA"), (19003, 30, "AB")]),
                          ("R", RANDOM_GROUPS)]:
@@ -72,6 +75,8 @@ def settings(case, out, jar):
     if case["arm"] == "C":
         app["voucherx.claim.admission.adaptive"] = False
         app["voucherx.claim.redis.tokens-per-second"] = 210
+    if "cooldown" in case:
+        app["voucherx.claim.delivery.breaker-cooldown"] = case["cooldown"]
     args = configure({"config": path, "out": out, "jar": jar}, ROOT, document_override=doc)
     trial = args.rounds["b1"]
     opts = trial.options
@@ -275,12 +280,15 @@ def worker(case, out, jar, *, preparation_only=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("plan","worker","preflight-random","batch","review"))
-    parser.add_argument("--case", choices=[r["name"] for r in [SMOKE, *cases()]])
+    parser.add_argument("--suite", choices=("b1", "cooldown"), default="b1")
+    all_cases = [SMOKE, *cases(), *cases("cooldown")]
+    parser.add_argument("--case", choices=[r["name"] for r in all_cases])
     parser.add_argument("--out", type=Path)
     parser.add_argument("--jar", type=Path, default=JAR)
     args = parser.parse_args()
+    planned = cases(args.suite)
     if args.action == "plan":
-        print(json.dumps(cases(), indent=2))
+        print(json.dumps(planned, indent=2))
         return 0
     out = args.out.resolve()
     if args.action == "review":
@@ -290,14 +298,14 @@ def main():
     if args.action == "preflight-random":
         return worker(next(c for c in cases() if c["name"] == "R5-C"), out, args.jar, preparation_only=True)
     if args.action == "worker":
-        case = next(r for r in [SMOKE,*cases()] if r["name"] == args.case)
+        case = next(r for r in all_cases if r["name"] == args.case)
         return worker(case, out, args.jar)
     from review import comparisons
     out.mkdir(parents=True, exist_ok=False)
-    write_json(out / "plan.json", cases())
+    write_json(out / "plan.json", planned)
     results = []
     preparation_failed = False
-    for case in cases():
+    for case in planned:
         name = case["name"]
         for attempt in range(1, 3):
             directory = name if attempt == 1 else name + "-repeat"
@@ -325,9 +333,11 @@ def main():
                 break
         if preparation_failed:
             break
-    write_json(out / "comparisons.json", comparisons(out, cases()))
+    compared = comparisons(out, planned)
+    write_json(out / "comparisons.json", compared)
     chosen = {row["name"]:row["code"] for row in results}
-    return int(len(chosen) != len(cases()) or any(chosen.values()))
+    return int(len(chosen) != len(planned) or any(chosen.values())
+               or (args.suite == "cooldown" and not compared["pairs"][0]["eligible"]))
 
 
 if __name__ == "__main__":

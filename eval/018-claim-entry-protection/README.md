@@ -24,3 +24,44 @@ SQL 计数和恢复步骤见 [HTTP 组件用例](../../src/test/java/com/voucher
 - 同一份源码临时暂停 WSL 校时后复验，14 项 TOML 配置测试、35 项 Java 单元测试及 96 项组件测试全部通过，校时已恢复。用例核对前台等待 3 秒、历史原号按 32 条分页、旧绑定按 1 条分页，以及 Redis 实际接收的扫描提示 7 和认领、续约的 TTL。[完整回执](raw/018-7/task.log)
 
 新版 A2 正式混合负载已通过 600 笔原号巡检发券验收。单实例每秒 1,000 个全新号时的实际 SQL QPS、普通池借用等待与 HTTP 尾延迟留待独立容量试验。[017-4 正式验收](../017-idempotency/017-4.md)
+
+## D1 单热门活动入口读容量对照
+
+一对包含旧版 `30181ad` 和新版 `eefa5bd` 各一场。两版在独立临时中间件上重放同一组用户、申请号和相对到达时刻。活动有 10 万张券、128 桶，换桶预算 16。固定令牌 210/s，积压硬保护 500，发券并发 18，普通池 32/40、核销池 0/4，补发间隔 500ms、每批 64 笔。两版使用相同的 CPU 分组、HTTP 长连接和真实鉴权逻辑。测试凭据在建索引前一次展开，正式用户、预热用户、开场和恢复探针用户互相独立。
+
+| 入口 | 用途 |
+| --- | --- |
+| [sync-d1-inputs.sh](sync-d1-inputs.sh) · [d1_build.py](d1_build.py) | 从主工作区导出两版固定源码，校验摘要，在 WSL 临时目录插入探针并构建，记录源码及制品摘要 |
+| [D1ReadProbe.java](D1ReadProbe.java) | 按原号记录提交服务入口、过滤器与活动路由结果、真正下发的两类 MyBatis 查询，以及 Lua 令牌余额不足的结果 |
+| [d1.py](d1.py) | 展开计划、执行一对、校验配置与探针阳性对照、采集回执及普通池指标、停压后排空并以新用户领券核销 |
+| [d1_review.py](d1_review.py) | 从原始请求、SQL 时间戳及 MySQL 快照，复算每万实发的前置读、两类尾延迟、普通池借用等待及业务对账 |
+| [D1ProbeCheck.java](D1ProbeCheck.java) · [test_d1.py](test_d1.py) | 离线检查实际 MyBatis 处理器和 JDBC 替身、计量归属、漏发或错券反例，以及合成配对归档 |
+
+首笔冷活动提交和同号查回分别校准活动读和申请读探针。预热 45 秒 × 50/s、45 秒 × 100/s，等待已受理申请排空，单列库存基线。新版在正式段前核对位图长度、就绪进程和热路由绑定。正式段仅有 120 秒 × 1,000/s 的全新 POST，每个账号、原号只发送一次。两场分别记录计划、实发、服务入口、令牌耗尽以及新版可信阴性且路由命中的次数。每万笔前置读以实际发出的 POST 作分母，SQL 每秒数按真实语句时刻统计。HTTP 延迟从客户端实际起发到回包，普通池等待报告借用耗时均值、等待者采样峰值与超时数。普通池窗口覆盖全部正式请求返回。文件中的 `guard` 表示积压许可未放行，`token` 表示 Lua 令牌耗尽。
+
+发生器沿用 100ms 迟发预算，漏发、两场逻辑计划不同、入口计量缺失或校准未覆盖两类点查，均保留原件并标记无效。成功受理逐号核对 MySQL 的成功申请、同账号同活动来源券和库存净扣减。对未知回执执行原号 GET，停压后核对 MySQL 待发、Redis 在途和 MQ 位点。恢复探针用另一合格账号从本场活动剩余库存领券，核销并按商家原号查回。首场业务违规或无效时保留现场回执并停止配对。两场业务与计量均通过后才计算配对差值。
+
+WSL 持锁完成两版构建、真实 MyBatis 处理器与 JDBC 替身检查、6 项合成数据验收。两版各展开 6,750 笔预热和 120,000 笔正式请求，计划摘要均为 `d072dcfe5d72bc11d62a15f5192038778f4ad8e0c435745eb900e5ef3aef916e`。018-0 归档设施回执，018-8 预留给正式配对。[构建日志](raw/018-0/pair-01/task.log) · [最终设施检查](raw/018-0/pair-02/task.log) · [两版制品摘要](raw/018-0/pair-02/build.json)
+
+### 使用
+
+在主工作区预览并应用常规源码同步，再执行 `eval/018-claim-entry-protection/sync-d1-inputs.sh` 同步冻结的两个历史源码包。WSL 上从副本根目录运行下列设施检查。构建目标采用新目录，重复使用已验收的制品时可直接执行 plan 和离线检查。
+
+```sh
+scripts/remote-test/start-job.sh d1-facility bash -ec '
+  cd eval/018-claim-entry-protection
+  state="$HOME/voucherx-runner/state/d1"
+  python3 -B d1.py build "$state/sources" "$state/build-v1"
+  python3 -B d1.py plan "$state/build-v1"
+  python3 -B test_d1.py probe "$state/build-v1/old.jar" "$state/build-v1/current.jar"
+  python3 -B -m unittest -v test_d1
+'
+```
+
+获准实测后，WSL 的正式入口如下。单场有效性回执位于 `report/{old,current}/result.json`，配对回执在 `report/result.json`。主机使用 `scripts/remote-test/collect.sh JOB 018-claim-entry-protection 018-8 pair-01` 回收；离线复算入口为 `python3 -B eval/018-claim-entry-protection/d1.py review <归档目录>/report`。
+
+```sh
+scripts/remote-test/start-job.sh d1-pair scripts/remote-test/with-clock-sync-paused.sh bash -ec '
+  python3 -B eval/018-claim-entry-protection/d1.py pair "$HOME/voucherx-runner/state/d1/build-v1" "$VOUCHERX_RESULT_DIR/report"
+'
+```

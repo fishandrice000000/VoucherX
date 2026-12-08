@@ -1,0 +1,96 @@
+package com.bethere.payment;
+
+import java.io.IOException;
+import java.util.Map;
+import com.bethere.admission.CircuitBreaker;
+import com.bethere.identity.AuthenticatedAudience;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+/** 已认证观众点击付款或取消时使用本人的原订单。 */
+@RestController
+@RequestMapping("/api/orders/{orderId}")
+public class PaymentHttp implements AuthenticatedAudience {
+    /** 事务内的支付意图和到账裁决。 */
+    private final PaymentLedger ledger;
+    /** 调用独立 Mock。 */
+    private final ChannelClient channel;
+    /** 只限制主动新付款的熔断器。 */
+    private final CircuitBreaker breaker;
+    /** 区分未发出与已经可能送达的调用。 */
+    private final MeterRegistry meters;
+
+    /** 组装新付款入口。
+     * @param ledger 平台账本
+     * @param channel 渠道 HTTP 客户端
+     * @param breaker 新付款独立熔断器
+     * @param meters 入口计数
+     */
+    public PaymentHttp(PaymentLedger ledger, ChannelClient channel,
+            @Qualifier("newPaymentBreaker") CircuitBreaker breaker, MeterRegistry meters) {
+        this.ledger = ledger;
+        this.channel = channel;
+        this.breaker = breaker;
+        this.meters = meters;
+    }
+
+    /** 客户端在发出前保存的付款尝试。
+     * @param attemptId 本次尝试号
+     */
+    public record Attempt(String attemptId) {
+    }
+
+    /** 提交意图后，在事务外向 Mock 发出付款。
+     * @param actor 已认证观众
+     * @param orderId 原订单
+     * @param attempt 此次或重放的尝试
+     * @return 该次尝试的已提交进展
+     */
+    @PostMapping("/payments")
+    public ResponseEntity<PaymentLedger.Progress> pay(@RequestAttribute(AuthenticatedAudience.USER_ID) long actor,
+            @PathVariable long orderId, @RequestBody Attempt attempt) {
+        String a = attempt.attemptId();
+        var ready = ledger.prepare(orderId, actor, a);
+        if (!a.equals(ready.attemptId())
+                || !("NOT_SENT".equals(ready.attemptStatus()) || "SENT_UNKNOWN".equals(ready.attemptStatus()))) {
+            return ResponseEntity.ok(ready);
+        }
+        if (!channel.configured()) {
+            meters.counter("bethere.payment.calls", "outcome", "unconfigured").increment();
+            return ResponseEntity.status(503).body(ready);
+        }
+        var permission = breaker.tryAcquire();
+        if (permission.isEmpty()) {
+            meters.counter("bethere.payment.calls", "outcome", "local_rejection").increment();
+            return ResponseEntity.status(503).body(ready);
+        }
+        try (var permit = permission.get()) {
+            var order = ledger.markSending(orderId, a);
+            if (order != null) {
+                try {
+                    var result = channel.call(order.paymentId(), order.binding(), "attempts", a);
+                    permit.complete(true);
+                    meters.counter("bethere.payment.calls", "outcome", "reply").increment();
+                    ledger.direct(orderId, a, result);
+                } catch (IOException ex) {
+                    permit.complete(false);
+                    meters.counter("bethere.payment.calls", "outcome", "unknown").increment();
+                }
+            }
+        }
+        return ResponseEntity.ok(ledger.progress(orderId, a));
+    }
+
+    /** 主动取消只能影响同一观众的订单。
+     * @param actor 已认证观众
+     * @param orderId 原订单
+     * @return 已关闭或正在核实的订单进度
+     */
+    @PostMapping("/cancel")
+    public Map<String, Object> cancel(@RequestAttribute(AuthenticatedAudience.USER_ID) long actor,
+            @PathVariable long orderId) {
+        return Map.of("orderId", orderId, "status", ledger.cancel(orderId, actor));
+    }
+}

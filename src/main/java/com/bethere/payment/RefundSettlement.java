@@ -1,0 +1,155 @@
+package com.bethere.payment;
+
+import static com.bethere.payment.ChannelProtocol.*;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.Objects;
+import com.bethere.order.OrderInventoryReturn;
+import org.slf4j.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.*;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** 无法出票时登记原交易的全额退款，渠道确认后更新本地账本。 */
+@Service
+public class RefundSettlement {
+    /** 退款按原支付单记录结果。 */
+    private static final Logger LOG = LoggerFactory.getLogger(RefundSettlement.class);
+    /** 原桶单次归还逻辑。 */
+    private final OrderInventoryReturn inventory;
+    /** 原单互斥和归属。 */
+    private final PaymentLedger ledger;
+    /** 平台库。 */
+    private final JdbcClient db;
+    /** 渠道 HTTP。 */
+    private final ChannelClient channel;
+    /** 查询退款结果与主动查、关单共用额度。 */
+    private final ReconcileBudget budget;
+    /** 原单更新和本地退款结清同一事务。 */
+    private final TransactionTemplate tx;
+    /** 本批处理的原单上限。 */
+    private final int batch;
+    /** 同一原单的再次检查间隔。 */
+    private final BigDecimal interval;
+
+    /** 配置恢复扫描及平台本地事务。
+     * @param inventory 库存返还服务
+     * @param ledger 原订单锁和进度
+     * @param db 普通池
+     * @param channel 渠道客户端
+     * @param budget 主动查单许可
+     * @param manager 普通池事务
+     * @param batch 每轮退款数
+     * @param interval 再次核实间隔
+     * @param delay 扫描周期
+     */
+    public RefundSettlement(OrderInventoryReturn inventory, PaymentLedger ledger, JdbcClient db,
+            ChannelClient channel, ReconcileBudget budget, PlatformTransactionManager manager,
+            @Value("${bethere.refund.batch-size:32}") int batch,
+            @Value("${bethere.refund.retry-interval:10s}") Duration interval,
+            @Value("${bethere.refund.scan-delay:1s}") Duration delay) {
+        this.inventory = inventory;
+        this.ledger = ledger;
+        this.db = db;
+        this.channel = channel;
+        this.budget = budget;
+        this.tx = new TransactionTemplate(manager);
+        if (batch <= 0) {
+            throw new IllegalArgumentException("bethere.refund.batch-size 必须为正");
+        }
+        PaymentLedger.seconds(delay, "bethere.refund.scan-delay");
+        this.batch = batch;
+        this.interval = PaymentLedger.seconds(interval, "bethere.refund.retry-interval");
+    }
+
+    /** 由已锁 O、核实入场截止且确认无电子票的出票事务调用。
+     * @param orderId 已收款但不能履约的原订单
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void register(long orderId) {
+        if (!inventory.release(orderId, "PAID_PENDING_ISSUE", "REFUND_PENDING")) {
+            return;
+        }
+        int n = db.sql("""
+                INSERT INTO ticket_refund(order_id,payment_id,transaction_id,amount_cents,next_retry_at)
+                SELECT order_id,payment_id,transaction_id,received_cents,UNIX_TIMESTAMP(NOW(6)) FROM ticket_payment
+                WHERE order_id=? AND transaction_id IS NOT NULL AND received_cents=amount_cents
+                """).param(orderId).update();
+        if (n != 1) {
+            throw new IllegalStateException("原订单缺少确认实收，无法登记全额退款");
+        }
+        db.sql("UPDATE ticket_order SET next_retry_at=NULL WHERE id=?").param(orderId).update();
+    }
+
+    /** 准备进行全额退款的原单。
+     * @param orderId 订单号
+     * @param paymentId 支付单号
+     * @param transactionId 原收款交易
+     * @param amountCents 原实收分数
+     * @param attempts 此前可能已发出的次数
+     */
+    public record Due(long orderId, String paymentId, String transactionId, long amountCents, int attempts) {
+    }
+
+    /** 首次直接发起原单退款，回复未知时下次先查 P，已退即在本地结清。 */
+    @Scheduled(fixedDelayString = "${bethere.refund.scan-delay:1s}")
+    public void scan() {
+        var rows = db.sql("""
+                SELECT order_id,payment_id,transaction_id,amount_cents,attempts FROM ticket_refund
+                WHERE next_retry_at<=UNIX_TIMESTAMP(NOW(6)) ORDER BY next_retry_at LIMIT ?
+                """).param(batch).query(Due.class).list();
+        for (var row : rows) {
+            int claimed = db.sql("""
+                    UPDATE ticket_refund SET next_retry_at=UNIX_TIMESTAMP(NOW(6))+?,attempts=attempts+1
+                    WHERE order_id=? AND attempts=? AND next_retry_at<=UNIX_TIMESTAMP(NOW(6))
+                    """).params(interval, row.orderId(), row.attempts()).update();
+            if (claimed == 1) {
+                settle(row);
+            }
+        }
+    }
+
+    /** 渠道查询与退款均在本地事务外，重放仅更新已确认的退款进度。
+     * @param row 已领取的退款
+     */
+    private void settle(Due row) {
+        try {
+            Statement s = null;
+            if (row.attempts() > 0) {
+                if (!budget.acquire()) {
+                    return;
+                }
+                try {
+                    s = channel.call(row.paymentId(), null);
+                } finally {
+                    budget.release(true);
+                }
+            }
+            if (s == null || s.refundId() == null) {
+                s = channel.call(row.paymentId(), new Refund(row.transactionId(), row.amountCents()), "refund");
+            }
+            Statement result = s;
+            tx.executeWithoutResult(t -> {
+                var o = ledger.lock(row.orderId());
+                if (!"REFUND_PENDING".equals(o.status()) || result == null || !"REFUNDED".equals(result.status())
+                        || !ledger.confirmedReceipt(o, result)
+                        || !Objects.equals(result.paymentId(), row.paymentId())
+                        || !Objects.equals(result.transactionId(), row.transactionId())
+                        || !Objects.equals(result.refundedCents(), row.amountCents()) || result.refundId() == null
+                        || result.refundedAt() == null) {
+                    return;
+                }
+                db.sql("UPDATE ticket_refund SET refund_id=?,refunded_at=?,next_retry_at=NULL WHERE order_id=?")
+                        .params(result.refundId(), result.refundedAt(), row.orderId()).update();
+                db.sql("UPDATE ticket_order SET status='REFUNDED' WHERE id=?").param(row.orderId()).update();
+            });
+        } catch (IOException ex) {
+            LOG.info("channel operation=refund payment={} result=unknown", row.paymentId());
+        }
+    }
+}

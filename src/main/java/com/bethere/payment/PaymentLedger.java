@@ -1,0 +1,432 @@
+package com.bethere.payment;
+
+import static com.bethere.payment.ChannelProtocol.*;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.Objects;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+import com.bethere.order.OrderInventoryReturn;
+
+/** 以票务订单行锁串行化付款意图、收款、取消和已确认关单。跨服务调用由事务外的调度器执行。 */
+@Service
+public class PaymentLedger {
+    /** 平台普通连接池。 */
+    private final JdbcClient db;
+    /** 原桶单次归还事务。 */
+    private final OrderInventoryReturn inventory;
+    /** 可能发出命令后的首次查单间隔。 */
+    private final BigDecimal verifyDelay;
+    /** 已付待出票首检间隔。 */
+    private final BigDecimal issueDelay;
+    /** 读取原单与当前支付尝试的快照。 */
+    private static final String SNAPSHOT = """
+            SELECT o.id AS order_id,o.account_id,o.price_cents AS amount_cents,o.payment_deadline AS deadline,
+            o.status,o.locked_at,p.payment_id,COALESCE(p.possibly_sent,FALSE) AS possibly_sent,
+            CONVERT(p.current_attempt USING utf8mb4) AS attempt_id,a.status AS attempt_status,
+            p.transaction_id,p.next_verify_at FROM ticket_order o LEFT JOIN ticket_payment p ON p.order_id=o.id
+            LEFT JOIN ticket_payment_attempt a ON a.payment_id=p.payment_id AND a.attempt_id=p.current_attempt WHERE o.id=?
+            """;
+
+    /** 连接订单、库存和普通池数据源。
+     * @param db 平台主库
+     * @param inventory 同事务的原桶归还服务
+     * @param settings 主动核实参数
+     * @param issueDelay 首次出票检查延时
+     */
+    public PaymentLedger(JdbcClient db, OrderInventoryReturn inventory, PaymentSettings settings,
+            @Value("${bethere.recovery.issue-ticket.first-check-delay:5s}") Duration issueDelay) {
+        this.db = db;
+        this.inventory = inventory;
+        this.verifyDelay = seconds(settings.reconcile().firstCheckDelay(),
+                "bethere.payment.reconcile.first-check-delay");
+        this.issueDelay = seconds(issueDelay, "bethere.recovery.issue-ticket.first-check-delay");
+    }
+
+    /** 将正的配置时长转为可用于主库截止计算的精确秒。
+     * @param value 时长
+     * @param key 生效配置键
+     * @return 十进制秒
+     */
+    static BigDecimal seconds(Duration value, String key) {
+        if (!value.isPositive()) {
+            throw new IllegalArgumentException(key + " 必须为正");
+        }
+        return BigDecimal.valueOf(value.getSeconds()).add(BigDecimal.valueOf(value.getNano(), 9));
+    }
+
+    /**
+     * 当前订单及其付款意图、已确认交易。
+     * @param orderId 票务订单
+     * @param accountId 订单观众
+     * @param amountCents 固化金额
+     * @param deadline 付款截止
+     * @param status 履约状态
+     * @param lockedAt 锁票时刻
+     * @param paymentId 唯一支付单
+     * @param possiblySent 是否曾可能发出付款
+     * @param attemptId 当前尝试
+     * @param attemptStatus 当前尝试的已知进度
+     * @param transactionId 已确认收款号
+     * @param nextVerifyAt 下次主动核实时刻
+     */
+    public record Order(long orderId, long accountId, long amountCents, BigDecimal deadline, String status,
+            BigDecimal lockedAt,
+            String paymentId, boolean possiblySent, String attemptId, String attemptStatus, String transactionId,
+            BigDecimal nextVerifyAt) {
+        /** 提取不可变渠道字段。
+         * @return 原票务订单、金额和绝对截止
+         */
+        Binding binding() {
+            return new Binding(orderId, amountCents, deadline);
+        }
+
+        /** 判断仍可能进入付款或关单裁决的阶段。
+         * @return 未确认收款且仍有资格时为真
+         */
+        boolean unsettled() {
+            return "AWAITING_PAYMENT".equals(status) || "PAYMENT_VERIFYING".equals(status)
+                    || "CLOSE_VERIFYING".equals(status);
+        }
+    }
+
+    /**
+     * 用户在本次请求上查到的原付款尝试结果。
+     * @param orderId 原订单号
+     * @param paymentId 原支付单号
+     * @param attemptId 重放的尝试号或正在核实的原号
+     * @param attemptStatus 该次尝试的独立结果
+     * @param orderStatus 原订单当前状态
+     * @param transactionId 本次尝试已知的实收交易号，明确失败或尚未知时为空
+     */
+    public record Progress(long orderId, String paymentId, String attemptId, String attemptStatus, String orderStatus,
+            String transactionId) {
+    }
+
+    /** 对单笔原单加锁，再读取该事务中最新的支付与尝试。
+     * @param orderId 原订单号
+     * @return 行锁保护的原订单
+     */
+    Order lock(long orderId) {
+        if (db.sql("SELECT id FROM ticket_order WHERE id=? FOR UPDATE").param(orderId).query(Long.class).optional()
+                .isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+        return snapshot(orderId);
+    }
+
+    /** 读取原订单当前进度。
+     * @param orderId 原订单号
+     * @return 订单和支付快照
+     */
+    Order snapshot(long orderId) {
+        return db.sql(SNAPSHOT).param(orderId).query(Order.class).single();
+    }
+
+    /** 查原 P 的登记订单，不信任 HTTP 提供的归属。
+     * @param p 渠道支付号
+     * @return 所属原订单，无匹配时为空
+     */
+    Long orderFor(String p) {
+        return db.sql("SELECT order_id FROM ticket_payment WHERE payment_id=?").param(p).query(Long.class).optional()
+                .orElse(null);
+    }
+
+    /** 对来访账号核对归属。
+     * @param o 已锁定的订单
+     * @param actor 已认证账号
+     */
+    private void owner(Order o, long actor) {
+        if (o.accountId() != actor) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+    }
+
+    /** 按订单保存本次意图；未知旧尝试阻止用新号重开。
+     * @param orderId 原订单号
+     * @param actor 认证账号
+     * @param a 客户端尝试号
+     * @return 可尝试发出或已保存的进度
+     */
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public Progress prepare(long orderId, long actor, String a) {
+        if (!ChannelProtocol.validAttempt(a)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        Order o = lock(orderId);
+        owner(o, actor);
+        String p = o.paymentId();
+        if (p != null) {
+            String known = attemptStatus(p, a);
+            if (known != null) {
+                return progress(orderId, a);
+            }
+            if (o.attemptId() != null && !"DECLINED".equals(o.attemptStatus())) {
+                return progress(orderId, o.attemptId());
+            }
+        }
+        if (!"AWAITING_PAYMENT".equals(o.status()) || !beforeDeadline(o)) {
+            return new Progress(orderId, p, a, "UNAVAILABLE", o.status(), null);
+        }
+        if (p == null) {
+            p = UUID.randomUUID().toString();
+            db.sql("INSERT INTO ticket_payment(payment_id,order_id,amount_cents,deadline) VALUES(?,?,?,?)")
+                    .params(p, orderId, o.amountCents(), o.deadline()).update();
+        }
+        db.sql("INSERT INTO ticket_payment_attempt(payment_id,attempt_id,status,created_at) VALUES(?,?,'NOT_SENT',UNIX_TIMESTAMP(NOW(6)))")
+                .params(p, a).update();
+        db.sql("UPDATE ticket_payment SET current_attempt=? WHERE payment_id=?").params(a, p).update();
+        return new Progress(orderId, p, a, "NOT_SENT", o.status(), null);
+    }
+
+    /** 刚要调用渠道时写入可能已发出的不可逆证据，并登记查单起点。
+     * @param orderId 原订单号
+     * @param a 准备发送的原尝试
+     * @return 可以发送的原单快照，取消或过期时为空
+     */
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public Order markSending(long orderId, String a) {
+        Order o = lock(orderId);
+        if (!Objects.equals(a, o.attemptId())
+                || !("AWAITING_PAYMENT".equals(o.status()) || "PAYMENT_VERIFYING".equals(o.status()))
+                || !("NOT_SENT".equals(o.attemptStatus()) || "SENT_UNKNOWN".equals(o.attemptStatus()))
+                || !beforeDeadline(o)) {
+            return null;
+        }
+        db.sql("UPDATE ticket_payment SET possibly_sent=TRUE,next_verify_at=COALESCE(next_verify_at,UNIX_TIMESTAMP(NOW(6))+?) WHERE payment_id=?")
+                .params(verifyDelay, o.paymentId()).update();
+        db.sql("UPDATE ticket_payment_attempt SET status='SENT_UNKNOWN' WHERE payment_id=? AND attempt_id=?")
+                .params(o.paymentId(), a).update();
+        db.sql("UPDATE ticket_order SET status='PAYMENT_VERIFYING' WHERE id=?").param(orderId).update();
+        return o;
+    }
+
+    /** 向观众返回指定原尝试的持久结果。
+     * @param id 订单号
+     * @param a 用户请求的尝试
+     * @return 平台支付单、实际尝试及已提交进度
+     */
+    Progress progress(long id, String a) {
+        Order o = snapshot(id);
+        String state = o.paymentId() == null ? null : attemptStatus(o.paymentId(), a);
+        String selected = state == null ? o.attemptId() : a;
+        String transaction = null;
+        if (o.paymentId() != null && selected != null) {
+            transaction = db.sql(
+                    "SELECT reported_transaction FROM ticket_payment_attempt WHERE payment_id=? AND attempt_id=? AND reported_transaction IS NOT NULL")
+                    .params(o.paymentId(), selected).query(String.class).optional().orElse(null);
+        }
+        return new Progress(id, o.paymentId(), selected, state == null ? o.attemptStatus() : state, o.status(),
+                transaction);
+    }
+
+    /** 核对可继续发起渠道收款的绝对时刻。
+     * @param o 原订单
+     * @return 仍在付款期限内时为真
+     */
+    private boolean beforeDeadline(Order o) {
+        return db.sql("SELECT UNIX_TIMESTAMP(NOW(6)) < ?").param(o.deadline()).query(Boolean.class).single();
+    }
+
+    /** 查回某次历史尝试的独立事实。
+     * @param p 支付单
+     * @param a 尝试号
+     * @return 已登记状态，查无时为空
+     */
+    private String attemptStatus(String p, String a) {
+        return db.sql("SELECT status FROM ticket_payment_attempt WHERE payment_id=? AND attempt_id=?")
+                .params(p, a).query(String.class).optional().orElse(null);
+    }
+
+    /** 入口取消与到期扫描共用同一原单裁决。
+     * @param id 原订单
+     * @param actor 主动取消的账号，后台到期扫描为空
+     * @return 已提交的状态
+     */
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public String cancel(long id, Long actor) {
+        Order o = lock(id);
+        if (actor != null) {
+            owner(o, actor);
+        } else if (beforeDeadline(o)) {
+            return o.status();
+        }
+        if (!o.unsettled() || "CLOSE_VERIFYING".equals(o.status())) {
+            return o.status();
+        }
+        if (!o.possiblySent()) {
+            if (inventory.release(id, o.status(), "CLOSED")) {
+                closeAttempt(o);
+            }
+            return "CLOSED";
+        }
+        db.sql("UPDATE ticket_order SET status='CLOSE_VERIFYING' WHERE id=?").param(id).update();
+        db.sql("UPDATE ticket_payment SET next_verify_at=UNIX_TIMESTAMP(NOW(6)) WHERE order_id=?").param(id).update();
+        return "CLOSE_VERIFYING";
+    }
+
+    /** 在已持原单行锁的事务中校验到账、明确拒付或持久关闭的回执。
+     * @param o 原订单快照
+     * @param s 渠道按 P 或 A 给出的事实
+     * @param whole 是否为主动核实的整单事实
+     * @return 结果是否与平台可核实的事实匹配
+     */
+    boolean apply(Order o, Statement s, boolean whole) {
+        if (s == null || !Objects.equals(o.paymentId(), s.paymentId()) || !s.matches(o.binding())
+                || !o.possiblySent()) {
+            return false;
+        }
+        String known = s.attemptId() == null ? null : attemptStatus(o.paymentId(), s.attemptId());
+        if (!whole && (known == null || "NOT_SENT".equals(known))) {
+            return false;
+        }
+        if (s.timelyPayment() && s.paidAt().compareTo(o.lockedAt()) >= 0) {
+            if (!"PAID".equals(s.attemptResult())) {
+                return false;
+            }
+            if (o.transactionId() != null) {
+                return confirmedReceipt(o, s);
+            }
+            if ("REPORTED_PAID".equals(known) && !whole) {
+                int matching = db.sql("""
+                        SELECT COUNT(*) FROM ticket_payment_attempt WHERE payment_id=? AND attempt_id=?
+                        AND reported_transaction=? AND reported_paid_at=? AND reported_received_cents=?
+                        """).params(o.paymentId(), s.attemptId(), s.transactionId(), s.paidAt(), s.receivedCents())
+                        .query(Integer.class).single();
+                if (matching != 1) {
+                    return false;
+                }
+            }
+            if (!"PAID".equals(s.status()) || !Objects.equals(s.attemptId(), o.attemptId()) || !o.unsettled()
+                    || !("REPORTED_PAID".equals(known) || "SENT_UNKNOWN".equals(known))) {
+                return false;
+            }
+            db.sql("""
+                    UPDATE ticket_payment SET transaction_id=?,paid_at=?,received_cents=?,confirmed_at=UNIX_TIMESTAMP(NOW(6)),next_verify_at=NULL
+                     ,confirmation_source=? WHERE order_id=?
+                    """)
+                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), whole ? "RECONCILE" : "NOTICE",
+                            o.orderId())
+                    .update();
+            db.sql("UPDATE ticket_payment_attempt SET status='PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=? WHERE payment_id=? AND attempt_id=?")
+                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), o.paymentId(), s.attemptId()).update();
+            db.sql("UPDATE ticket_order SET status='PAID_PENDING_ISSUE',next_retry_at=UNIX_TIMESTAMP(NOW(6))+? WHERE id=?")
+                    .params(issueDelay, o.orderId()).update();
+            return true;
+        }
+        if (s.confirmedClosed(whole) && closeMatches(o, s, known)) {
+            if (!o.unsettled()) {
+                return "CLOSED".equals(o.status());
+            }
+            if ("DECLINED".equals(s.attemptResult()) && "SENT_UNKNOWN".equals(known)) {
+                db.sql("UPDATE ticket_payment_attempt SET status='DECLINED' WHERE payment_id=? AND attempt_id=?")
+                        .params(o.paymentId(), s.attemptId()).update();
+            }
+            inventory.release(o.orderId(), o.status(), "CLOSED");
+            db.sql("UPDATE ticket_payment SET next_verify_at=NULL WHERE payment_id=?").param(o.paymentId()).update();
+            closeAttempt(o);
+            return true;
+        }
+        if ("OPEN".equals(s.status()) && "DECLINED".equals(s.attemptResult())
+                && ("SENT_UNKNOWN".equals(known) || "DECLINED".equals(known))
+                && s.unfunded()) {
+            db.sql("UPDATE ticket_payment_attempt SET status='DECLINED' WHERE payment_id=? AND attempt_id=?")
+                    .params(o.paymentId(), s.attemptId()).update();
+            if (Objects.equals(s.attemptId(), o.attemptId()) && "PAYMENT_VERIFYING".equals(o.status())) {
+                db.sql("UPDATE ticket_order SET status='AWAITING_PAYMENT' WHERE id=?").param(o.orderId()).update();
+                db.sql("UPDATE ticket_payment SET next_verify_at=NULL WHERE payment_id=?").param(o.paymentId())
+                        .update();
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** 对照关闭事实中的尝试与平台永久保存的尝试结果。渠道整单可以保留上次拒付的尝试号。
+     * @param o 平台原单
+     * @param s 资金字段已核实的关闭结果
+     * @param known 渠道所指尝试在平台的状态
+     * @return 回执与已提交尝试及实收事实相符时为真
+     */
+    private boolean closeMatches(Order o, Statement s, String known) {
+        if (o.transactionId() != null || "REPORTED_PAID".equals(o.attemptStatus())) {
+            return false;
+        }
+        if (s.attemptId() == null) {
+            return true;
+        }
+        if ("DECLINED".equals(s.attemptResult())) {
+            return "DECLINED".equals(known)
+                    || ("SENT_UNKNOWN".equals(known) && Objects.equals(o.attemptId(), s.attemptId()));
+        }
+        return Objects.equals(o.attemptId(), s.attemptId()) && ("SENT_UNKNOWN".equals(known) || "CLOSED".equals(known));
+    }
+
+    /** 已确认关闭整单时结束当前尚无确定结果的尝试，历史明确拒付仍按原号查回。
+     * @param o 已关闭订单的原支付单与平台当前尝试
+     */
+    private void closeAttempt(Order o) {
+        if (o.paymentId() != null && o.attemptId() != null) {
+            db.sql("""
+                    UPDATE ticket_payment_attempt SET status='CLOSED' WHERE payment_id=? AND attempt_id=?
+                    AND status IN ('SENT_UNKNOWN','NOT_SENT')
+                    """).params(o.paymentId(), o.attemptId()).update();
+        }
+    }
+
+    /** 核对已确认的原交易及确实收款的那次尝试。原交易号相同但尝试、金额或时刻有差异时仍需核实。
+     * @param o 平台原单
+     * @param s 渠道付款或退款事实
+     * @return 该笔实收的全部归属和金额均对应平台记录时为真
+     */
+    boolean confirmedReceipt(Order o, Statement s) {
+        if (!s.timelyPayment() || !"PAID".equals(s.attemptResult()) || !s.matches(o.binding())
+                || !Objects.equals(o.paymentId(), s.paymentId())
+                || !Objects.equals(o.transactionId(), s.transactionId())) {
+            return false;
+        }
+        return db.sql("""
+                SELECT COUNT(*) FROM ticket_payment_attempt WHERE payment_id=? AND attempt_id=? AND status='PAID'
+                AND reported_transaction=? AND reported_paid_at=? AND reported_received_cents=?
+                """).params(o.paymentId(), s.attemptId(), s.transactionId(), s.paidAt(), s.receivedCents())
+                .query(Integer.class).single() == 1;
+    }
+
+    /** 记录本次尝试的直接付款答复；订单实收须由已落库通知或主动查单确认。
+     * @param id 原订单
+     * @param attempted 平台此前实际发出的尝试号
+     * @param s 付款 HTTP 回执
+     */
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public void direct(long id, String attempted, Statement s) {
+        Order o = lock(id);
+        if (s != null && Objects.equals(o.paymentId(), s.paymentId()) && Objects.equals(attempted, s.attemptId())
+                && s.matches(o.binding())) {
+            if ("PAID".equals(s.status()) && "PAID".equals(s.attemptResult()) && s.timelyPayment()
+                    && s.paidAt().compareTo(o.lockedAt()) >= 0 && Objects.equals(attempted, o.attemptId())) {
+                // 先保存本次尝试的明确答复；原订单的收款确认及出票交接仍由通知或主动核实事务执行。
+                int recorded = db
+                        .sql("""
+                                UPDATE ticket_payment_attempt SET status='REPORTED_PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=?
+                                WHERE payment_id=? AND attempt_id=? AND status='SENT_UNKNOWN'
+                                """)
+                        .params(s.transactionId(), s.paidAt(), s.receivedCents(), o.paymentId(), attempted).update();
+                if (recorded == 1 || confirmedReceipt(o, s)) {
+                    return;
+                }
+            } else if (!"PAID".equals(s.status()) && !"REFUNDED".equals(s.status()) && apply(o, s, false)) {
+                return;
+            }
+        }
+        // 内容或归属矛盾时，重新核实平台注册的 P，不跟随异常答复中的号。
+        if (o.possiblySent()) {
+            db.sql("UPDATE ticket_payment SET next_verify_at=COALESCE(next_verify_at,UNIX_TIMESTAMP(NOW(6))+?) WHERE payment_id=?")
+                    .params(verifyDelay, o.paymentId()).update();
+        }
+    }
+}

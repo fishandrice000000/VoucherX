@@ -93,3 +93,5 @@ scripts/remote-test/collect.sh "$JOB" 002-capacity-smoke
 ```bash
 scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-smoke.py
 ```
+
+渠道 Mock 的 Docker 构建上下文为独立 Maven 工程 `mock-channel/`。在 WSL 先打包该工程，再按[票务启动说明](../../README.md)启动专用 MySQL 和 Mock。

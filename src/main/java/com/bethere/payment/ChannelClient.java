@@ -1,0 +1,89 @@
+package com.bethere.payment;
+
+import static com.bethere.payment.ChannelProtocol.*;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.net.URI;
+import java.net.http.*;
+import org.slf4j.*;
+import org.springframework.stereotype.Component;
+import org.springframework.web.util.UriComponentsBuilder;
+import tools.jackson.databind.ObjectMapper;
+
+/** 在平台本地事务结束后发出具有整次时限的渠道 HTTP 请求。 */
+@Component
+class ChannelClient {
+    /** 原号关联日志。 */
+    private static final Logger LOG = LoggerFactory.getLogger(ChannelClient.class);
+    /** 渠道地址和时限。 */
+    private final PaymentSettings settings;
+    /** HTTP 连接复用客户端。 */
+    private final HttpClient client;
+    /** 与平台回调相同的协议编解码。 */
+    private final ObjectMapper json;
+
+    /** 设置建连预算。
+     * @param settings 平台支付配置
+     * @param json JSON 编解码器
+     */
+    ChannelClient(PaymentSettings settings, ObjectMapper json) {
+        this.settings = settings;
+        this.json = json;
+        client = HttpClient.newBuilder().connectTimeout(settings.http().connectTimeout()).build();
+    }
+
+    /** 核实部署是否给出了可调用的渠道地址。
+     * @return 已配置渠道目的地时为真
+     */
+    boolean configured() {
+        return settings.channelBaseUrl() != null;
+    }
+
+    /** 调用渠道并读取资金事实，通信中断的结果保留为未知。
+     * @param p 支付单号
+     * @param body 请求体，查单时为空
+     * @param suffix 支付号之后的动作路径段
+     * @return 渠道提交的事实，查无原单时为空
+     * @throws IOException 网络失联、超时或收到无法核实的回执
+     */
+    Statement call(String p, Object body, String... suffix) throws IOException {
+        if (settings.channelBaseUrl() == null) {
+            throw new IOException("bethere.payment.channel-base-url 未配置");
+        }
+        // Tomcat 会拒绝含编码斜线的路径，特殊原号用显式编码头还原，同一尝试始终按原始 UTF-8 字节入库。
+        boolean encoded = suffix.length == 2 && "attempts".equals(suffix[0]) && !suffix[1].matches("[A-Za-z0-9_-]+");
+        if (encoded) {
+            suffix = new String[] { "attempts", Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(suffix[1].getBytes(StandardCharsets.UTF_8)) };
+        }
+        URI uri = UriComponentsBuilder.fromUri(settings.channelBaseUrl()).pathSegment("payments", p).pathSegment(suffix)
+                .build().encode().toUri();
+        LOG.info("channel operation={} payment={}", suffix.length == 0 ? "lookup" : suffix[0], p);
+        var req = HttpRequest.newBuilder(uri).timeout(settings.http().callTimeout()).header("Content-Type",
+                "application/json");
+        if (encoded) {
+            req.header("BeThere-Attempt-Encoding", "base64url");
+        }
+        if (body == null) {
+            req.GET();
+        } else {
+            req.POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+        }
+        try {
+            var res = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() == 404 && body == null) {
+                return null;
+            }
+            if (res.statusCode() != 200) {
+                throw new IOException("渠道响应状态 " + res.statusCode());
+            }
+            return json.readValue(res.body(), Statement.class);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IOException("渠道通信被中断", ex);
+        } catch (tools.jackson.core.JacksonException ex) {
+            throw new IOException("渠道响应无法解析", ex);
+        }
+    }
+}

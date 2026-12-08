@@ -33,8 +33,8 @@ def api(method, path, token=None, body=None):
         return error.code, json.load(error)
 
 
-def sql(statement):
-    command = COMPOSE + ["exec", "-T", "mysql", "sh", "-ec",
+def sql(statement, database_service="mysql"):
+    command = COMPOSE + ["exec", "-T", database_service, "sh", "-ec",
                          'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -u "$MYSQL_USER" "$MYSQL_DATABASE"']
     return subprocess.check_output(command, input=statement, text=True, cwd=ROOT).strip()
 
@@ -100,6 +100,30 @@ def exercise(tokens):
     fixture["orderId"] = order["id"]
     FIXTURE.write_text(json.dumps(fixture))
     print(json.dumps({"stage": "lock", "submissionStatus": status, "requestId": request, "order": order}))
+
+    if order["status"] == "AWAITING_PAYMENT":
+        assert sql(f"SELECT COUNT(*) FROM ticket_payment WHERE order_id={order['id']}") == "0"
+    pay_status, payment = api("POST", f"/api/orders/{order['id']}/payments", tokens[1],
+                              {"attemptId": fixture["attemptId"]})
+    assert pay_status == 200, (pay_status, payment)
+    for _ in range(160):
+        _, progress = api("GET", f"/api/purchase-requests/{request}", tokens[1])
+        if progress["progress"] in ("PAID_PENDING_ISSUE","ISSUED","CHECKED_IN"):
+            break
+        time.sleep(.25)
+    assert progress["progress"] in ("PAID_PENDING_ISSUE","ISSUED","CHECKED_IN"), progress
+    receipt = sql(f"SELECT transaction_id,received_cents FROM ticket_payment WHERE order_id={order['id']}")
+    assert receipt.split()[-1] == "18000", receipt
+    notice = sql(f"SELECT status FROM ticket_payment_notice WHERE payment_id='{payment['paymentId']}'")
+    assert notice == "DONE", notice
+    source = sql(f"SELECT confirmation_source FROM ticket_payment WHERE order_id={order['id']}")
+    assert source == "NOTICE", source
+    channel = sql(f"SELECT transaction_id,received_cents FROM channel_payment WHERE order_id={order['id']}", "channel-mysql")
+    assert channel == receipt, (channel, receipt)
+    fixture["paymentId"] = payment["paymentId"]
+    FIXTURE.write_text(json.dumps(fixture))
+    print(json.dumps({"stage":"payment", "orderId":order["id"], "payment":payment, "receipt":receipt,
+                      "progress":progress["progress"], "notification":notice, "confirmedBy":source, "channelReceipt":channel}))
 
 
 def main():

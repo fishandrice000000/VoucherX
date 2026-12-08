@@ -81,3 +81,15 @@ scripts/remote-test/collect.sh "$JOB" 002-capacity-smoke
 同一编号包含多个子批次时，第三个参数指定子批次号。例如 `scripts/remote-test/collect.sh "$JOB" 008-consumer-concurrency 008-2` 写入 `eval/008-consumer-concurrency/raw/008-2/`。目标目录已存在时，脚本保留归档并退出。
 
 配对实验可用第四个参数指定独立的配对或补跑目录，例如 `scripts/remote-test/collect.sh "$JOB" 012-claim-entry-latency 012-2 pair-01`。补跑名称如 `pair-01-supplement-diagnostic-01`。同一配对的原件和补跑件分别保留。[012 归档与复核](../../eval/012-claim-entry-latency/012-2.md)
+
+## BeThere 部署
+
+票务应用复用同一 WSL 源码目录。部署配置使用 `~/voucherx-runner/state/bethere/`，Compose 项目使用 `bethere`。[票务启动方式与 API](../../README.md)提供独立端口、建表和发布入口。上文的券版演练与容量脚本按原归档提交使用。
+
+[票务 JVM 启动器](run-bethere.sh)读取该目录的外部配置，默认监听 18089。
+
+[单笔功能冒烟](bethere-smoke.py)通过任务启动器运行，使用票务库的主办方 901 和观众 902，在独立部署目录保存本轮的购票原号及发布配置。
+
+```bash
+scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-smoke.py
+```

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.bethere.session.StockBucketMapper">
+    <insert id="insertAll">
+        INSERT INTO inventory_bucket (session_id, bucket_no, remaining_quantity)
+        VALUES
+        <foreach collection="buckets" item="bucket" separator=",">
+            (#{bucket.sessionId}, #{bucket.bucketNo}, #{bucket.remainingQuantity})
+        </foreach>
+    </insert>
+
+    <update id="decrementIfAvailable">
+        UPDATE inventory_bucket
+        SET remaining_quantity = remaining_quantity - 1
+        WHERE session_id = #{sessionId} AND bucket_no = #{bucketNo} AND remaining_quantity > 0
+    </update>
+
+    <select id="findPositiveBuckets" resultType="java.lang.Integer">
+        SELECT bucket_no
+        FROM inventory_bucket
+        WHERE session_id = #{sessionId} AND remaining_quantity > 0
+    </select>
+    <select id="sumRemaining" resultType="long">
+        SELECT COALESCE(SUM(remaining_quantity), 0)
+        FROM inventory_bucket WHERE session_id = #{sessionId}
+    </select>
+</mapper>

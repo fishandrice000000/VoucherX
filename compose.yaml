@@ -1,16 +1,16 @@
-name: voucherx
+name: bethere
 
 services:
   mysql:
     image: mysql:8.0
     environment:
-      MYSQL_DATABASE: "${VOUCHERX_DB_NAME:-voucherx}"
-      MYSQL_USER: "${VOUCHERX_DB_USER:-voucherx}"
-      MYSQL_PASSWORD: "${VOUCHERX_DB_PASSWORD:?set VOUCHERX_DB_PASSWORD in .env}"
-      MYSQL_ROOT_PASSWORD: "${VOUCHERX_DB_ROOT_PASSWORD:?set VOUCHERX_DB_ROOT_PASSWORD in .env}"
+      MYSQL_DATABASE: "${BETHERE_DB_NAME:-bethere}"
+      MYSQL_USER: "${BETHERE_DB_USER:-bethere}"
+      MYSQL_PASSWORD: "${BETHERE_DB_PASSWORD:?set BETHERE_DB_PASSWORD in .env}"
+      MYSQL_ROOT_PASSWORD: "${BETHERE_DB_ROOT_PASSWORD:?set BETHERE_DB_ROOT_PASSWORD in .env}"
       MYSQL_ROOT_HOST: localhost
     ports:
-      - "127.0.0.1:${VOUCHERX_MYSQL_PORT:-3306}:3306"
+      - "127.0.0.1:${BETHERE_MYSQL_PORT:-13316}:3306"
     volumes:
       - mysql-data:/var/lib/mysql
     healthcheck:
@@ -29,7 +29,7 @@ services:
     image: redis:7.4-alpine
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     ports:
-      - "127.0.0.1:${VOUCHERX_REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${BETHERE_REDIS_PORT:-16389}:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -44,7 +44,7 @@ services:
     environment:
       HEAP_OPTS: "-Xms128m -Xmx256m -Xmn64m"
     ports:
-      - "127.0.0.1:${VOUCHERX_ROCKETMQ_NAMESRV_PORT:-9876}:9876"
+      - "127.0.0.1:${BETHERE_ROCKETMQ_NAMESRV_PORT:-19876}:9876"
     healthcheck:
       test: ["CMD", "bash", "-c", "echo >/dev/tcp/127.0.0.1/9876"]
       interval: 5s
@@ -62,9 +62,8 @@ services:
       rocketmq-namesrv:
         condition: service_healthy
     ports:
-      - "127.0.0.1:10909:10909"
-      - "127.0.0.1:10911:10911"
-      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:11909:11909"
+      - "127.0.0.1:11911:11911"
     volumes:
       - ./docker/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
       - rocketmq-store:/home/rocketmq/store
@@ -73,7 +72,7 @@ services:
         - CMD
         - bash
         - -ec
-        - echo >/dev/tcp/127.0.0.1/10911 && echo >/dev/tcp/127.0.0.1/8081
+        - echo >/dev/tcp/127.0.0.1/11911 && echo >/dev/tcp/127.0.0.1/8081
       interval: 5s
       timeout: 3s
       start_period: 20s

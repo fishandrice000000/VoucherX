@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""在独立票务库发布一个真实场次，留下后续批次可以查回的原号。"""
+import json
+import os
+import secrets
+import subprocess
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[2]
+STATE = Path(os.environ.get("BETHERE_STATE_DIR", Path.home() / "voucherx-runner/state/bethere"))
+RESULT = Path(os.environ["VOUCHERX_RESULT_DIR"])
+PORT = int(os.environ.get("BETHERE_PLATFORM_PORT", "18089"))
+BASE = f"http://127.0.0.1:{PORT}"
+COMPOSE = ["docker", "compose", "-p", "bethere", "--env-file", str(STATE / ".env")]
+FIXTURE = STATE / "smoke-order.json"
+
+
+def api(method, path, token=None, body=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = Request(BASE + path, headers=headers, method=method,
+                  data=None if body is None else json.dumps(body).encode())
+    try:
+        with urlopen(req, timeout=4) as response:
+            return response.status, json.load(response)
+    except HTTPError as error:
+        return error.code, json.load(error)
+
+
+def sql(statement):
+    command = COMPOSE + ["exec", "-T", "mysql", "sh", "-ec",
+                         'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -u "$MYSQL_USER" "$MYSQL_DATABASE"']
+    return subprocess.check_output(command, input=statement, text=True, cwd=ROOT).strip()
+
+
+def wait_platform(process):
+    for _ in range(160):
+        if process.poll() is not None:
+            raise RuntimeError(f"平台退出 {process.returncode}")
+        try:
+            if api("GET", "/actuator/health")[0] == 200:
+                return
+        except (OSError, URLError):
+            pass
+        time.sleep(0.25)
+    raise TimeoutError("平台启动超时")
+
+
+def exercise(tokens):
+    now = datetime.now(timezone.utc)
+    def window(hours):
+        return {"start": (now - timedelta(minutes=5)).isoformat(), "end": (now + timedelta(hours=hours)).isoformat()}
+    if FIXTURE.exists():
+        fixture = json.loads(FIXTURE.read_text())
+    else:
+        fixture = {"requestId": str(uuid.uuid4()), "attemptId": str(uuid.uuid4()), "checkInNo": str(uuid.uuid4()),
+                   "publish": {"publishRequestNo": str(uuid.uuid4()), "name": "BeThere 单笔功能核对",
+                               "priceCents": 18000, "totalQuantity": 10, "bucketCount": 3,
+                               "saleWindow": window(12), "admissionWindow": window(24)}}
+        FIXTURE.write_text(json.dumps(fixture))
+    sql("INSERT INTO organizer VALUES(901,'BeThere smoke') ON DUPLICATE KEY UPDATE id=id")
+    status, published = api("POST", "/api/organizer/sessions", tokens[0], fixture["publish"])
+    assert status in (200, 201), (status, published)
+    session = int(published["sessionId"])
+    assert fixture.get("sessionId", session) == session
+    fixture["sessionId"] = session
+    FIXTURE.write_text(json.dumps(fixture))
+    status, replay = api("POST", "/api/organizer/sessions", tokens[0], fixture["publish"])
+    assert status == 200 and replay["sessionId"] == session
+    remaining = sql(f"SELECT remaining_quantity FROM inventory_bucket WHERE session_id={session} ORDER BY bucket_no")
+    print(json.dumps({"stage": "publish", "sessionId": session, "publishRequestNo": fixture["publish"]["publishRequestNo"],
+                      "requestId": fixture["requestId"], "replay": status, "buckets": remaining.splitlines()}))
+
+
+def main():
+    tokens = [secrets.token_hex(24), secrets.token_hex(24)]
+    auth = []
+    for i, (role, field, ident) in enumerate([("organizer", "organizer-id", 901), ("user", "user-id", 902)]):
+        prefix = f"--bethere.dev-auth.credentials[{i}]."
+        auth.extend([prefix + "token=" + tokens[i], prefix + "role=" + role, prefix + field + "=" + str(ident)])
+    with (RESULT / "platform.log").open("w") as log:
+        process = subprocess.Popen([str(ROOT / "scripts/remote-test/run-bethere.sh"), *auth], stdout=log, stderr=log)
+        try:
+            wait_platform(process)
+            exercise(tokens)
+        finally:
+            process.terminate()
+            process.wait(timeout=30)
+
+
+if __name__ == "__main__":
+    main()

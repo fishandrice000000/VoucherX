@@ -1,0 +1,193 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.bethere.session.TicketSessionMapper">
+    <resultMap id="timeWindow" type="com.bethere.session.TimeWindow">
+        <constructor>
+            <arg name="start" column="start" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+            <arg name="end" column="end" javaType="java.time.Instant"
+                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="sessionConfiguration" type="com.bethere.session.SessionConfiguration">
+        <constructor>
+            <arg name="name" column="name" javaType="string"/>
+            <arg name="priceCents" column="price_cents" javaType="_long"/>
+            <arg name="totalQuantity" column="total_quantity" javaType="_long"/>
+            <arg name="bucketCount" column="bucket_count" javaType="_int"/>
+            <arg name="saleWindow" resultMap="timeWindow" columnPrefix="sale_" javaType="com.bethere.session.TimeWindow"/>
+            <arg name="admissionWindow" resultMap="timeWindow" columnPrefix="admission_" javaType="com.bethere.session.TimeWindow"/>
+        </constructor>
+    </resultMap>
+
+    <resultMap id="session" type="com.bethere.session.TicketSession">
+        <constructor>
+            <idArg name="id" column="id" javaType="_long"/>
+            <arg name="organizerId" column="organizer_id" javaType="_long"/>
+            <arg name="publishRequestNo" column="publish_request_no" javaType="string"
+                 typeHandler="com.bethere.common.Utf8RequestNoTypeHandler"/>
+            <arg name="configuration" resultMap="sessionConfiguration" javaType="com.bethere.session.SessionConfiguration"/>
+            <arg name="reservationVersion" column="reservation_version" javaType="_long"/>
+            <arg name="entryState" column="entry_state" javaType="com.bethere.session.SessionEntryState"/>
+            <arg name="defaultedBuckets" column="defaulted_buckets" javaType="_boolean"/>
+        </constructor>
+    </resultMap>
+
+    <insert id="insert">
+        INSERT INTO ticket_session
+        (id, organizer_id, publish_request_no, name, price_cents, total_quantity, bucket_count, defaulted_buckets,
+         sale_start, sale_end, admission_start, admission_end, reservation_version, entry_state)
+        VALUES
+        (#{session.id}, #{session.organizerId},
+         #{session.publishRequestNo,jdbcType=VARBINARY,typeHandler=com.bethere.common.Utf8RequestNoTypeHandler},
+         #{session.configuration.name}, #{session.configuration.priceCents}, #{session.configuration.totalQuantity},
+         #{session.configuration.bucketCount}, #{session.defaultedBuckets},
+         #{session.configuration.saleWindow.start,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
+         #{session.configuration.saleWindow.end,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
+         #{session.configuration.admissionWindow.start,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
+         #{session.configuration.admissionWindow.end,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
+         #{session.reservationVersion},
+         #{session.entryState,javaType=com.bethere.session.SessionEntryState})
+    </insert>
+
+    <sql id="selectSession">
+        SELECT id, organizer_id, publish_request_no, name, price_cents, total_quantity, bucket_count, defaulted_buckets,
+               sale_start, sale_end, admission_start, admission_end, reservation_version, entry_state
+        FROM ticket_session
+    </sql>
+
+    <select id="findById" resultMap="session">
+        <include refid="selectSession"/>
+        WHERE id = #{sessionId}
+    </select>
+
+    <resultMap id="purchaseEntry" type="com.bethere.session.TicketSessionMapper$PurchaseEntry">
+        <constructor>
+            <arg name="reservationVersion" column="reservation_version" javaType="_long"/>
+            <arg name="entryState" column="entry_state" javaType="com.bethere.session.SessionEntryState"/>
+            <arg name="redisServerId" column="redis_server_id" javaType="string"/>
+            <arg name="saleWindow" resultMap="timeWindow" columnPrefix="sale_" javaType="com.bethere.session.TimeWindow"/>
+            <arg name="prepareQuota" column="redis_prepare_quota" javaType="java.lang.Long"/>
+            <arg name="pauseRequested" column="pause_requested" javaType="_boolean"/>
+            <arg name="pauseTargetServer" column="pause_target_server" javaType="string"/>
+        </constructor>
+    </resultMap>
+
+    <sql id="selectPurchaseEntry">
+        SELECT reservation_version, entry_state, redis_server_id, sale_start, sale_end, redis_prepare_quota, pause_requested, pause_target_server
+        FROM ticket_session WHERE id = #{sessionId}
+    </sql>
+
+    <select id="findPurchaseEntry" resultMap="purchaseEntry" flushCache="true" useCache="false">
+        <include refid="selectPurchaseEntry"/>
+    </select>
+
+    <select id="findForShare" resultMap="purchaseEntry" flushCache="true" useCache="false">
+        <include refid="selectPurchaseEntry"/>
+        FOR SHARE
+    </select>
+
+    <select id="hasUseWindowEnded" resultType="java.lang.Boolean" flushCache="true" useCache="false">
+        SELECT <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> >= admission_end
+        FROM ticket_session
+        WHERE id = #{sessionId}
+    </select>
+
+    <select id="findByPublishRequest" resultMap="session">
+        <include refid="selectSession"/>
+        WHERE organizer_id = #{organizerId}
+          AND publish_request_no = #{publishRequestNo,jdbcType=VARBINARY,typeHandler=com.bethere.common.Utf8RequestNoTypeHandler}
+    </select>
+    <select id="findRedisServer" resultType="string">
+        SELECT redis_server_id FROM ticket_session
+        WHERE id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+    </select>
+
+    <update id="bindRedisServer">
+        UPDATE ticket_session SET redis_server_id = #{serverId}
+        WHERE id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+          AND entry_state = 'REBUILDING' AND NOT pause_requested AND redis_server_id IS NULL AND redis_prepare_quota IS NULL
+    </update>
+
+    <update id="authorizeRedisPrepare">
+        UPDATE ticket_session SET redis_prepare_quota = #{quota}
+        WHERE id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+          AND entry_state = 'REBUILDING' AND NOT pause_requested AND redis_server_id = #{serverId} AND redis_prepare_quota IS NULL
+    </update>
+
+    <update id="openPreparedVersion">
+        UPDATE ticket_session SET entry_state = 'OPEN'
+        WHERE id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+          AND entry_state = 'REBUILDING' AND NOT pause_requested AND redis_server_id = #{serverId} AND redis_prepare_quota IS NOT NULL
+          AND sale_start &lt;= <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
+          AND sale_end &gt; <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
+    </update>
+
+    <resultMap id="recoveryStock" type="com.bethere.session.TicketSessionMapper$RecoveryStock">
+        <constructor>
+            <arg name="buckets" column="buckets" javaType="_int"/>
+            <arg name="available" column="available" javaType="_long"/>
+            <arg name="locked" column="locked" javaType="_long"/>
+        </constructor>
+    </resultMap>
+
+    <select id="readRecoveryStock" resultMap="recoveryStock">
+        SELECT COUNT(*) AS buckets, COALESCE(SUM(remaining_quantity), 0) AS available,
+            (SELECT COUNT(*) FROM ticket_order WHERE session_id = #{sessionId}) AS locked
+        FROM inventory_bucket WHERE session_id = #{sessionId}
+    </select>
+
+    <select id="findOtherBindings" resultType="com.bethere.session.TicketSessionMapper$RedisBinding">
+        SELECT id AS session, reservation_version AS version, redis_server_id AS server FROM ticket_session
+        WHERE redis_server_id &lt;&gt; #{server} ORDER BY id LIMIT #{limit}
+    </select>
+
+    <update id="revokeBinding">
+        UPDATE ticket_session SET entry_state = 'PAUSED_FOR_INSPECTION', redis_server_id = NULL, pause_requested = TRUE
+        WHERE id = #{binding.session} AND reservation_version = #{binding.version} AND redis_server_id = #{binding.server}
+    </update>
+
+    <update id="requestPause">
+        UPDATE ticket_session SET pause_requested = TRUE, pause_target_server = redis_server_id
+        WHERE id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+          AND entry_state IN ('OPEN', 'REBUILDING') AND pause_requested = FALSE
+    </update>
+
+    <update id="pauseVersion">
+        UPDATE ticket_session SET entry_state = 'PAUSED_FOR_INSPECTION', pause_requested = FALSE, pause_target_server = NULL
+        WHERE id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+          AND pause_requested = TRUE AND pause_target_server &lt;=&gt; #{target,jdbcType=VARCHAR}
+    </update>
+
+    <update id="invalidateRedisContinuity">
+        UPDATE ticket_session
+        SET entry_state = 'PAUSED_FOR_INSPECTION', redis_server_id = NULL, pause_requested = TRUE
+        WHERE id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+          AND (entry_state &lt;&gt; 'PAUSED_FOR_INSPECTION' OR redis_server_id IS NOT NULL)
+    </update>
+
+    <select id="hasSoldOut" resultType="boolean">
+        SELECT EXISTS(
+            SELECT 1 FROM purchase_request
+            WHERE session_id = #{version.sessionId} AND reservation_version = #{version.reservationVersion}
+              AND status = 'FAILED' AND failure_reason = 'SOLD_OUT'
+        )
+    </select>
+
+    <update id="changeEntryState">
+        UPDATE ticket_session
+        SET entry_state = #{to}, pause_requested = FALSE,
+            redis_server_id = CASE WHEN reservation_version = #{targetVersion} THEN redis_server_id ELSE NULL END,
+            redis_prepare_quota = CASE WHEN reservation_version = #{targetVersion} THEN redis_prepare_quota ELSE NULL END,
+            reservation_version = #{targetVersion}
+        WHERE id = #{expected.sessionId} AND reservation_version = #{expected.reservationVersion}
+          AND entry_state = #{from} AND NOT pause_requested
+    </update>
+
+    <select id="scanForRecovery" resultMap="session">
+        <include refid="selectSession"/>
+        WHERE id > #{afterSessionId}
+        ORDER BY id LIMIT #{limit}
+    </select>
+</mapper>

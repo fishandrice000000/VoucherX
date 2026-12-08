@@ -5,7 +5,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from zipfile import ZipFile
 
 import d1
@@ -13,6 +13,18 @@ from d1_review import READY, pair_report, plan_hash, quantify, read_entries
 
 
 class DriverTest(unittest.TestCase):
+    def test_pair_can_run_current_first(self):
+        trial = SimpleNamespace(options=SimpleNamespace(workload=SimpleNamespace(logical_sha256="shared")))
+        with TemporaryDirectory() as temp, patch.object(d1, "check_build", return_value={}), \
+                patch.object(d1, "settings", return_value=(None, trial)), \
+                patch.object(d1, "run_arm", side_effect=lambda path, *_: path.mkdir()) as execute, \
+                patch.object(d1, "review", return_value={"invalid": [], "violations": []}), \
+                patch.object(d1, "pair_report", return_value={"valid_pair": True}):
+            out = Path(temp) / "pair"
+            self.assertEqual(0, d1.run_pair(out, Path(temp), first="current"))
+            self.assertEqual(["current", "old"], json.loads((out / "order.json").read_text()))
+            self.assertEqual([call(out / arm, arm, None, trial) for arm in ("current", "old")], execute.call_args_list)
+
     def test_control_probe_opens_fresh_connection(self):
         app = object.__new__(d1.Application)
         path = "/api/activities/11/claims"

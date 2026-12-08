@@ -184,15 +184,17 @@ def run_arm(arm_dir, arm, args, trial):
         os.sched_setaffinity(0, caller_cpus)
 
 
-def run_pair(out, builds, previous=None):
+def run_pair(out, builds, previous=None, *, first="old"):
     manifest = check_build(builds)
-    if previous and (json.loads((previous / "build.json").read_text()) != manifest
+    if previous and (first != "old" or json.loads((previous / "build.json").read_text()) != manifest
                      or (previous / "current").exists()):
         raise ValueError("只支持从相同制品且新版尚未开始的试次接跑")
+    order = (first, "old" if first == "current" else "current")
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "build.json", manifest)
+    write_json(out / "order.json", order)
     hashes = []
-    for arm in VERSIONS:
+    for arm in order:
         arm_dir = out / arm
         args, trial = settings(arm_dir, builds / (arm + ".jar"))
         hashes.append(trial.options.workload.logical_sha256)
@@ -227,13 +229,15 @@ def main():
         cmd.add_argument("builds", type=Path)
         if action == "pair":
             cmd.add_argument("out", type=Path)
+            cmd.add_argument("--first", choices=tuple(VERSIONS), default="old", help="选择先测的版本")
             cmd.add_argument("--resume", type=Path, help="接跑已通过旧版且尚未启动新版的报告目录")
     sub.add_parser("review").add_argument("out", type=Path)
     args = parser.parse_args()
     if args.action == "build":
         build(args.sources, args.out)
     elif args.action == "pair":
-        return run_pair(args.out.resolve(), args.builds.resolve(), args.resume.resolve() if args.resume else None)
+        previous = args.resume.resolve() if args.resume else None
+        return run_pair(args.out.resolve(), args.builds.resolve(), previous, first=args.first)
     elif args.action == "review":
         result = pair_report(args.out)
         print(json.dumps(result, indent=2))

@@ -6,6 +6,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import threading
 from tempfile import TemporaryDirectory
@@ -166,18 +167,10 @@ def measure(arm, app, rows, activities, seconds):
                "violations": snapshot["violations"], "stock": balances(db, activity)})
 
 
-def run_pair(out, builds):
-    manifest = check_build(builds)
-    out.mkdir(parents=True, exist_ok=False)
-    write_json(out / "build.json", manifest)
-    hashes = []
-    for arm in VERSIONS:
-        arm_dir = out / arm
-        args, trial = settings(arm_dir, builds / (arm + ".jar"))
-        hashes.append(trial.options.workload.logical_sha256)
-        if len(set(hashes)) != 1:
-            raise ValueError("两场发流计划摘要不一致")
-        arm_dir.mkdir()
+def run_arm(arm_dir, arm, args, trial):
+    arm_dir.mkdir()
+    caller_cpus = os.sched_getaffinity(0)
+    try:
         run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "driver")
         with patch.object(run, "Application", Application), patch.object(run, "sample_admission", sample_pool):
             with run.Services(arm_dir, args.redis, args.cpu) as db:
@@ -187,6 +180,33 @@ def run_pair(out, builds):
                     for value in observed.values():
                         run.require_cpu_mask(run.parse_cpu_list(value, name), args.cpu.service, name)
                 run.run_round(db, trial, measure=lambda *params: measure(arm, *params))
+    finally:
+        os.sched_setaffinity(0, caller_cpus)
+
+
+def run_pair(out, builds, previous=None):
+    manifest = check_build(builds)
+    if previous and (json.loads((previous / "build.json").read_text()) != manifest
+                     or (previous / "current").exists()):
+        raise ValueError("只支持从相同制品且新版尚未开始的试次接跑")
+    out.mkdir(parents=True, exist_ok=False)
+    write_json(out / "build.json", manifest)
+    hashes = []
+    for arm in VERSIONS:
+        arm_dir = out / arm
+        args, trial = settings(arm_dir, builds / (arm + ".jar"))
+        hashes.append(trial.options.workload.logical_sha256)
+        if len(set(hashes)) != 1:
+            raise ValueError("两场发流计划摘要不一致")
+        if previous and arm == "old":
+            saved = review(previous / arm / NAME, arm)
+            if (saved["invalid"] or saved["violations"] or saved["plan_sha256"] != hashes[-1]
+                    or saved != json.loads((previous / arm / "result.json").read_text())):
+                raise ValueError("旧版结果或逻辑计划未通过复算，无法接跑")
+            shutil.copytree(previous / arm, arm_dir)
+            write_json(out / "resume.json", {"old_source": str(previous), "plan_sha256": hashes[-1]})
+        else:
+            run_arm(arm_dir, arm, args, trial)
         result = review(arm_dir / NAME, arm)
         write_json(arm_dir / "result.json", result)
         if result["violations"] or result["invalid"]:
@@ -207,12 +227,13 @@ def main():
         cmd.add_argument("builds", type=Path)
         if action == "pair":
             cmd.add_argument("out", type=Path)
+            cmd.add_argument("--resume", type=Path, help="接跑已通过旧版且尚未启动新版的报告目录")
     sub.add_parser("review").add_argument("out", type=Path)
     args = parser.parse_args()
     if args.action == "build":
         build(args.sources, args.out)
     elif args.action == "pair":
-        return run_pair(args.out.resolve(), args.builds.resolve())
+        return run_pair(args.out.resolve(), args.builds.resolve(), args.resume.resolve() if args.resume else None)
     elif args.action == "review":
         result = pair_report(args.out)
         print(json.dumps(result, indent=2))

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -18,6 +19,15 @@ class DriverTest(unittest.TestCase):
         with patch.object(d1.run.Application, "request", return_value=(202, {})) as request:
             self.assertEqual(app.request(path, 7, {"requestId": READY}), (202, {}))
         request.assert_called_once_with(path, 7, {"requestId": READY}, False)
+
+    def test_arm_restores_caller_cpus_on_failure(self):
+        caller = {4, 5, 8, 9, 10, 11}
+        with TemporaryDirectory() as temp, patch.object(d1.os, "sched_getaffinity", return_value=caller), \
+                patch.object(d1.os, "sched_setaffinity") as restore, \
+                patch.object(d1.run, "bind_driver", side_effect=ValueError("simulated")):
+            with self.assertRaisesRegex(ValueError, "simulated"):
+                d1.run_arm(Path(temp) / "old", "old", SimpleNamespace(cpu=None), None)
+        restore.assert_called_once_with(0, caller)
 
 
 class ReviewTest(unittest.TestCase):

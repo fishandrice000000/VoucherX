@@ -71,6 +71,8 @@ def review(out):
         c = counts[kind]
         if c["sent"] != c["planned"] or c["planned"] != cfg[rate] * cfg["duration"]:
             invalid.append(kind + "_incomplete_load")
+        elif cfg.get("parallel") and c["in_window"] != c["planned"]:
+            invalid.append(kind + "_outside_window")
     if (fault["paused"] != "true" or fault["before_ping"] != "+PONG" or fault["after_ping"] != "+PONG"
             or fault["paused_ping"] != "TimeoutError" or fault["end_ping"] != "TimeoutError"
             or fault["after_id"] != fault["before_id"] or not (

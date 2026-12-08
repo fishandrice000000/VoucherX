@@ -72,6 +72,8 @@ scripts/remote-test/start-job.sh d1-pair scripts/remote-test/with-clock-sync-pau
 
 ## D3 整个 Redis 不可用时的无预算回查摸底
 
-[018-9 单场结果](018-9.md)记录三路回执、入口 SQL、连接池、逐号对账及恢复探针。[018-10 单场结果](018-10.md)记录 1,500/s 档的实际供量、业务核对和恢复结果。
+[018-9 单场结果](018-9.md)记录三路回执、入口 SQL、连接池、逐号对账及恢复探针。[018-10 单场结果](018-10.md)记录 1,500/s 档的实际供量、业务核对和恢复结果。[018-11 单场结果](018-11.md)记录 3,000/s 档的并发槽漏发、普通池排队、原号查回 P99 和恢复结果。
 
 在 WSL 持锁运行 `python3 -B eval/018-claim-entry-protection/d3.py "$VOUCHERX_RESULT_DIR/report"`。入口从当前提交构建临时制品，旁路 GET 和 POST 的故障回查额度，记录熔断决策及实际 MyBatis 语句。只暂停本场独占的 Redis，正式窗口为 180 秒，默认每秒安排 500 笔全新 POST、25 笔本人已受理原号 GET 和 10 笔有效券首次核销。可传 `--post-rate 1500` 指定 1,500 笔新 POST/s，GET 和核销分别按指定速率的 5% 和 2% 生成。老用户在准备阶段取得真实受理回执并完成发券。12 笔校准 GET 单列。恢复后核对普通池、核销专池、主库快照、库存桶、MQ 位点及新用户完整业务探针。已回收数据可用 `d3_review.py <归档>/report` 离线复算。
+
+使用 `--post-rate 3000 --seconds 60 --parallel` 运行 3,000/s 短时档。四个发流进程共用 256 的在途预算，正式运行前用本地 HTTP 回包服务校验三路完整供量。校验回执在 `report/driver-calibration.json`，正式逐秒统计在 `report/d3/driver-formal.json`。

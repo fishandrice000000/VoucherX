@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import threading
 import time
 import tomllib
 from unittest.mock import patch
@@ -17,11 +18,17 @@ from uuid import NAMESPACE_OID, UUID, uuid5
 import d1
 from d1 import Application, balances, call, fixture_preflight, recovery_probe, redis, run, write_json
 from d3_build import build
+from d3_parallel import run_parallel, sleep_until, stub, summary
+
+PARALLEL_CPUS = "8,12,14,16"
+STUB_CPU = 18
+
 
 @dataclass(frozen=True)
 class Load:
     post: int
     seconds: int = 180
+    parallel: bool = False
 
     @property
     def get(self):
@@ -39,6 +46,8 @@ def settings(out, jar, load):
                        seed=1809, drain_timeout_seconds=60)
     doc["fixtures"]["max_users"] = (load.post + load.get + load.redeem) * load.seconds + 1
     doc["app"].update({"voucherx.claim.delivery.scan-delay": "500ms", "voucherx.claim.delivery.retry-batch": 64})
+    if load.parallel:
+        doc["environment"]["cpu"]["driver_cpus"] = PARALLEL_CPUS
     args = d1.configure({"config": d1.TEMPLATE, "out": out, "jar": jar}, d1.ROOT, document_override=doc)
     opts = args.rounds["d3"].options
     opts.workload = replace(opts.workload, claim_users=opts.workload.claim_users + load.get * load.seconds + 1)
@@ -132,6 +141,44 @@ def save_replies(work, replies):
             output.write(json.dumps(row, separators=(",", ":")) + "\n")
 
 
+def verify_driver(out, args, trial, load):
+    opts = trial.options
+    sequence = sorted(list(opts.workload.rows) + historical(1, load), key=lambda r: r["offset"])
+    print(f"用本地 HTTP 回包校验 {load.post + load.get + load.redeem}/s，{load.seconds}秒", flush=True)
+    with stub(STUB_CPU) as port:
+        replies, window, masks = run_parallel(sequence, load.seconds, args.cpu.driver, port, "calibration",
+                                              opts.request_timeout, opts.concurrency)
+    result = summary(replies, load.seconds, masks)
+    expected = dict(claim=(load.post, "503"), get=(load.get, "200"), redeem=(load.redeem, "200"))
+    passed = all(c["planned"] == c["in_window"] == rate * load.seconds and c["statuses"] == {status: c["planned"]}
+                 for kind, (rate, status) in expected.items() if (c := result["channels"][kind]))
+    write_json(out / "driver-calibration.json", dict(**result, passed=passed, stub_cpu=STUB_CPU, window=window))
+    if not passed:
+        raise RuntimeError("本地 HTTP 校验未满额，以 driver-calibration.json 定位")
+    print(f"发生器校验通过，窗内实发 {len(replies)} 笔", flush=True)
+
+
+def parallel_measure(app, sequence, seconds):
+    db, opts = app.services, app.options
+    samples = []
+
+    def capture(origin):
+        stop = threading.Event()
+        monitor = threading.Thread(target=run.observe_admission, args=(app, stop, samples, origin), daemon=True)
+        monitor.start()
+        try:
+            sleep_until(origin + seconds)
+            return dict(java_cpu=run.cpu_seconds(app.process.pid), mysql_cpu=run.cpu_seconds(db.mysql_pid))
+        finally:
+            stop.set()
+            monitor.join(opts.request_timeout + 1)
+
+    replies, window, masks = run_parallel(sequence, seconds, db.cpu.driver, app.http_port, db.token,
+                                          opts.request_timeout, opts.concurrency, capture)
+    write_json(app.work / "driver-formal.json", summary(replies, seconds, masks))
+    return replies, samples, window
+
+
 def measure(app, rows, activities, seconds, load):
     db, work = app.services, app.work
     activity, = activities
@@ -164,10 +211,13 @@ def measure(app, rows, activities, seconds, load):
         gc.disable()
         print(f"开始单场正式发流 {load.post}/{load.get}/{load.redeem}，{seconds}秒", flush=True)
         try:
-            replies, samples, window, _ = run.run_load(app.options, app, sequence, seconds, worker=worker)
+            if load.parallel:
+                replies, samples, window = parallel_measure(app, sequence, seconds)
+            else:
+                replies, samples, window, _ = run.run_load(app.options, app, sequence, seconds, worker=worker)
         finally:
             gc.enable()
-        fault["last_response_at"] = run.iso(timespec="microseconds")
+        fault["last_response_at"] = max(r["reply_at"] for r in replies if r["sent"])
         fault["end_ping"] = redis_ping(db)
         write_json(work / "sql-after.json", db.database_counters())
         write_json(work / "metrics-after.json", run.metric_snapshot(app))
@@ -212,8 +262,11 @@ def execute(out, load):
     write_json(out / "build.json", manifest)
     trial = args.rounds["d3"]
     write_json(out / "settings.json", dict(duration=load.seconds, post=load.post, get=load.get, redeem=load.redeem,
-               app=trial.options.effective_app, instrumentation="ClaimEntryReads.acquire unconditionally permits"))
+               parallel=load.parallel, app=trial.options.effective_app,
+               instrumentation="ClaimEntryReads.acquire unconditionally permits"))
     run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "driver")
+    if load.parallel:
+        verify_driver(out, args, trial, load)
     with run.Services(out, args.redis, args.cpu) as db:
         cpus = db.observe_cpus()
         for name, mask in cpus.items():
@@ -232,7 +285,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--post-rate", type=int, default=500, help="全新 POST/s，GET 为其 5%%，核销为其 2%%")
+    parser.add_argument("--seconds", type=int, default=180, help="正式段秒数")
+    parser.add_argument("--parallel", action="store_true", help="多进程发流，先用本地 HTTP 服务校验供量")
     cli = parser.parse_args()
     if cli.post_rate <= 0 or cli.post_rate % 100:
         parser.error("--post-rate 需为 100 的正整数倍，使三路请求速率均为整数")
-    sys.exit(execute(cli.out.resolve(), Load(cli.post_rate)))
+    if cli.seconds <= 0:
+        parser.error("--seconds 必须大于零")
+    sys.exit(execute(cli.out.resolve(), Load(cli.post_rate, cli.seconds, cli.parallel)))

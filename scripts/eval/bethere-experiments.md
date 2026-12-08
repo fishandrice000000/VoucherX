@@ -1,0 +1,172 @@
+# BeThere 票务复测操作手册
+
+生产评测使用当前检出的平台和 Mock 制品。每个试次重新创建专属 Compose 项目、账号、场次、两座 MySQL、Redis、RocketMQ 和驱动名册。批号标识实验，trial 是批内从 1 开始的执行序号，kind 区分正式、预跑、补跑、定向和接线冒烟。同组两侧复用逻辑身份、输入时刻和顺序。发布生成的数据库主键保存在当场回执中。
+
+## 从检出到展开计划
+
+在 thinkpad-server 仓库根目录执行。Python 3.11+ 的发生器与评分器使用标准库。指定 WSL runner 安装了 Java 21、Maven、Docker Compose、tmux、taskset、rsync，提供 32 个在线逻辑 CPU。根目录 `docs/` 为本机设计资料，干净检出可以直接使用下列入口。
+
+```bash
+python3 -B scripts/eval/bt_plan.py list --batch bt-003
+python3 -B scripts/eval/bt_plan.py validate
+mkdir -p tmp/bt-plan
+python3 -B scripts/eval/bt_plan.py show --batch bt-003 --trial 4 --output tmp/bt-plan/trial.json
+python3 -B scripts/eval/bt_plan.py expand --batch bt-003 --trial 4 --output tmp/bt-plan/arrivals.jsonl
+scripts/remote-test/sync-voucherx.sh --preview
+scripts/remote-test/sync-voucherx.sh --apply
+```
+
+预览时核对删除清单，待本机编辑稳定后同步。`expand` 排列独立到达，含阶段、偏移微秒、账号、原申请号、尝试号和目标标志；等待 202、查见待支付、收到付款结果后派生的动作随实际执行写入 `client/actions.jsonl`。输出文件使用新路径。同批配对的选择、参数及输入摘要可在 WSL 留存。
+
+```bash
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.sh bt-validate python3 -B scripts/eval/bt_plan.py validate'
+```
+
+## 选批与选场
+
+| 批次 | 正式场数 | 输入与对照 | 定向 case |
+| --- | ---: | --- | --- |
+| bt-001 | 4 | 175 次新购票/s、10 次异场验票/s、120 s。每秒 5 个不同目标，收到首次 202 后各补 8 路重提。独立查库后汇合，消费者事务外等待至多 2.5 s。 | last-device、dual-accepted、issue-replay、checkin-race |
+| bt-002 | 12 | 131701–131703。每种子健康、降级各一对，固定 210/s 对 AIMD 200 起步。180 s 随机段后接 60 s 波谷。降级窗依次为 55–111、61–122、43–94 s，统一限锁票交付 150/s。 | — |
+| bt-003 | 12 | 四份随机输入，种子依次 131701–131704。桶数顺序为 1/64/128、128/64/1、64/1/128、128/1/64。128 桶发布省略桶数，查主库核实。固定 500/s、容量 100、积压硬保护 500。 | — |
+| bt-004 | 8 | 4 对交替顺序。前置点查对热路由/布隆。正式 120 s 只发新购票 1,000/s。排空、按号查询和库存复核在窗后进行。 | read-calibration |
+| bt-005 | 4 | 27,751 张、128 桶。每场 600 个目标，真实 Lua 新预占后丢回执，只发一次，各自核对归属、到期和关单原桶返还。 | last-return |
+| bt-006 | 8 | 4 对正常/跳过首次入队，故障目标 600 个，首检 5 s、每批 64、轮后 500 ms、再次检查 10 s。按独立 Broker 队列历史复算。 | notice-recovery、issue-recovery |
+| bt-007 | 8 | 4 对，固定 175/s，固定入口 210/s，第 30–60 s 拦截专线的新预占命令。 | — |
+| bt-008 | 8 | 固定流 2 对，131702 冻结流 2 对。对应第 30、20 s 起拦截 30 s 锁票 SEND，补发每批 32、轮后 1 s。 | — |
+| bt-009 | 8 | 4 对。6,000 个待支付原订单，首次付款 50/s × 120 s、128 在途。第 30–60 s 拦截新付款。旧单检查单独调度。 | payment-recovery、mock-outage |
+| bt-010 | 8 | 4 对，60 s。新 POST 3,000/s、待支付/已出票本人 GET 各 75/s、异场有效验票 60/s。POST 与 GET 默认各 200/s、8 在查，对照只旁路这两项。 | — |
+
+bt-002、bt-003 两侧均使用 5% OTel，并在首次查见待支付时付款一次。其余批次默认关闭 OTel。随机时间表直接读取[六号流量冻结文件](../../eval/013-admission-rate/scenario-6/README.md)。三类依赖熔断仅改变所选 breaker 的 enabled 设置。Mock 整体失联夹具另建至少 100 笔已收未确认和 100 笔待关原单，保留 30 秒内新付款及共享查关预算证据。
+
+## 启动与状态
+
+从 thinkpad-server 仓库根目录执行。以下示例各启动独立的 tmux 作业；同一 runner 同时持有一把源码锁。先回收上一作业，再启动下一项。可任选批次或场次。运行器每批构建一次，按排定顺序逐场部署。部署、证据采集或发生器异常会留下退出记录。每场的计量、业务和性能结论见独立报告。
+
+```bash
+# 单笔功能接线
+JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-007 --kind smoke --trial 1')
+python3 -B scripts/remote-test/bt_archive.py status "$JOB"
+
+# 下阶段健康预跑
+JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind prerun --trial 1')
+
+# 全部12场正式试次，或把 all 换成一个从1开始的 trial
+JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind formal --trial all')
+
+# 单独的定向夹具与补跑
+JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-006 --kind directed --case notice-recovery --trial 1')
+JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind rerun --trial 3')
+```
+
+任务标识用启动命令的标准输出保存。SSH 断开时用 `ssh voucherx-runner 'tmux list-sessions'` 查看，重新连接同一个任务。状态命令读取 `task.log` 尾部和真实 `exit.status`。源码锁占用时新作业退出 75。WSL 停机后的恢复见[远程执行说明](../remote-test/README.md)。
+
+## 环境、故障与原件
+
+每场运行器生成随机项目名和私有凭据文件。部署端口由[实验 Compose](../remote-test/bt-compose.yaml)和[作业入口](../remote-test/bt_job.py)定义。平台 JVM 使用 256/768 MiB、4 个处理器；平台/平台库/Redis/MQ 绑定 4–7，驱动 8–9，采集和代理 10–11，Mock 20–21、渠道库 22–23。bt-010 四个发流进程各用 8、12、14、16 中的一个核，每进程 64 在途，CPU 18 校准回包。平台普通池 32–40、验票池 0–4、渠道池 2–16。共用业务主题的读写各 8 条队列。采集使用实际容器进程和 JVM 掩码、JVM flags、平台和渠道实际绑定配置。
+
+| 原件 | 用途 |
+| --- | --- |
+| trial.json、runtime.json、deployment-phases.json | 运行类型、矩阵配置、制品摘要、CPU 拓扑及掩码、从部署结束计的静置时间 |
+| client/plan.jsonl、actions.jsonl、http.jsonl、run.json、drain.json | 独立到达与派生动作、服务端响应头、超时、排队、未获知结果、预置/预热/发流/排空边界 |
+| client/witness.jsonl、client/case.json 和相应定向名册 | 独立连接所见 Redis/主库事实、定向回执与异常原号 |
+| platform.log、services.log、proxy.jsonl、wire-window.json | 每个 HTTP 动作的服务器收件、事务完成、本地拒绝、三类首投及补投、代理实际起止和逐号线端命中 |
+| app-samples.jsonl、host.jsonl、clock.jsonl、queue-progress.jsonl、bucket-waits.jsonl | 250 ms 应用/时钟，1 s 资源、队列进度和 InnoDB 桶行锁等待样本 |
+| broker.tsv、broker.jsonl、broker-queues.json | 逐队列从零读到冻结末位点，保存业务键、标签、首投/补投和 Broker 存入时间 |
+| snapshot/、final-queues.json、otel/ | 两个独立库的只读一致性快照、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
+| execution-errors.json、driver.exit、exit.status、sha256.json | 设施异常、真实退出状态和回收文件摘要 |
+
+代理逐帧检查 RocketMQ 标签和来源，付款和回调查原支付号，Redis 新预占使用独立连接。bt-010 在故障窗断开应用通向整库的连接。故障窗和解除时刻由代理记录。bt-005 的丢回执点位于真实 Lua 扣额后。当场的数据库写入和清场作用于运行器新建的专属资源，凭据只存于 WSL 的私有 state 目录。bt-001 的双号跨桶夹具显式结清第一笔仍待锁的 Redis 占用，使同账号第二个号也取得真实 202，随后同步两个锁票事务检验 MySQL 账号唯一约束。
+
+## 回收、复算与判定
+
+```bash
+# 冒烟回收到 tmp/bt-receipts/$JOB，无需编号
+python3 -B scripts/remote-test/bt_archive.py collect "$JOB"
+
+# 首次有实际实验结果时，分配本批尚未使用的数字子批次。例如 bt-002-1
+python3 -B scripts/remote-test/bt_archive.py collect "$JOB" --sub-batch 1
+
+# 整批校验原件 SHA-256 后，在新目录重建各场报告和 comparison.json
+python3 -B scripts/remote-test/bt_archive.py rebuild eval/bt-002-admission-rate/raw/bt-002-1 --output tmp/bt-002-recount
+
+# 单场或人工选择的匹配组
+RAW=eval/bt-002-admission-rate/raw/bt-002-1/bt-002-formal-01
+python3 -B scripts/eval/bt_score.py round "$RAW" --output tmp/bt-002-r01.json
+python3 -B scripts/eval/bt_score.py compare tmp/bt-002-recount/[0-9]*.json --output tmp/bt-002-pairs.json
+```
+
+回收完成时检查远端真实退出记录与逐场摘要。带数字的回收会创建或补充该编号的目录索引。无效与失败轮照常回收，补跑使用新作业及子批次，原件和历史报告均保留。配对汇总以批、区组、输入和执行类型匹配；选择补跑后重新调用 compare，保留原对照或缺场说明。bt-002、bt-003 的采样可以直接交给[OTel 离线分析入口](../../eval/otel-analysis/README.md)。
+
+报告分别列计量有效性、双向账实与逐桶余额、性能项目。计量核对冻结输入及实发、服务端收件、调度 P99 ≤20 ms 和时钟跳变 ≤10 ms。分位数取排序后第 ceil(0.99 × N) 项；空组、跨窗提交、未知或未排空原号均保留。健康轮入口 P99 ≤150 ms、查见锁票 P99 ≤1 s、停发至锁票排空 ≤10 s，按时足额实收逐单出票。bt-004 的窗内没有主动查询；bt-010 待支付、已出票两组分别以各自全部实发 GET 计算正确率，成功查回的 P99 单列。性能判定需对应实测输入和正式回执。
+
+## 整套编排与恢复
+
+[整套协调器](../remote-test/bt_campaign.py)在 thinkpad-server 持久保存每次启动、失败、补跑和回收的检查点。80 场正式试次按上表顺序展开。每批先安排一次健康预跑，bt-008 的第二种到达曲线另作一次健康预跑，共 11 场。另有 10 场模块定向用例。三种类型分别编号。每个 WSL 任务只负责一场。只读查看计划和状态可随时执行。
+
+```bash
+STATE="$HOME/.local/state/bethere-campaign/20261209"
+python3 -B scripts/remote-test/bt_campaign.py plan
+python3 -B scripts/remote-test/bt_campaign.py status --state "$STATE"
+# 先预览并同步已提交的源码。验收作业成功后写入本次通过的修订和具体验证依据。
+python3 -B scripts/remote-test/bt_campaign.py ready --state "$STATE" --reason '在此填写通过验收的 WSL 任务名'
+python3 -u -B scripts/remote-test/bt_campaign.py launch --state "$STATE" --not-before '2026-12-09T07:05:00+08:00'
+```
+
+每次新实验使用自己的状态目录，重连、重启协调器和离线汇总时传入原目录。启动后可从另一个终端执行 `status`。本机先持久化本次尝试的唯一标识，远端以相同标识查找已有 tmux 作业。首次任务持有源码锁、建立批次选择与启动回执后，本机生成 `first-start.json`。同一时刻只有一个协调器可启动作业。
+
+每场退出即回收。WSL 在任务结束后对实际文件计算 SHA-256，thinkpad 通过 SSH 标准输出获取清单，将文件复制至同盘临时目录，逐一验证字节后发布编号归档。回执 `archive-receipt.json` 含源任务、实际退出码及各文件摘要。重连可以凭原作业名重复执行回收。准备失败、计量无效或业务错误时，协调器保留已收原件和失败原因，暂停该批。有效试次的性能未达到门槛时继续执行。诊断修复后使用以下入口。改变配对制品时，更新验收标志并从本对的第一侧或三档组的第一档重新执行。
+
+```bash
+python3 -B scripts/remote-test/bt_campaign.py status --state "$STATE"
+# 若修复涉及源码，提交、同步、验证并再次执行 ready
+python3 -B scripts/remote-test/bt_campaign.py retry --state "$STATE" --reason '填写这次故障的证据和修复'
+python3 -u -B scripts/remote-test/bt_campaign.py launch --state "$STATE"
+```
+
+## Windows 唤醒、收尾与本地统计
+
+[电源操作](../remote-test/bt_windows.py)在 Windows 注册有名称的一次性任务，使用 [SYSTEM 保活脚本](../remote-test/bt_windows_guard.ps1)持有可释放的系统电源请求，防止无人值守唤醒后的自动待机。Windows 命令通过 SSH 标准输入传脚本，JSON 回执在 thinkpad 写文件。以下示例的日期对应本次调度。独立 [启动脚本](../remote-test/launch-bt-campaign.sh)供 thinkpad 的一次性定时器调用，取得 Windows 保活回执，核实测试用发行版身份，隔离已登记的非测试发行版，然后启动上节协调器。
+
+```bash
+WAKE='2026-12-09T07:00+08:00'
+START='2026-12-09T07:05:00+08:00'
+python3 -B scripts/remote-test/bt_windows.py status --wake-at "$WAKE"
+scripts/remote-test/launch-bt-campaign.sh "$STATE" "$WAKE" "$START"
+```
+
+全部场次的原始数据回到 thinkpad 后会生成 `all-collected.json`。监控会话核对三类完成数量与每次回收状态，随后解除实验电源请求并休眠 Windows。统计完全使用本地原件。以下命令分别产生 Windows 休眠任务回执、逐场统计 JSON 与 Markdown 表格。统计保留无效、失败和补跑的原记录，列出分母、样本数、分位数和已完成配对的数值差。
+
+```bash
+test -s "$STATE/all-collected.json" && python3 -B scripts/remote-test/bt_windows.py hibernate-after --wake-at "$WAKE" > "$STATE/hibernate-after.json"
+python3 -B scripts/eval/bt_statistics.py --campaign "$STATE/campaign.json" --json "${STATE}-stats/statistics.json" --markdown "${STATE}-stats/statistics.md"
+```
+
+## 设施自检
+
+在 WSL 的源码副本启动以下验收作业。它检查十批的冻结输入、评分正反例、跨任务恢复、代理协议、OTel 归档和 Java 默认路径。真实接线冒烟用上文单场入口单独启动。吞吐、送达能力和各项性能门槛使用预跑及正式试次的原始数据。
+
+```bash
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.sh bt-facility-verification scripts/remote-test/verify-bt-facilities.sh'
+```
+
+## 2026-12-09 设施验收记录
+
+WSL 全套作业 `bt-facility-verification-20261208T215002Z-T0QsfJ` 退出 0，平台 50 个单元、107 个集成测试，Mock 4 个单元、4 个集成测试全部通过。最终离线作业 `bt-facility-offline-20261208T215736Z-PJrbXd` 退出 0，30 个矩阵、发生器、评分和统计用例，12 个原票务脚本用例，19 个远程运行设施用例及 7 个 OTel 用例通过。验收作业的日志、退出码与展开计划保存在本机 `tmp/bt-validation/<任务名>/`。以下真实接线均在独立资源上执行，本机原件位于 `tmp/bt-receipts/<任务名>/`，各场可重复离线复算。
+
+| 批次 | 本次验收与证据 | 下一阶段实测 |
+| --- | --- | --- |
+| bt-001 | `bt-experiment-20261208T214113Z-35swM1` 一笔真实 202 加八次同号重提。`bt-experiment-20261208T213500Z-MqEFXw` 跨桶双号竞争。`bt-experiment-20261208T214620Z-oc3pPD` 同票验票并发、截止后查回原回执。 | 四场各 600 个目标及其余定向样本 |
+| bt-002 | 全部 12 场从原冻结流展开，按种子核对两臂、限速窗和顺序。OTel 采集与 bt-003 共用真实接线。 | 150/s 交付窗的实际执行时刻、跨窗结果、延迟 |
+| bt-003 | 四组顺序均通过离线校验。`bt-experiment-20261208T214441Z-m4q1OF` 独立主库实见 1 桶，单笔出票，5% 采样导入 49 个 span。 | 三档桶数的锁事务、锁等待与吞吐差异 |
+| bt-004 | `bt-experiment-20261208T214805Z-Kw79nJ` 独立校准冷场次、已知原号和同账号换号的实际 SQL 原因。 | 1,000 新 POST/s 完整送达及两侧点查数 |
+| bt-005 | `bt-experiment-20261208T214248Z-U0QG4z` 一笔真实 Redis 预占丢回执，独立查见平台未受理并验证原号自然恢复，零付款。 | 600 个目标逐号恢复，以及最后一张票的默认关单、返还和再购 |
+| bt-006 | `bt-experiment-20261208T213916Z-NBLngL` 支付通知首次漏投，`bt-experiment-20261208T215811Z-X9gtWM` 收款后出票首次漏投。两场均采到自然补投、真实 Broker 记录和唯一票。 | 正常首投与 600 个锁票漏首投目标的配对 |
+| bt-007 | 真实单笔购票经 Redis 预占专线，完成付款、出票和首次验票。协议夹具验证拦截一条预占后，同连接后续 PING 仍获得正确回复。 | 故障窗实际调用、半开探测和恢复 |
+| bt-008 | 固定和随机两条曲线各两对。回环 TCP 夹具逐帧验证丢弃锁票 SEND 时出票 SEND 仍到达。 | 首投和补投的线端命中、Broker 存入与恢复 |
+| bt-009 | 冻结输入核对 6,000 原订单的正式首次付款和独立旧单检查。离线反例覆盖错误尝试号、误判观察截止及自然关单。 | 真实 6,000 笔预置、两类渠道故障、查关共享预算 |
+| bt-010 | 按原号验证两类 GET 分母、成功子集 P99、验票及恢复核账。离线校准夹具检查各 CPU 进程及四路收件。 | 四路同时送达、整库失联期间的实际许可与查回分位数 |
+
+两条早期冒烟保存在 `bt-facility-dual-20261208T213022Z-dXPZqS` 和 `bt-facility-notice-20261208T213238Z-56KCJC`。第一条在准入状态尚未恢复时收到 BUSY，第二条遇到时钟跳变且主动查单先于通知补投。后续修订增加独立准入就绪见证、WSL 校时保护和针对原支付号的隔离，成功复验各用新任务目录。早期 Redis 健康冒烟 `bt-experiment-20261208T212753Z-gS232z` 有完整双库账实，其旧版运行回执缺少进程级 OTel 设置，最新评分标为计量缺证。
+
+bt-007、bt-008 额外安排五次旧单付款和五次旧单 GET，两侧使用同一到达计划。bt-010 将每进程 64 槽分为新 POST 52 槽，两类 GET 和验票各 4 槽。四路各自轮转 CPU，校准、正式两臂使用同一分配。以上为在公共参数预算内选取的调度方式。

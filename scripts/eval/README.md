@@ -183,3 +183,9 @@ python3 scripts/eval/run.py --config scripts/eval/remote-smoke.toml --out /tmp/v
 混合重启使用合并后的采样周期、稳定观察时长、恢复预算和应用样本有效期。运行与复算均从重启起算，预算内完成的样本才能确认积压恢复。截止前未满足稳定条件时，报告记录 `timed_out`，恢复耗时留空。复算同时支持新的容量归档和原 SPEC 06 归档，容量评分沿用原轮归档的门槛。
 
 SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].buckets`。与场景桶数冲突时，启动前会报出轮名和两个桶数。公共桶数和旧 CLI 的 `--buckets` 仍用于多桶组，单桶组始终使用 1 桶。容量轮的名称用于标识归档，负载按该轮解析后的配置生成。
+
+## BeThere 十批性能复测
+
+[批次、执行与离线复算](bethere-experiments.md)列出 bt-001 至 bt-010 的 80 场矩阵、定向夹具、采集文件和 CLI。入口分别为[计划展开](bt_plan.py)、[逐场驱动](bt_drive.py)、[评分](bt_score.py)和[配对汇总](bt_score_compare.py)。
+
+[离线统计](bt_statistics.py)从整套协调器的检查点或指定的本地原件生成 JSON 和 Markdown。各动作的逐单回执、计时口径和分组见[操作手册](bethere-experiments.md)。

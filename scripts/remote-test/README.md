@@ -99,3 +99,9 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 单笔冒烟会在 WSL 启动并关闭一次平台 JVM。重复运行会读取同一夹具，重新验证原收款、原票及原验票回执。每次运行的 `ledger/verification.json` 保存逐笔资金和库存核对结果，`ledger/deployment.json` 保存两端 Flyway 版本、进程实际 CPU 掩码及启动预算。
 
 票务验收结果按独立编号回收。例如 `scripts/remote-test/collect.sh "$JOB" bt-001-checkin bt-001-1` 写入 `eval/bt-001-checkin/raw/bt-001-1/`。回收要求任务日志及实际退出码齐全。只有实际试次产生后才在评测索引登记编号。[票务驱动、采集和逐单核对](../eval/README.md#bethere-购票驱动与账实核对)
+
+## 票务性能实验设施
+
+[启动试次](run-bt-experiment.sh)在已有 tmux 源码锁下使用[独立 Compose 部署](bt-compose.yaml)。[状态、回收与复算](bt_archive.py)支持单场和整批，冒烟回收至本地 tmp。[十批复测操作手册](../eval/bethere-experiments.md)列出从干净检出展开计划、预跑、正式场、定向场和补跑的命令。
+
+[设施验收](verify-bt-facilities.sh)运行离线矩阵、评分和组件测试。[整套协调器](bt_campaign.py)管理单场、暂停、恢复和编号回收。[整套启动脚本](launch-bt-campaign.sh)组合 [Windows 电源工具](bt_windows.py)和[本场电源请求](bt_windows_guard.ps1)。部署、线端和原件分别由[实验模板](bt-compose.yaml)、[协议代理](bt_proxy.py)、[运行采样](bt_observe.py)和[独立队列读取](BtTopicEvidence.java)提供。

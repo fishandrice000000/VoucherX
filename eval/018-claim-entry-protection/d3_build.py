@@ -33,7 +33,13 @@ def build(out):
         replace_once(get, "ClaimEntryReads.Permit fallback = null;", """return D1ReadProbe.observe(requestId, () -> observedFind(userId, requestId));
     }
 
-    /** 观察已认证用户的原号查询。 */
+    /**
+     * 执行原有过滤器判定与本人原号查回，外层按申请号记录 SQL。
+     * @param userId 认证用户编号
+     * @param requestId 客户端原申请号
+     * @return 主库查回的本人申请
+     * @throws ApiProblemException 主库查无本人记录或当前查回不可用
+     */
     private ResponseEntity<ClaimDetails> observedFind(long userId, UUID requestId) {
         ClaimEntryReads.Permit fallback = null;""")
         replace_once(java / "claim/ClaimEntryReads.java", "return (queryOnly ? get : post).acquire();",

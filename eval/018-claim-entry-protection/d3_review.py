@@ -135,7 +135,11 @@ def review(out):
     gets = counts["get"]
     query_slo = (gets["sent"] > 0 and gets["success"] >= .99 * gets["sent"]
                  and gets["success_p99_ms"] is not None and gets["success_p99_ms"] <= 150)
-    return dict(valid=not invalid, invalid=invalid, correct=not violations, violations=violations,
+    new_rejected = counts["claim"]["statuses"] == {"503 BUSY": counts["claim"]["planned"]}
+    redemptions_available = counts["redeem"]["success"] == counts["redeem"]["planned"]
+    passed = (not invalid and not violations and query_slo and recovery and new_rejected and redemptions_available
+              and drain["mysql"] and drain["mq"] and not drain["redis"])
+    return dict(passed=passed, valid=not invalid, invalid=invalid, correct=not violations, violations=violations,
                 channels=counts, trace=trace, pools=pools, cpu_percent_one_core=cpus, query_slo=query_slo,
                 drain=drain, recovery=recovery, formal_redemption_rows=len(after["redemptions"]),
                 stock_before=sum(data("stock-before").values()), stock_after=sum(data("stock-after").values()),

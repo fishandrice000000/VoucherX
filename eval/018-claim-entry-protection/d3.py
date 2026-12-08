@@ -211,7 +211,7 @@ def execute(out):
             run.run_round(db, trial, measure=measure)
     result = review(out)
     write_json(out / "result.json", result)
-    return 0 if result["valid"] and result["correct"] else 2
+    return 0 if result["passed"] else 2
 
 
 if __name__ == "__main__":

@@ -72,4 +72,6 @@ scripts/remote-test/start-job.sh d1-pair scripts/remote-test/with-clock-sync-pau
 
 ## D3 整个 Redis 不可用时的无预算回查摸底
 
+[018-9 单场结果](018-9.md)记录三路回执、入口 SQL、连接池、逐号对账及恢复探针。
+
 在 WSL 持锁运行 `python3 -B eval/018-claim-entry-protection/d3.py "$VOUCHERX_RESULT_DIR/report"`。入口从当前提交构建临时制品，旁路 GET 和 POST 的故障回查额度，记录熔断决策及实际 MyBatis 语句。只暂停本场独占的 Redis，180 秒内同时安排每秒 500 笔全新 POST、25 笔本人已受理原号 GET 和 10 笔有效券首次核销。老用户在准备阶段取得真实受理回执并完成发券。12 笔校准 GET 单列。恢复后核对普通池、核销专池、主库快照、库存桶、MQ 位点及新用户完整业务探针。已回收数据可用 `d3_review.py <归档>/report` 离线复算。

@@ -197,15 +197,16 @@ def instrument(jar, artifact, build, *additional_classes):
                 bundle.write(path, "BOOT-INF/classes/" + path.relative_to(build).as_posix())
 
 
-def run_trial(out, jar, artifact, name, measure, **plan_fields):
+def run_trial(out, jar, artifact, name, measure, *, target_ids=None, extra_users=0, **plan_fields):
     topic, _ = run.round_route(name)
-    args, trial = b2.settings(out, artifact, name)
+    args, trial = b2.settings(out, artifact, name, extra_users=extra_users)
     out.mkdir(parents=True, exist_ok=False)
-    targets = target_rows(trial.options.workload.rows)
+    targets = target_rows(trial.options.workload.rows) if target_ids is None else target_ids
     (out / "targets.txt").write_text("".join(rid + "\n" for rid in targets))
     (out / "releases").mkdir()
     plan = b2.plan(trial)
     del plan["arms"]
+    plan["targets"] = len(targets)
     write_json(out / "expanded-plan.json", plan | {"commit": run.command("git", "rev-parse", "HEAD").stdout.strip(),
                "jar": digest(artifact), "source_jar": digest(jar), "target_hold_ms": 2500} | plan_fields)
     run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "发生器")

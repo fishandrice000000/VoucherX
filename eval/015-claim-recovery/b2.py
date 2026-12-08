@@ -40,10 +40,10 @@ DEFAULTS = {"voucherx.claim.first-check-delay": "5s", "voucherx.claim.delivery.s
             "voucherx.claim.delivery.breaker-cooldown": "3s"}
 
 
-def settings(out, jar, name="b2"):
+def settings(out, jar, name="b2", *, extra_users=0):
     doc = tomllib.loads(TEMPLATE.read_text())
     doc["rounds"] = [{"name": name}]
-    doc["fixtures"]["max_users"] += 1  # 开场和收尾各用一名独立账号。
+    doc["fixtures"]["max_users"] += 1 + extra_users  # 开场、收尾和额外场景的独立账号。
     for key in DEFAULTS:
         doc["app"].pop(key, None)
     doc["app"]["logging.level.com.voucherx.admission"] = "DEBUG"
@@ -53,7 +53,7 @@ def settings(out, jar, name="b2"):
     if any(opts.effective_app.get(k) != v for k, v in DEFAULTS.items()):
         raise ValueError("JAR 中的补发或熔断默认值与 B2 计划不符")
     workload, warmup = with_warmup(opts)
-    opts.workload = replace(workload, claim_users=workload.claim_users + 1)
+    opts.workload = replace(workload, claim_users=workload.claim_users + 1 + extra_users)
     opts.seconds += warmup
     return args, trial
 

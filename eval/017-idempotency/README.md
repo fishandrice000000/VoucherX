@@ -1,6 +1,6 @@
 # 017 极端时序下的幂等与恢复
 
-本系列验证回执丢失、同号重提等时序下，原申请、库存和用户券的一致性。
+本系列验证回执丢失、同号重提和同账号换号等时序下，原申请、库存和用户券的一致性。
 
 | 归档编号 | 场景 | 已有结果 | 原始回执 |
 | --- | --- | --- | --- |
@@ -37,6 +37,18 @@
 | [test_c2.py](test_c2.py) | 核验重叠区间及重试错误的判定 |
 
 同步并在 WSL 持锁构建后，用 `python3 -B eval/017-idempotency/test_c2.py` 检查设施，用 `python3 -B eval/017-idempotency/c2.py plan` 展开计划。实际评测用 `scripts/remote-test/start-job.sh c2 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/c2.py run`。回收后用 `python3 -B eval/017-idempotency/c2.py review --out <归档目录>/report` 离线复算。
+
+## C3 同账号换号争末张
+
+使用 20 个独立活动和目标账号。每个活动发行 128 张券、分 128 桶，先经过真实抢券发放 127 张。正式段轮到目标活动时，设备 A 用 R1 占住末张并正常收到 202。发券探针在事务前等待，同账号的设备 B 用 R2 普通提交。复算验证 R2 返回 R1、两台设备查回原券及 R2 未占位、未受理、未入 MQ。背景抢券和核销分别使用独立活动。
+
+| 文件 | 用途 |
+| --- | --- |
+| [c3.py](c3.py) | 通过真实抢券准备末张，记录换号过程和前后快照 |
+| [c3_review.py](c3_review.py) | 逐号校验末张时序、回执、库存和恢复 |
+| [test_c3.py](test_c3.py) | 检查窗口命中与错误回执的复算 |
+
+同步并在 WSL 持锁构建后，先用 `python3 -B eval/017-idempotency/test_c3.py` 验证设施，再用 `scripts/remote-test/start-job.sh c3 scripts/remote-test/with-clock-sync-paused.sh python3 -B eval/017-idempotency/c3.py run` 执行单场。归档后用 `python3 -B eval/017-idempotency/c3.py review --out <归档目录>/report` 离线复算。
 
 ## A1 原号核实
 

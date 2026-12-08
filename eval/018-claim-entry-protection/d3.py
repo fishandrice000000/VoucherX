@@ -1,0 +1,218 @@
+"""D3 单场整库失联摸底，构建临时制品，采用正式 HTTP 鉴权和受理回执。"""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import gc
+import gzip
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+import tomllib
+from unittest.mock import patch
+from uuid import NAMESPACE_OID, UUID, uuid5
+
+import d1
+from d1 import Application, balances, call, fixture_preflight, recovery_probe, redis, run, write_json
+from d3_build import build
+
+SECONDS, POST, GET, REDEEM = 180, 500, 25, 10
+
+
+def settings(out, jar):
+    doc = tomllib.loads(d1.TEMPLATE.read_text())
+    doc["rounds"] = [{"name": "d3"}]
+    doc["load"].update(seconds=SECONDS, claim_rate=POST, redemption_rate=REDEEM, seed=1809, drain_timeout_seconds=60)
+    doc["fixtures"]["max_users"] = (POST + GET + REDEEM) * SECONDS + 1
+    doc["app"].update({"voucherx.claim.delivery.scan-delay": "500ms", "voucherx.claim.delivery.retry-batch": 64})
+    args = d1.configure({"config": d1.TEMPLATE, "out": out, "jar": jar}, d1.ROOT, document_override=doc)
+    opts = args.rounds["d3"].options
+    opts.workload = replace(opts.workload, claim_users=opts.workload.claim_users + GET * SECONDS + 1)
+    return args
+
+
+def historical(activity):
+    return [dict(kind="get", method="GET", user=POST * SECONDS + i + 1, activity=activity,
+                 request_id=str(UUID(bytes=uuid5(NAMESPACE_OID, f"voucherx-d3-accepted-{i}").bytes, version=4)), offset=(i + .5) / GET)
+            for i in range(GET * SECONDS)]
+
+
+def prepare(app, activity, queries):
+    db = app.services
+    stock = {f"{a}/{b}": int(q) for a, b, q in db.sql("SELECT activity_id,bucket_no,remaining_quantity FROM stock_bucket")}
+    checks = fixture_preflight(app.options, json.loads((app.work / "observed-config.json").read_text()), stock, [activity])
+    coupons = run.redemption_fixture_counts(db, app.options, [activity])
+    write_json(app.work / "fixtures.json", dict(checks=checks, redemption=coupons))
+    if not checks["passed"] or coupons["eligible"] != REDEEM * SECONDS:
+        raise RuntimeError("正式夹具与配置不符")
+    path = run.CLAIM_PATH.format(activity)
+    def accept(row):
+        attempts = []
+        for _ in range(8):
+            receipt = call(app, path, row["user"], {"requestId": row["request_id"]})
+            attempts.append(receipt)
+            if receipt["status"] in (200, 202):
+                break
+            time.sleep(.25)
+        return dict(user=row["user"], request_id=row["request_id"], attempts=attempts)
+    start = time.monotonic()
+    with ThreadPoolExecutor(24) as pool:
+        futures = []
+        for i, row in enumerate(queries):
+            time.sleep(max(0, start + i / 65 - time.monotonic()))
+            futures.append(pool.submit(accept, row))
+        history = [future.result() for future in futures]
+    write_json(app.work / "accepted.json", history)
+    if not all(r["attempts"][-1]["status"] in (200, 202) for r in history):
+        raise RuntimeError("部分原号未正常受理")
+    if not run.drained(db, [activity], 60):
+        raise RuntimeError("夹具发券未排空")
+    initial = db.snapshot()
+    write_json(app.work / "before-db.json", initial)
+    if any(initial["violations"].values()) or any(
+            not (c := initial["claims"].get(row["request_id"])) or c["status"] != "SUCCEEDED"
+            or not c["coupon"] or c["user"] != row["user"] or c["activity"] != activity for row in queries):
+        raise RuntimeError("正式 GET 夹具未取得本人原券")
+
+
+def redis_ping(db):
+    try:
+        with socket.create_connection(("127.0.0.1", db.redis_port), timeout=.6) as client:
+            client.sendall(b"*1\r\n$4\r\nPING\r\n")
+            return client.recv(32).decode().strip()
+    except (OSError, TimeoutError) as error:
+        return type(error).__name__
+
+
+def server_id(db):
+    return next(line.partition(":")[2].strip() for line in redis(db, "INFO", "server") if line.startswith("run_id:"))
+
+
+def worker(app, row, budget, origin):
+    if row["kind"] != "get":
+        return run.perform(app, row, budget, origin)
+    try:
+        start = time.monotonic() - origin
+        reply = call(app, "/api/claims/" + row["request_id"], row["user"])
+        return dict(row, **reply, sent=True, start_s=start, done_s=time.monotonic() - origin)
+    finally:
+        budget.release()
+
+
+def sample(app, origin):
+    db = app.services
+    os.sched_setaffinity(0, db.cpu.collector)
+    row = dict(at_s=time.monotonic() - origin, mysql_cpu_s=run.cpu_seconds(db.mysql_pid),
+               app_cpu_s=run.cpu_seconds(app.process.pid))
+    for pool in ("voucherx-ordinary", "voucherx-redemption"):
+        for metric in ("pending", "active"):
+            entries = app.metric("hikaricp.connections." + metric, "pool:" + pool)
+            row[pool + "/" + metric] = next((m["value"] for m in entries if m["statistic"] == "VALUE"), None)
+    return row
+
+
+def save_replies(work, replies):
+    with gzip.open(work / "responses.jsonl.gz", "wt", encoding="utf8") as output:
+        for row in replies:
+            output.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
+def measure(app, rows, activities, seconds):
+    db, work = app.services, app.work
+    activity, = activities
+    queries = historical(activity)
+    print("准备已受理原号与核销夹具", flush=True)
+    prepare(app, activity, queries)
+    sequence = sorted(rows + queries, key=lambda r: r["offset"])
+    write_json(work / "queries.json", queries)
+    write_json(work / "stock-before.json", balances(db, activity))
+    fault = dict(before_ping=redis_ping(db), before_id=server_id(db))
+    container = db.name("redis")
+    if fault["before_ping"] != "+PONG":
+        raise RuntimeError("故障前 Redis 尚未就绪")
+    db.docker("pause", container)
+    try:
+        fault.update(paused_at=run.iso(), paused=db.docker("inspect", "-f", "{{.State.Paused}}", container).stdout.strip(),
+                     paused_ping=redis_ping(db))
+        if fault["paused"] != "true" or fault["paused_ping"] != "TimeoutError":
+            raise RuntimeError(f"故障未生效 {fault}")
+        # 等待健康时期的判定样本离开 10s 滑动窗口，再以真实原号校准故障分支。
+        time.sleep(10)
+        with ThreadPoolExecutor(12) as pool:
+            fault["calibration"] = list(pool.map(lambda r: call(app, "/api/claims/" + r["request_id"], r["user"]),
+                                                 queries[:12]))
+        # 校准使用正式原号，复算按事件时间排除这些额外的 GET。
+        write_json(work / "fault.json", fault)
+        write_json(work / "metrics-before.json", run.metric_snapshot(app))
+        write_json(work / "sql-before.json", db.database_counters())
+        gc.collect()
+        gc.disable()
+        print(f"开始单场正式发流 {POST}/{GET}/{REDEEM}，{seconds}秒", flush=True)
+        try:
+            replies, samples, window, _ = run.run_load(app.options, app, sequence, seconds, worker=worker)
+        finally:
+            gc.enable()
+        fault["last_response_at"] = run.iso(timespec="microseconds")
+        fault["end_ping"] = redis_ping(db)
+        write_json(work / "sql-after.json", db.database_counters())
+        write_json(work / "metrics-after.json", run.metric_snapshot(app))
+    finally:
+        db.docker("unpause", container)
+        fault.update(resumed_at=run.iso(), after_ping=redis_ping(db), after_id=server_id(db))
+        write_json(work / "fault.json", fault)
+    print("正式段结束，核对主库、原券、位点和恢复探针", flush=True)
+    save_replies(work, replies)
+    write_json(work / "samples.json", samples)
+    write_json(work / "window.json", window)
+    write_json(work / "after-db.json", db.snapshot())
+    write_json(work / "stock-after.json", balances(db, activity))
+    uncertain = []
+    for r in replies:
+        if r["sent"] and (r["status"] is None or (r.get("body") or {}).get("code") == "OUTCOME_UNKNOWN"):
+            if r["kind"] == "redeem":
+                receipt = call(app, run.REDEEM_PATH + "?requestNo=" + r["request_no"], "merchant")
+            else:
+                receipt = call(app, "/api/claims/" + r["request_id"], r["user"])
+            uncertain.append(dict(original=r, readback=receipt))
+    write_json(work / "uncertain.json", uncertain)
+    lag, detail = d1.broker_lag(db, *run.round_route("d3"))
+    (work / "consumer-progress.txt").write_text(detail)
+    write_json(work / "drain.json", dict(mysql=run.drained(db, [activity], 60), mq=lag,
+               redis=[s for s in redis(db, "HKEYS", "voucherx:active-claims:" + fault["after_id"]) if s]))
+    time.sleep(3.1)
+    probe = recovery_probe(app, activity, app.options.workload.claim_users)
+    write_json(work / "recovery.json", probe)
+    write_json(work / "final-db.json", db.snapshot())
+    write_json(work / "stock-final.json", balances(db, activity))
+
+
+def execute(out):
+    from d3_review import review
+    jar = out.parent / "d3.jar"
+    if out.exists() or jar.exists():
+        raise ValueError("D3 需要独占的新输出目录")
+    manifest = build(jar)
+    args = settings(out, jar)
+    out.mkdir(parents=True, exist_ok=False)
+    write_json(out / "build.json", manifest)
+    trial = args.rounds["d3"]
+    write_json(out / "settings.json", dict(duration=SECONDS, post=POST, get=GET, redeem=REDEEM,
+               app=trial.options.effective_app, instrumentation="ClaimEntryReads.acquire unconditionally permits"))
+    run.require_cpu_mask(run.bind_driver(args.cpu), args.cpu.driver, "driver")
+    with run.Services(out, args.redis, args.cpu) as db:
+        cpus = db.observe_cpus()
+        for name, mask in cpus.items():
+            for value in mask.values():
+                run.require_cpu_mask(run.parse_cpu_list(value, name), args.cpu.service, name)
+        write_json(out / "cpu.json", dict(driver=sorted(os.sched_getaffinity(0)), services=cpus,
+                                          collector=sorted(args.cpu.collector)))
+        with patch.object(run, "Application", Application), patch.object(run, "sample_admission", sample):
+            run.run_round(db, trial, measure=measure)
+    result = review(out)
+    write_json(out / "result.json", result)
+    return 0 if result["valid"] and result["correct"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(execute(Path(sys.argv[1]).resolve()))

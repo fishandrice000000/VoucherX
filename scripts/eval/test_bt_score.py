@@ -1,0 +1,551 @@
+"""少量合成回执检验离线评分边界；不发送实验流量。"""
+
+import json
+import gzip
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from bt_plan import arrivals, trial_config
+from bt_score import NS, MS, Round, distribution
+from bt_score_batches import fallback, lock_window, overlap, read_broker, wire_window, mock_receipts
+from bt_score_compare import compare
+from test_bethere import fixture
+
+
+def write(path, data):
+    if path.suffix == ".jsonl":
+        path.write_text("".join(json.dumps(r) + "\n" for r in data))
+    else:
+        path.write_text(json.dumps(data))
+
+
+class RawFixture:
+    """只准备一个已出票原号；克隆到每个反例的临时目录。"""
+
+    def __init__(self, path):
+        self.path = path
+        (path / "snapshot").mkdir()
+        (path / "client").mkdir()
+        self.trial = trial_config("bt-003", 1, "smoke")
+        (row,) = arrivals(self.trial)
+        self.rid = rid = row["requestId"]
+        self.row = row
+        platform, channel = fixture()
+        for req in platform["requests"]:
+            req.update(request_id=rid, account_id=row["accountId"], completed_at=2)
+        platform["orders"][0].update(purchase_request_id=rid, account_id=row["accountId"])
+        platform["tickets"][0]["account_id"] = row["accountId"]
+        write(path / "snapshot/platform.json", platform)
+        write(path / "snapshot/channel.json", channel)
+        write(path / "snapshot/clocks.json", {k: dict(lowMs=-1, highMs=1) for k in ("platform", "channel")})
+        write(path / "clock.jsonl", [dict(ns=j * NS, monoNs=j * NS) for j in (0, 2)])
+        write(path / "client/run.json", dict(epochNs=NS, stopNs=2 * NS))
+        write(path / "client/plan.jsonl", [row])
+        write(path / "trial.json", self.trial)
+        from bt_score_environment import expected_settings
+
+        write(
+            path / "deployment-phases.json",
+            dict(
+                deployStart=0,
+                deployEnd=0,
+                restEnd=0,
+                driverEnd=11 * NS,
+                cleanupStart=11 * NS,
+                cleanupEnd=12 * NS,
+            ),
+        )
+        write(path / "execution-errors.json", [])
+        write(
+            path / "runtime.json",
+            dict(
+                masks={
+                    **{
+                        k: "4-7"
+                        for k in ("platform", "mysql", "redis", "rocketmq-broker", "rocketmq-namesrv")
+                    },
+                    "mock-channel": "20-21",
+                    "channel-mysql": "22-23",
+                    "proxy": "10-11",
+                    "collector-process": "10-11",
+                    "collector": "10-11",
+                    "driver": "8-9",
+                },
+                revision="synthetic",
+                artifacts={"platform": "1", "mock": "2"},
+                otelRatio=0.05,
+                actualOtel={
+                    "OTEL_TRACES_SAMPLER": "parentbased_traceidratio",
+                    "OTEL_TRACES_SAMPLER_ARG": "0.05",
+                    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:14318",
+                },
+                jvmActual="InitialHeapSize=268435456 MaxHeapSize=805306368 ActiveProcessorCount=4",
+                queues=[dict(readQueueNums=8, writeQueueNums=8)],
+            ),
+        )
+        write(
+            path / "snapshot/deployment.json",
+            dict(
+                revision="synthetic",
+                settings={
+                    "platform": {"settings": expected_settings(self.trial)},
+                    "channel": {
+                        "settings": {
+                            "spring.datasource.hikari.maximum-pool-size": 16,
+                            "spring.datasource.hikari.minimum-idle": 2,
+                        }
+                    },
+                },
+            ),
+        )
+        write(path / "app-samples.jsonl", [dict(ns=NS, meters=[])])
+        write(path / "bucket-waits.jsonl", [dict(ns=NS, waits=[])])
+        write(
+            path / "final-queues.json",
+            dict(
+                queues=[dict(queue=n, localConsumedOffset=0) for n in range(8)],
+                brokerQueues=[dict(queue=n, maxOffset=0) for n in range(8)],
+            ),
+        )
+        oid = 13
+        order = dict(
+            id=oid,
+            userId=row["accountId"],
+            purchaseRequestId=rid,
+            sessionId=5,
+            sourceBucketNo=0,
+            priceCents=18000,
+            ticketId=47,
+        )
+        read = dict(row, actionId="lookup", action="poll-1", plannedNs=10 * NS)
+        write(path / "client/actions.jsonl", [read])
+        self.calls = [
+            dict(
+                row,
+                sentNs=NS,
+                returnedNs=NS + 5 * MS,
+                status=202,
+                path="/api/sessions/5/purchase-requests",
+                method="POST",
+                body=dict(requestId=rid, sessionId=5, status="PENDING"),
+            ),
+            dict(
+                read,
+                sentNs=10 * NS,
+                returnedNs=10 * NS + MS,
+                status=200,
+                path="/api/purchase-requests/" + rid,
+                method="GET",
+                body=dict(requestId=rid, order=order),
+            ),
+        ]
+        write(path / "client/http.jsonl", self.calls)
+        events = [dict(event="http_received", actionId=r["actionId"], atNs=r["sentNs"]) for r in self.calls]
+        events += [
+            dict(event="accepted", requestId=rid, atNs=NS),
+            dict(event="lock_tx_start", requestId=rid, txn=123, atNs=2 * NS - 100),
+            dict(
+                event="lock_committed",
+                requestId=rid,
+                orderId=13,
+                bucket=0,
+                txn=123,
+                startNs=123,
+                monoNs=223,
+                atNs=2 * NS,
+            ),
+        ]
+        (path / "otel").mkdir()
+        for name in ("before.prom", "after.prom"):
+            (path / "otel" / name).write_text("otelcol_process_uptime_seconds_total 1.0\n")
+        with gzip.open(path / "otel/traces.jsonl.gz", "wb") as spans:
+            spans.write(b"")
+        (path / "platform.log").write_text(
+            "INFO io.opentelemetry.javaagent.tooling.VersionLogger - opentelemetry-javaagent - version: 2.28.1\n"
+            + "".join("INFO BETHERE_EVAL " + json.dumps(e) + "\n" for e in events)
+        )
+
+
+class ScoreTest(unittest.TestCase):
+    def test_successful_original_and_exact_quantile(self):
+        self.assertEqual(distribution(range(1, 101), 98), dict(n=100, p50=50, p99=99, max=100, over=2))
+        self.assertIsNone(distribution([])["p99"])
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            f = RawFixture(p)
+            report = Round(p).build()
+            self.assertEqual([], report["measurement"]["issues"])
+            self.assertEqual([], report["business"]["issues"])
+            self.assertEqual(47, report["originals"][f.rid]["ticketId"])
+            self.assertEqual(1, report["business"]["ledger"]["bucketBalances"][0]["issued"])
+            self.assertEqual("not-applicable", report["performance"]["verdict"])
+
+    def test_synthetic_defects_return_ids_and_preserve_failed_report(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            f = RawFixture(p)
+            platform = json.loads((p / "snapshot/platform.json").read_text())
+            channel = json.loads((p / "snapshot/channel.json").read_text())
+            platform["attempts"][0]["attempt_id"] = "WRONG"
+            platform["tickets"].append(dict(platform["tickets"][0], id=99))
+            platform["buckets"][0]["remaining_quantity"] = 1
+            platform["refunds"].append(
+                dict(
+                    order_id=13,
+                    payment_id="P",
+                    transaction_id="C",
+                    refund_id="F",
+                    amount_cents=18000,
+                    refunded_at=11,
+                )
+            )
+            platform["requests"].append(
+                dict(platform["requests"][0], request_id="STUCK", status="PENDING", completed_at=None)
+            )
+            write(p / "snapshot/platform.json", platform)
+            write(p / "snapshot/channel.json", channel)
+            write(p / "client/http.jsonl", f.calls[1:])
+            report = Round(p).build()
+            causes = {r["issue"] for r in report["business"]["issues"]}
+            self.assertTrue(
+                {
+                    "paid-attempt-mismatch",
+                    "duplicate-ticket-for-order",
+                    "source-bucket-balance",
+                    "platform-refund-without-channel-refund",
+                    "undrained-request",
+                }
+                <= causes
+            )
+            self.assertIn({"issue": "undrained-request", "ids": ["STUCK"]}, report["business"]["issues"])
+            self.assertEqual("omitted-action", report["measurement"]["issues"][0]["issue"])
+            self.assertFalse(report["measurement"]["pass"])
+
+    def test_missing_wire_hit_is_distinct_from_ledger_success(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            RawFixture(p)
+            s = Round(p)
+            s.trial["fault"] = dict(kind="mock-pay", start=0, duration=1)
+            write(p / "wire-window.json", dict(kind="mock-pay", startNs=NS, endNs=2 * NS))
+            events = [
+                dict(event="window-open", kind="mock-pay", ns=NS),
+                dict(event="wire", kind="mock-pay", blocked=False, id="P", ns=NS + 1),
+                dict(event="window-close", kind="mock-pay", ns=2 * NS),
+            ]
+            write(p / "proxy.jsonl", events)
+            wire_window(s)
+            self.assertIn({"issue": "fault-not-hit", "ids": ["mock-pay"]}, s.invalid)
+            self.assertEqual([], s.incorrect)
+            events[1]["blocked"] = True
+            write(p / "proxy.jsonl", events)
+            src = Round(p)
+            src.trial["fault"] = s.trial["fault"]
+            wire_window(src)
+            self.assertEqual([], src.invalid)
+            events.insert(2, dict(event="wire", kind="mock-pay", blocked=False, id="LEAK", ns=NS + 2))
+            events[-1]["ns"] = NS + 3
+            write(p / "proxy.jsonl", events)
+            wire_window(src)
+            self.assertTrue(
+                {"fault-window-wrong-second", "unblocked-target-wire"} <= {i["issue"] for i in src.invalid}
+            )
+
+    def test_dispatch_group_uses_warmup_origin_and_ignores_unsent_timestamp(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            f = RawFixture(p)
+            s = Round(p)
+            r = dict(f.row, phase="warmup", offsetUs=-100, actionId="W")
+            s.plan = [r]
+            s.actions = []
+            s.run["warmupEpochNs"] = 500 * NS
+            planned = 500 * NS - 100000
+            s.calls = [
+                dict(r, plannedNs=planned, sentNs=planned + 1, returnedNs=planned + 5, status=200, path="")
+            ]
+            s.received["W"] = 1
+            self.assertLess(s.traffic()["warmup/purchase"]["lagMs"]["p99"], 0.001)
+            s.calls[0]["sentNs"] = None
+            self.assertEqual(0, s.traffic()["warmup/purchase"]["sent"])
+
+    def test_jumped_clock_suppresses_cross_clock_samples(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            RawFixture(p)
+            write(p / "clock.jsonl", [dict(ns=NS, monoNs=NS), dict(ns=2 * NS, monoNs=2 * NS + 11 * MS)])
+            s = Round(p)
+            self.assertFalse(s.clock_ok)
+            self.assertIsNone(lock_window(s, s.stages(), NS, 2 * NS))
+            self.assertEqual(0, s.build()["metrics"]["latencyMs"]["paidToFirstVisible"]["n"])
+
+    def test_optional_absence_does_not_hide_incomplete_broker_history_or_partial_overlap(self):
+        starts = [dict(monoNs=i, actionId=i) for i in range(8)]
+        ends = [dict(monoNs=i + 10, actionId=i) for i in range(8)]
+        ev = dict(x_start=starts, x_end=ends)
+        self.assertTrue(overlap(ev, "x", set(range(8))))
+        ends[0]["monoNs"] = 7
+        self.assertFalse(overlap(ev, "x", set(range(8))))
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            RawFixture(p)
+            write(p / "broker-queues.json", [dict(q=n, begin=0, end=int(n == 0), read=0) for n in range(8)])
+            write(p / "broker.jsonl", [])
+            s = Round(p)
+            read_broker(s)
+            self.assertEqual("broker-offset-gap", s.invalid[-1]["issue"])
+
+    def test_fallback_denominator_and_cross_window_cohort(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            f = RawFixture(p)
+            s = Round(p)
+            s.trial["arm"] = "enabled"
+            pc = dict(
+                action="pending-get",
+                requestId=f.rid,
+                expectedOrderId=13,
+                expectedTicketId=None,
+                expectedPaymentDeadline="D",
+                expectedSessionId=5,
+                accountId=1,
+            )
+            plans = [dict(pc, actionId=i) for i in range(3)]
+            response = dict(
+                requestId=f.rid,
+                status="SUCCEEDED",
+                progress="AWAITING_PAYMENT",
+                sessionId=5,
+                order=dict(
+                    id=13,
+                    userId=1,
+                    purchaseRequestId=f.rid,
+                    sessionId=5,
+                    status="AWAITING_PAYMENT",
+                    paymentDeadline="D",
+                ),
+            )
+            s.frozen = plans
+            s.formal = [
+                dict(plans[0], sentNs=0, returnedNs=100 * MS, status=200, body=response),
+                dict(plans[1], sentNs=NS, returnedNs=5 * NS, status=0, body={}),
+            ]
+            s.purchases = []
+            fallback(s)
+            m = s.extra["fallback"]["pending-get"]
+            self.assertEqual(
+                (3, 2, 1, 0.5, 100),
+                (m["planned"], m["sent"], m["correct"], m["correctRate"], m["correctMs"]["p99"]),
+            )
+            response["progress"] = "ISSUED"
+            fallback(s)
+            self.assertEqual(0, s.extra["fallback"]["pending-get"]["correct"])
+            rows = s.stages()
+            inside = lock_window(s, rows, NS, 2 * NS)
+            later = lock_window(s, rows, 2 * NS, 3 * NS)
+            self.assertEqual(
+                (0, 1, [f.rid]),
+                (inside["commitCount"], inside["acceptedStarts"], inside["startsDecidedLater"]),
+            )
+            self.assertEqual(
+                (1, 0, [f.rid]),
+                (later["commitCount"], later["acceptedStarts"], later["earlierStartsCommittedInWindow"]),
+            )
+
+    def test_directed_success_receipt_cannot_replace_missing_identity_proof(self):
+        from bt_score_directed import directed
+
+        with TemporaryDirectory() as d:
+            path = Path(d)
+            RawFixture(path)
+            s = Round(path)
+            stages = s.stages()
+            for batch, case in (
+                ("bt-001", "last-device"),
+                ("bt-001", "dual-accepted"),
+                ("bt-001", "checkin-race"),
+                ("bt-001", "issue-replay"),
+                ("bt-005", "last-return"),
+            ):
+                with self.subTest(case=case):
+                    s.trial = trial_config(batch, 1, "directed", case)
+                    s.batch = batch
+                    s.incorrect.clear()
+                    s.case = {"case": case, "passed": True, "samples": [{}], "issues": []}
+                    directed(s, stages)
+                    self.assertTrue(s.incorrect)
+                    self.assertTrue(any(not proof["pass"] for proof in s.extra["directedEvidence"]))
+
+    def test_fallback_correlates_gate_and_budget_to_real_rows(self):
+        from bt_score_fallback import checkins, sql_per_original, recovery_purchase
+
+        with TemporaryDirectory() as directory:
+            p = Path(directory)
+            f = RawFixture(p)
+            s = Round(p)
+            s.trial["arm"] = "enabled"
+            write(p / "client/fixtures.json", dict(sessionId=2, gateSessionId=5))
+            gate = dict(
+                action="gate",
+                actionId="G",
+                checkInNo="C",
+                requestId="G-ORIG",
+                accountId=f.row["accountId"],
+                expectedSessionId=5,
+                expectedTicketId=47,
+                expectedOrderId=13,
+                status=200,
+                body={"requestNo": "C", "ticketId": 47},
+                sentNs=NS,
+                returnedNs=NS + MS,
+            )
+            s.formal = [gate]
+            s.receipts["C"] = {"ticket_id": 47}
+            self.assertEqual(1, checkins(s, {"G": gate})["correct"])
+            gate["body"]["requestNo"] = "ANOTHER"
+            self.assertEqual(0, checkins(s, {"G": gate})["correct"])
+            self.assertIn("outage-gate-unconfirmed", [i["issue"] for i in s.incorrect])
+            c = f.calls[0]
+            s.formal = [c]
+            s.event["lookup_rejected"].append({"branch": "post", "requestId": f.rid, "bypass": False})
+            s.event["entry_sql"].append(
+                {"actionId": c["actionId"], "requestId": f.rid, "statement": "purchase_request"}
+            )
+            sql_per_original(s)
+            recovery_purchase(s)
+            self.assertTrue(
+                {"post-outage-new-purchase-count", "fallback-permit-sql-mismatch"}
+                <= {i["issue"] for i in s.invalid}
+            )
+
+    def test_otel_zero_samples_requires_actual_agent_sampler_and_collector(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            RawFixture(p)
+            self.assertEqual(Round(p).build()["metrics"]["otel"]["status"], "enabled-zero-samples")
+            rt = json.loads((p / "runtime.json").read_text())
+            rt["actualOtel"] = {}
+            write(p / "runtime.json", rt)
+            (p / "platform.log").write_text("")
+            (p / "otel/after.prom").write_text(
+                "otelcol_process_uptime_seconds_total 1.0\notelcol_receiver_accepted_spans_total 1\n"
+            )
+            report = Round(p).build()
+            issues = {i["issue"] for i in report["measurement"]["issues"]}
+            self.assertTrue(
+                {"actual-otel-sampler", "otel-agent-initialization-or-export", "otel-span-count-mismatch"}
+                <= issues
+            )
+            self.assertEqual(report["metrics"]["otel"]["status"], "unverified")
+
+    def test_clock_and_resource_samples_cover_the_observed_window(self):
+        from bt_score_sampling import coverage
+
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            RawFixture(p)
+            write(p / "clock.jsonl", [dict(ns=i, monoNs=i) for i in (0, 250 * MS)])
+            self.assertFalse(Round(p).clock_ok)
+        check = lambda r: "waits" in r
+        rows = [dict(ns=i * NS, waits=[]) for i in range(6)]
+        self.assertTrue(coverage(rows, NS, 5 * NS, NS, check)["covered"])
+        result = coverage(rows[:2] + [dict(ns=2 * NS, error="lost")] + rows[4:], NS, 5 * NS, NS, check)
+        self.assertFalse(result["covered"])
+        self.assertEqual(result["errors"][0]["error"], "lost")
+        self.assertEqual(len(result["unobservedIntervals"]), 1)
+
+    def test_payment_120s_and_natural_deadline_are_distinct(self):
+        from bt_score_payment import final_drain
+
+        with TemporaryDirectory() as directory:
+            p = Path(directory)
+            f = RawFixture(p)
+            s = Round(p)
+            s.trial["fault"] = {"kind": "mock-pay"}
+            stages = s.stages()
+            r = stages[f.rid]
+            t = 5 * NS
+            r.update(deadlineNs=200 * NS, issuedNs=130 * NS)
+            before = dict(
+                dbReadNs=t + 120 * NS,
+                requestId=f.rid,
+                orderId=r["orderId"],
+                paymentId=r["paymentId"],
+                paymentDeadlineNs=r["deadlineNs"],
+                status="PAYMENT_VERIFYING",
+            )
+            final = dict(
+                before,
+                dbReadNs=t + 129 * NS,
+                status=r["orderStatus"],
+                ticketId=r["ticketId"],
+                issuedNs=r["issuedNs"],
+            )
+            write(p / "proxy.jsonl", [dict(event="window-close", ns=t, kind="mock-pay")])
+            write(
+                p / "client/payment-recovery-window.json",
+                dict(
+                    scheduledNs=t + 120 * NS,
+                    queryStartedNs=t + 120 * NS,
+                    queryFinishedNs=t + 121 * NS,
+                    originals=[before],
+                ),
+            )
+            after = dict(
+                startedNs=t + 122 * NS,
+                finishedNs=t + 130 * NS,
+                originals=[final],
+                overdueOriginals=[],
+                latestDeadlineGraceNs=r["deadlineNs"] + 60 * NS,
+            )
+            write(p / "client/payment-final-drain.json", after)
+            final_drain(s, stages)
+            self.assertEqual([f.rid], s.extra["paymentRecoveryWindows"]["awaitingDecisionAt120s"])
+            self.assertEqual([], s.invalid + s.incorrect)
+            after["originals"][0]["issuedNs"] = r["deadlineNs"] + 61 * NS
+            write(p / "client/payment-final-drain.json", after)
+            final_drain(s, stages)
+            self.assertIn("payment-drain-overdue-roster", {i["issue"] for i in s.invalid})
+            self.assertIn("payment-undecided-by-own-deadline-plus-grace", {i["issue"] for i in s.incorrect})
+
+    def test_absent_runtime_in_smoke_is_identified(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            RawFixture(p)
+            (p / "runtime.json").unlink()
+            report = Round(p).build()
+            self.assertFalse(report["measurement"]["pass"])
+            self.assertIn({"issue": "missing-file", "ids": ["runtime.json"]}, report["measurement"]["issues"])
+
+    def test_mock_receipt_uses_service_clock_before_ledger(self):
+        with TemporaryDirectory() as d:
+            p = Path(d) / "services.log"
+            p.write_text(
+                "mock-channel-1 | 1970-01-01T08:00:02.123+08:00 INFO [x] com.bethere.mock.ChannelHttp : operation=pay payment=P attempt=A\n"
+            )
+            self.assertEqual(list(mock_receipts(p)), [dict(paymentId="P", attemptId="A", atNs=2123000000)])
+
+    def test_comparison_excludes_invalid_round_and_duplicate_rerun(self):
+        def make(i, calls):
+            return dict(
+                trial=trial_config("bt-007", i),
+                inputHash="X",
+                measurement={"pass": True},
+                business={"pass": True},
+                performance={"verdict": "pass"},
+                metrics={"wire": {"blockedCalls": calls}},
+            )
+
+        enabled, bypass = make(1, 3), make(2, 9)
+        pair = compare([enabled, bypass])["groups"][0]
+        self.assertAlmostEqual(100 * (9 - 3) / 9, pair["comparisons"][0]["metrics"]["wireReductionPercent"])
+        bypass["measurement"]["pass"] = False
+        pair = compare([enabled, bypass])["groups"][0]
+        self.assertEqual("invalid-measurement", pair["status"])
+        self.assertNotIn("wireReductionPercent", pair["comparisons"][0]["metrics"])
+        self.assertEqual("incomplete-or-ambiguous", compare([enabled, bypass, bypass])["groups"][0]["status"])
+
+
+if __name__ == "__main__":
+    unittest.main()

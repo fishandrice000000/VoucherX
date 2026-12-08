@@ -12,11 +12,11 @@ import time
 
 # 每张表单独导出；渠道清单不使用来自平台的 P 或 O 过滤。
 PLATFORM = {
-    "sessions": ("ticket_session", "id total_quantity bucket_count organizer_id price_cents admission_start admission_end"),
+    "sessions": ("ticket_session", "id total_quantity bucket_count organizer_id price_cents admission_start admission_end defaulted_buckets"),
     "buckets": ("inventory_bucket", "session_id bucket_no remaining_quantity"),
-    "requests": ("purchase_request", "request_id session_id account_id status arrived_at accepted_at completed_at winning_request_id failure_reason"),
-    "orders": ("ticket_order", "id session_id account_id purchase_request_id source_bucket_no price_cents payment_deadline locked_at status returned_at ticket_id"),
-    "payments": ("ticket_payment", "payment_id order_id amount_cents deadline transaction_id received_cents paid_at confirmed_at confirmation_source confirmation_notice_id"),
+    "requests": ("purchase_request", "request_id session_id account_id status arrived_at accepted_at completed_at winning_request_id failure_reason next_retry_at reservation_version"),
+    "orders": ("ticket_order", "id session_id account_id purchase_request_id source_bucket_no price_cents payment_deadline locked_at status returned_at ticket_id next_retry_at return_sync_due payment_window_seconds"),
+    "payments": ("ticket_payment", "payment_id order_id amount_cents deadline transaction_id received_cents paid_at confirmed_at confirmation_source confirmation_notice_id next_verify_at possibly_sent"),
     "attempts": ("ticket_payment_attempt", "payment_id attempt_id status created_at"),
     "notices": ("ticket_payment_notice", "notice_id payment_id status received_at"),
     "refunds": ("ticket_refund", "order_id payment_id transaction_id amount_cents refund_id refunded_at"),
@@ -58,6 +58,27 @@ def last_settings(lines, fault_sink=None, fault_since=None):
     return last
 
 
+def sample_db_clock(run):
+    """复用已建立的只读连接，取最窄请求往返界，保留全部原样本。"""
+    samples = []
+    with subprocess.Popen(run, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            for _ in range(6):
+                before = time.time_ns()
+                proc.stdin.write("SELECT UNIX_TIMESTAMP(NOW(6));\n")
+                proc.stdin.flush()
+                db_ns = int(Decimal(proc.stdout.readline().strip()) * 1_000_000_000)
+                after = time.time_ns()
+                samples.append({"sentNs": before, "dbNs": db_ns, "returnedNs": after,
+                                "lowMs": (db_ns-after)/1e6, "highMs": (db_ns-before)/1e6})
+        finally:
+            proc.stdin.close()
+        if proc.wait() != 0:
+            raise RuntimeError("数据库校钟会话退出异常")
+    best = min(samples, key=lambda r: r["returnedNs"] - r["sentNs"])
+    return {"lowMs": best["lowMs"], "highMs": best["highMs"], "samples": samples}
+
+
 def capture(args):
     dest = args.output
     dest.mkdir(parents=True, exist_ok=False)
@@ -66,13 +87,8 @@ def capture(args):
     migrations = {}
     for role, service, tables in (("platform", "mysql", PLATFORM), ("channel", args.channel_service, CHANNEL)):
         run = cmd + ["exec", "-T", service, "sh", "-ec",
-                     'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --batch --raw --skip-column-names --default-character-set=utf8mb4 -u "$MYSQL_USER" "$MYSQL_DATABASE"']
-        before = time.time_ns()
-        # 单独测量时钟，避免把扫描全库的时长算入时钟估计。
-        stamp = subprocess.check_output(run, input="SELECT UNIX_TIMESTAMP(NOW(6));", text=True)
-        after = time.time_ns()
-        db = float(stamp.strip()) * 1000
-        clocks[role] = {"lowMs": db - after / 1e6, "highMs": db - before / 1e6}
+                     'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --unbuffered --batch --raw --skip-column-names --default-character-set=utf8mb4 -u "$MYSQL_USER" "$MYSQL_DATABASE"']
+        clocks[role] = sample_db_clock(run)
         sql = ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY;"]
         sql.extend(query(table, cols, key) for key, (table, cols) in tables.items())
         sql.append("SELECT 'migration', JSON_OBJECT('version', version, 'script', script, 'success', success) "
@@ -225,6 +241,9 @@ def verify(platform, channel, permitted_refunds=()):
             fail("invalid-bucket", sid, num)
         bucket_rows[sid][num] = b["remaining_quantity"]
     ticket_count = Counter(t["session_id"] for t in platform["tickets"])
+    issued_by_bucket = Counter((o["session_id"], o["source_bucket_no"]) for o in orders.values() if o["id"] in tickets)
+    bucket_balances = []
+    session_balances = []
     for sid, s in sessions.items():
         n, quantity = s["bucket_count"], s["total_quantity"]
         buckets = bucket_rows[sid]
@@ -232,8 +251,13 @@ def verify(platform, channel, permitted_refunds=()):
             fail("bucket-coverage", sid)
         for num, amount in buckets.items():
             original = quantity // n + (num < quantity % n)
+            issued = issued_by_bucket[sid, num]
+            bucket_balances.append({"sessionId": sid, "bucket": num, "initial": original, "available": amount,
+                                    "heldWithoutTicket": locked[sid, num] - issued, "issued": issued})
             if amount < 0 or original != amount + locked[sid, num]:
                 fail("source-bucket-balance", sid, num)
+        session_balances.append({"sessionId": sid, "initial": quantity, "available": sum(buckets.values()),
+                                 "heldWithoutTicket": held[sid], "issued": ticket_count[sid]})
         if quantity != sum(buckets.values()) + held[sid] + ticket_count[sid]:
             fail("session-balance", sid)
     expected_refunds = set(permitted_refunds)
@@ -305,7 +329,7 @@ def verify(platform, channel, permitted_refunds=()):
             fail("checkin-before-issuance", r["ticket_id"], r["request_no"])
     for missing in expected_refunds - {r["order_id"] for r in paid if r["status"] == "REFUNDED"}:
         fail("expected-refund-missing", missing)
-    return {"issues": problems, "sessions": len(sessions), "accepted": sum(r["accepted_at"] is not None for r in requests.values()),
+    return {"issues": problems, "bucketBalances": bucket_balances, "sessionBalances": session_balances, "sessions": len(sessions), "accepted": sum(r["accepted_at"] is not None for r in requests.values()),
             "ordersLocked": len(orders), "channelPayments": len(paid), "channelPaidCents": sum(r["received_cents"] for r in paid if r["received_cents"] is not None),
             "platformConfirmed": sum(p["confirmed_at"] is not None for p in payments.values()),
             "platformConfirmedCents": sum(p["received_cents"] or 0 for p in payments.values() if p["confirmed_at"] is not None),

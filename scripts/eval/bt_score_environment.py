@@ -1,0 +1,189 @@
+"""从部署、计时与指标回执验证试次环境，分开保存请求值和实际值。"""
+
+from bt_score import delta_ms, in_window
+
+
+def expected_settings(trial):
+    expected = {
+        "spring.datasource.hikari.maximum-pool-size": 40,
+        "spring.datasource.hikari.minimum-idle": 32,
+        "bethere.check-in.datasource.hikari.maximum-pool-size": 4,
+        "bethere.check-in.datasource.hikari.minimum-idle": 0,
+        "bethere.admission.fixed-rate": 210,
+        "bethere.admission.initial-rate": 200,
+        "bethere.admission.minimum-rate": 10,
+        "bethere.admission.maximum-rate": 300,
+        "bethere.admission.increase-step": 20,
+        "bethere.admission.decrease-factor": 0.7,
+        "bethere.admission.resume-rate": 50,
+        "bethere.admission.warning-limit": 90,
+        "bethere.admission.resume-limit": 60,
+        "bethere.admission.sample-delay": "PT0.5S",
+        "bethere.admission.sample-validity": "PT5S",
+        "bethere.admission.growth-samples": 2,
+        "bethere.admission.resume-samples": 2,
+        "bethere.reservation.first-check-delay": "PT15S",
+        "bethere.reservation.scan-delay": "PT1S",
+        "bethere.reservation.batch-size": 32,
+        "bethere.reservation.per-version-limit": 8,
+        "bethere.order.payment-window": "PT10M",
+        "bethere.inventory.default-bucket-count": 128,
+        "bethere.inventory.max-bucket-attempts": 16,
+        "bethere.background.concurrency": 18,
+        "bethere.admission.protection-limit": 500,
+        "bethere.admission.token-capacity": 100,
+        "bethere.lookup.get-concurrency": 8,
+        "bethere.lookup.get-per-second": 200,
+        "bethere.lookup.post-concurrency": 8,
+        "bethere.lookup.post-per-second": 200,
+        "bethere.lookup.verification-concurrency": 2,
+        "bethere.lookup.verification-per-second": 32,
+        "bethere.payment.reconcile.concurrency": 4,
+        "bethere.payment.reconcile.burst-capacity": 20,
+        "bethere.payment.reconcile.rate-per-second": 20,
+        "bethere.mq.send-timeout": "PT1S",
+        "bethere.redis.command-timeout": "PT1S",
+        "bethere.payment.http.call-timeout": "PT1S",
+    }
+    for kind in ("lock-order", "payment-notice", "issue-ticket"):
+        for tag, v in (
+            ("batch-size", 64),
+            ("first-check-delay", "PT5S"),
+            ("retry-interval", "PT10S"),
+            ("scan-delay", "PT0.5S"),
+        ):
+            expected[f"bethere.recovery.{kind}.{tag}"] = v
+    for dep in ("redis-reserve", "mq-send", "new-payment"):
+        for tag, v in (
+            ("enabled", True),
+            ("window", "PT10S"),
+            ("minimum-calls", 8),
+            ("failure-percent", 50),
+            ("cooldown", "PT3S"),
+            ("half-open-probes", 2),
+        ):
+            expected[f"bethere.breaker.{dep}.{tag}"] = v
+    expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
+    return expected
+
+
+def params(s, deployment):
+    settings = deployment.get("settings", {})
+    platform = settings.get("platform", {}).get("settings", {})
+    channel = settings.get("channel", {}).get("settings", {})
+    for k, v in expected_settings(s.trial).items():
+        want = str(v).lower()
+        if k.endswith("delay") and want.endswith("s") and not want.startswith("pt"):
+            want = "pt" + want
+        if str(platform.get(k)).lower() != want:
+            s.problem("actual-platform-setting", k, v, platform.get(k))
+    for k, v in (
+        ("spring.datasource.hikari.maximum-pool-size", 16),
+        ("spring.datasource.hikari.minimum-idle", 2),
+    ):
+        if channel.get(k) != v:
+            s.problem("actual-mock-setting", k, v, channel.get(k))
+
+
+def environment(s):
+    deploy = s.file("snapshot/deployment.json", {})
+    runtime = s.file("runtime.json", {})
+    lifecycle = s.file("deployment-phases.json", {})
+    masks = {
+        "platform": "4-7",
+        "mysql": "4-7",
+        "redis": "4-7",
+        "rocketmq-broker": "4-7",
+        "rocketmq-namesrv": "4-7",
+        "mock-channel": "20-21",
+        "channel-mysql": "22-23",
+        "proxy": "10-11",
+        "collector-process": "10-11",
+        "driver": "8,12,14,16,18" if s.batch == "bt-010" else "8-9",
+    }
+    actual = runtime.get("masks", {})
+    for role, expected in masks.items():
+        if actual.get(role) != expected:
+            s.problem("actual-cpu-mask", role, expected, actual.get(role))
+    queues = runtime.get("queues", [])
+    if len(queues) != 1 or (queues[0].get("readQueueNums"), queues[0].get("writeQueueNums")) != (8, 8):
+        s.problem("actual-mq-queues")
+    jvm = runtime.get("jvmActual", "")
+    for flag in ("InitialHeapSize=268435456", "MaxHeapSize=805306368", "ActiveProcessorCount=4"):
+        if flag not in jvm:
+            s.problem("actual-jvm", flag)
+    from bt_score_otel import tracing
+
+    tracing(s, runtime)
+    if (
+        not runtime.get("revision")
+        or not runtime.get("artifacts")
+        or deploy.get("revision") != runtime.get("revision")
+    ):
+        s.problem("deployment-revision")
+    params(s, deploy)
+    s.extra["environment"] = {
+        "masks": actual,
+        "revision": runtime.get("revision"),
+        "artifacts": runtime.get("artifacts"),
+        "otelRatio": runtime.get("otelRatio"),
+        "jvm": jvm,
+        "queues": queues,
+    }
+    run = s.run
+    durations = {
+        "deploy": delta_ms(lifecycle.get("deployEnd"), lifecycle.get("deployStart")),
+        "restAfterDeploy": delta_ms(lifecycle.get("restEnd"), lifecycle.get("deployEnd")),
+        "prepare": delta_ms(run.get("preparedNs"), run.get("prepStartNs")),
+        "warmup": delta_ms(run.get("warmupEndNs"), run.get("warmupStartNs")),
+        "formalInput": s.trial["load"]["formalSeconds"] * 1000,
+        "valleyInput": s.trial["load"]["valleySeconds"] * 1000,
+        "drainAndPostChecks": delta_ms(lifecycle.get("driverEnd"), s.stop),
+        "cleanup": delta_ms(lifecycle.get("cleanupEnd"), lifecycle.get("cleanupStart")),
+    }
+    s.extra["phaseDurationsMs"] = durations
+    if s.trial["kind"] in ("formal", "rerun", "prerun") and (durations["restAfterDeploy"] or 0) < 60000:
+        s.problem("rest-after-deployment-too-short")
+    # 采集失败的行保留；采集稀疏时不能以零作无竞争的证据。
+    gauges = []
+    names = {"bethere.admission.pending", "bethere.admission.rate", "bethere.purchase.pending.oldest.seconds"}
+    for row in s.rows("app-samples.jsonl"):
+        if in_window(row["ns"], s.begin, s.end) and "error" not in row:
+            gauges.append(
+                {"ns": row["ns"], **{m["name"]: m["value"] for m in row["meters"] if m["name"] in names}}
+            )
+    waits = [
+        {"ns": r["ns"], "waits": len(r["waits"]), "connections": r.get("connections")}
+        for r in s.rows("bucket-waits.jsonl")
+        if in_window(r["ns"], s.begin, s.end) and "waits" in r
+    ]
+    s.extra["windowSamples"] = {"admission": gauges, "bucketLocks": waits}
+    if s.trial["kind"] in ("formal", "rerun", "prerun") and (not gauges or not waits):
+        s.problem("missing-formal-resource-samples")
+    if s.trial["kind"] in ("formal", "rerun", "prerun"):
+        from bt_score_sampling import audit
+
+        audit(s)
+    final = s.file("final-queues.json", {})
+    s.extra["endQueues"] = final.get("brokerQueues", [])
+    local = {r["queue"]: r for r in final.get("queues", [])}
+    if len(s.extra["endQueues"]) != 8 or len(local) != 8:
+        s.problem("missing-final-queue-progress")
+    else:
+        for r in s.extra["endQueues"]:
+            q = local.get(r["queue"], {})
+            if (
+                q.get("cached")
+                or q.get("callbacks")
+                or (r["maxOffset"] and q.get("localConsumedOffset") != r["maxOffset"])
+            ):
+                s.problem(
+                    "undrained-broker-queue",
+                    r["queue"],
+                    r["maxOffset"],
+                    q.get("localConsumedOffset"),
+                    business=True,
+                )
+    errors = s.file("execution-errors.json", [])
+    if errors:
+        s.problem("execution-errors", errors)

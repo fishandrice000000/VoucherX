@@ -49,3 +49,23 @@ scripts/remote-test/start-job.sh b1-cooldown bash -euc '
 019-3 完成后，应用默认采用每批最多 64 笔、轮后等待 500 毫秒，首次检查为 5 秒、补发后再次检查为 10 秒。该配对在 MQ 熔断冷却 1 秒下测量，应用的默认冷却为 3 秒。[应用配置](../../src/main/resources/application.properties) · [默认配置打包验证](raw/019-3/pair-01-supplement-diagnostic-01/task.log)
 
 沿用 019-2 的 F1 请求计划与故障窗口，两场的 MQ 冷却均为 1 秒。基线每批最多 32 笔、轮后等 1 秒，候选每批最多 64 笔、轮后等 500 毫秒。用上述持锁入口执行 `batch --suite retry`，归档至 `raw/019-3`。配对结果衡量两个参数共同调整后的变化。按解除时仍待发的原号核对补发批数、批间等待、最后一笔发券时间，以及恢复头 30 秒新用户拿券和核销表现。
+
+## 019-4 D2 Redis 新预占熔断
+
+两对分别按启用→旁路、旁路→启用执行。每场同一热门活动 10 万张、128 桶、换桶预算 16，发券并发 18、普通池 32/40、核销池 0/4，后台补发每 500ms 扫描、每批 64 笔。两场固定令牌 210/s 并保留积压硬保护。预热 90 秒，抢券 50/s、100/s 各 45 秒。正式段 120 秒，抢券 175/s，正式段第 30–60 秒注入超时。预热与正式段均有核销 10/s。
+
+| 文件 | 用途 |
+| --- | --- |
+| [d2.py](d2.py) · [d2_build.py](d2_build.py) | 构建同一实验 JAR，按指定顺序持锁运行，保存逐笔计划、回执与主库快照 |
+| [D2ReserveProbe.java](D2ReserveProbe.java) · [d2_sink.py](d2_sink.py) | 仅把故障窗的真实 `reserve` 命令发往独立超时代理。代理记录命令并保持连接，Java 等到原始命令超时 |
+| [d2_review.py](d2_review.py) · [test_d2.py](test_d2.py) | 关联源端许可、实际到达代理的命令、HTTP 回执与 MySQL，校验发券、库存、核销及恢复 |
+
+旁路仅提高新预占实例的开闸样本数，其他 Redis 命令走原客户端。超时代理的命令全部留在代理，真实 Redis 仅接收健康流量。在 WSL 按远程测试入口持锁运行：
+
+```sh
+scripts/remote-test/start-job.sh d2-pair scripts/remote-test/with-clock-sync-paused.sh bash -ec '
+    python3 -B eval/019-dependency-breaker/d2.py pair "$VOUCHERX_RESULT_DIR/report" "$HOME/voucherx-runner/state/d2/build-v1/d2.jar" --first enabled
+'
+```
+
+先用 `d2.py build <制品目录>` 构建实验 JAR，`d2.py smoke <回执目录> <JAR>` 验证真实超时与恢复，第二对把正式入口的 `--first` 改为 `bypass`。按 019-4 回收，使用 `d2.py review <回收的 report 目录>` 离线复算。

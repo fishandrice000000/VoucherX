@@ -4,6 +4,8 @@ import argparse
 import base64
 import json
 import subprocess
+import socket
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -249,12 +251,46 @@ def parse_wake_at(raw):
         raise argparse.ArgumentTypeError("expected a minute in China Standard Time, e.g. 2026-12-09T07:00+08:00") from error
 
 
+def wait_hibernate(wake_at, receipt):
+    """从已持久化的 Windows 任务回执开始，等待约定时刻后 SSH 端口连续离线。"""
+    job = json.loads(receipt.read_text())["hibernate"]
+    prefix = "BeThere-" + datetime.fromisoformat(wake_at).strftime("%Y%m%d-%H%M") + "-Hibernate-"
+    if job["name"] not in (prefix + "before", prefix + "after") or not job["next"]:
+        raise ValueError("回执与本轮休眠任务或执行时刻不符")
+    due = datetime.fromisoformat(job["next"]).timestamp()
+    if due - time.time() > 120:
+        raise ValueError("休眠回执超出本次操作的等待范围")
+    connection = subprocess.check_output(["ssh", "-G", WINDOWS_HOST], text=True)
+    options = dict(row.split(" ", 1) for row in connection.splitlines() if " " in row)
+    target = socket.getaddrinfo(options["hostname"], int(options["port"]), type=socket.SOCK_STREAM)[0][4][:2]
+    time.sleep(max(0, due - time.time()) + 3)
+    missed = 0
+    end = time.monotonic() + 90
+    while time.monotonic() < end:
+        try:
+            with socket.create_connection(target, timeout=3):
+                missed = 0
+        except OSError:
+            missed += 1
+        if missed == 2:
+            return dict(task=job["name"], due=job["next"], observedAt=datetime.now().astimezone().isoformat(),
+                        observation="Windows SSH port unreachable after hibernate trigger")
+        time.sleep(3)
+    raise RuntimeError("休眠触发后 Windows SSH 端口仍然可达，请核对任务结果和电源事件")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "isolate", "wake", "guard", "release", "guard-probe", "hibernate-before", "hibernate-after"))
+    parser.add_argument("command", choices=("status", "isolate", "wake", "guard", "release", "guard-probe", "hibernate-before", "hibernate-after", "wait-hibernate"))
     parser.add_argument("--wake-at", required=True, type=parse_wake_at, help="本轮中国标准时间，精确到分钟并带 +08:00")
     parser.add_argument("--preview", action="store_true", help="在 Windows 构造并检查计划休眠动作")
+    parser.add_argument("--receipt", type=Path, help="已保存的本轮休眠任务回执")
     args = parser.parse_args()
+    if args.command == "wait-hibernate":
+        if not args.receipt or args.preview:
+            parser.error("wait-hibernate requires --receipt")
+        print(json.dumps(wait_hibernate(args.wake_at, args.receipt), ensure_ascii=False, indent=2))
+        return
     if args.preview and not args.command.startswith("hibernate-"):
         parser.error("--preview requires hibernate-before or hibernate-after")
     script = f"$at = [DateTimeOffset]::Parse('{args.wake_at}')\n" + PREAMBLE

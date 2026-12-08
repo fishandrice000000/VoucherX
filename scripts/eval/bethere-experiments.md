@@ -139,6 +139,7 @@ scripts/remote-test/launch-bt-campaign.sh "$STATE" "$WAKE" "$START"
 
 ```bash
 test -s "$STATE/all-collected.json" && python3 -B scripts/remote-test/bt_windows.py hibernate-after --wake-at "$WAKE" > "$STATE/hibernate-after.json"
+python3 -B scripts/remote-test/bt_windows.py wait-hibernate --wake-at "$WAKE" --receipt "$STATE/hibernate-after.json" > "$STATE/hibernate-offline.json" &&
 python3 -B scripts/eval/bt_statistics.py --campaign "$STATE/campaign.json" --json "${STATE}-stats/statistics.json" --markdown "${STATE}-stats/statistics.md"
 ```
 
@@ -168,5 +169,7 @@ WSL 全套作业 `bt-facility-verification-20261208T215002Z-T0QsfJ` 退出 0，�
 | bt-010 | 按原号验证两类 GET 分母、成功子集 P99、验票及恢复核账。离线校准夹具检查各 CPU 进程及四路收件。 | 四路同时送达、整库失联期间的实际许可与查回分位数 |
 
 两条早期冒烟保存在 `bt-facility-dual-20261208T213022Z-dXPZqS` 和 `bt-facility-notice-20261208T213238Z-56KCJC`。第一条在准入状态尚未恢复时收到 BUSY，第二条遇到时钟跳变且主动查单先于通知补投。后续修订增加独立准入就绪见证、WSL 校时保护和针对原支付号的隔离，成功复验各用新任务目录。早期 Redis 健康冒烟 `bt-experiment-20261208T212753Z-gS232z` 有完整双库账实，其旧版运行回执缺少进程级 OTel 设置，最新评分标为计量缺证。
+
+最终干净检出 `cc22dc4` 上，对同一协调标识连续调用两次 ensure，WSL 仅建立 `btm-03dad2f1f50a-000-a1-20261208T220103Z-DDtUDQ`。该单笔健康冒烟的计量和业务均通过。连续两次回收核对相同的 50 个文件，归档目录唯一。
 
 bt-007、bt-008 额外安排五次旧单付款和五次旧单 GET，两侧使用同一到达计划。bt-010 将每进程 64 槽分为新 POST 52 槽，两类 GET 和验票各 4 槽。四路各自轮转 CPU，校准、正式两臂使用同一分配。以上为在公共参数预算内选取的调度方式。

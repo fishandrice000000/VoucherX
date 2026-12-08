@@ -25,7 +25,7 @@
 | [016](016-redemption-capacity/README.md) | 核销与发券资源隔离 | [016-1](016-redemption-capacity/016-1.md) 固定 40/4 池上限，10/s 参照档计量有效，因延迟和分窗发券未过线停止升档。[016-4](016-redemption-capacity/016-4.md) 中 10/s 复测和 60/s 均通过，60/s 档正式段维持 209.32 发券 TPS 和 59.99 核销 TPS。[016-6](016-redemption-capacity/016-6.md) 在 120/s 测到核销专池排队及借用超时，停档。[016-7](016-redemption-capacity/016-7.md) 补测 110/s，发券为 207.82 TPS，核销 P99 和一窗完成量未过线。[016-8](016-redemption-capacity/016-8.md) 补测 100/s，发券 206.71 TPS，核销 99.98 TPS，仅核销 P99 未达标。 |
 | [017](017-idempotency/README.md) | 极端时序下的幂等与恢复 | [017-1](017-idempotency/017-1.md) 完成一对正式场，故障组 600/600 个目标号按原号恢复，零业务违规，客户端恢复 P99 为 312.15 ms。[017-2](017-idempotency/017-2.md) 完成旧语义 A2 正式场，600/600 个无人重试原号自动归还，到期至归还 P99 1.173 秒，末张转领和核销通过。[017-3](017-idempotency/017-3.md) 记录新版 A2 定向验收。[017-4](017-idempotency/017-4.md) 新版 A2 正式场 600/600 个无人重试原号补受理发券，到期至结清 P99 1.214 秒，末张归属及独立领券和核销通过。 |
 | [018](018-claim-entry-protection/README.md) | 抢券入口主库读保护 | 热活动前置 SQL 计数、布隆误判、重建参数与分页、Redis 故障查回、暂停接续的组件证据 |
-| [019](019-dependency-breaker/README.md) | MQ 熔断、后台补发和入口 AIMD | 019-1 固定负载三对，六号随机负载五组三档；正式回执按场归档 |
+| [019](019-dependency-breaker/README.md) | MQ 熔断、后台补发和入口 AIMD | [019-1](019-dependency-breaker/019-1.md) 的 21 场均有效。八对实际故障发送减少 64.71%，旧积压清空慢 5.30–7.64 秒。10,378 笔仅靠补发入队后全部发券。故障窗等券 P99 均超线。 |
 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 

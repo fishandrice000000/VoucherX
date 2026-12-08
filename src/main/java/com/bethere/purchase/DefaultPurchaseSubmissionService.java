@@ -28,6 +28,10 @@ import com.bethere.reservation.RedisReservationStore;
 /** 依次编排主库查回、Redis 预占或核实、主库登记和提交后的首投。 */
 @Service
 final class DefaultPurchaseSubmissionService implements PurchaseSubmissionService {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 记录请求提交过程中的名额和归属差异。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultPurchaseSubmissionService.class);
     /** 读取已提交的同号申请。 */
@@ -88,6 +92,10 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
      */
     @Override
     public PurchaseSubmissionResult submit(SubmitPurchaseCommand command) {
+        if (experiment != null) {
+            return experiment.submission(command.requestId(), () -> com.bethere.common.PoolLeaseProbe.withRequest(
+                    command.requestId(), () -> submitObserved(command, true)));
+        }
         return com.bethere.common.PoolLeaseProbe.withRequest(command.requestId(), () -> submitObserved(command, true));
     }
 
@@ -98,6 +106,24 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
      * @return 已知受理结果或下一次原号核实所需的状态
      */
     private PurchaseSubmissionResult submitObserved(SubmitPurchaseCommand command, boolean retry) {
+        if (experiment != null && experiment.frontReads) {
+            var existing = recorded(command);
+            if (existing != null) {
+                return existing;
+            }
+            try {
+                var entry = experiment.read(command.requestId(), "session",
+                        () -> reads.point(command.sessionId())).orElse(null);
+                if (entry == null) {
+                    return command.verifyExistingReservation() ? PurchaseSubmissionResult.Problem.OUTCOME_UNKNOWN
+                            : PurchaseSubmissionResult.Problem.SESSION_NOT_FOUND;
+                }
+                return submitRouted(command,
+                        new Route(entry.reservationVersion(), entry.redisServerId(), entry.entryState()), retry);
+            } catch (DataAccessException failure) {
+                return PurchaseSubmissionResult.Problem.UNAVAILABLE;
+            }
+        }
         PurchaseEntryIndex.Probe probe;
         try {
             probe = index.lookup(command.sessionId(), command.requestId());
@@ -109,6 +135,10 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
         } catch (ResultUnavailableException failure) {
             return fallback(command);
         }
+        if (experiment != null) {
+            experiment.event("entry_index", "requestId", command.requestId(), "maybe", probe.maybe(), "hot",
+                    probe.route() != null);
+        }
         if (probe.maybe()) {
             PurchaseSubmissionResult existing = recorded(command);
             if (existing != null) {
@@ -118,7 +148,9 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
         Route route = probe.route();
         if (route == null) {
             try {
-                PurchaseEntry entry = reads.cold(command.sessionId()).orElse(null);
+                PurchaseEntry entry = (experiment == null ? reads.cold(command.sessionId())
+                        : experiment.read(command.requestId(), "session", () -> reads.cold(command.sessionId())))
+                        .orElse(null);
                 if (entry == null) {
                     return command.verifyExistingReservation() ? PurchaseSubmissionResult.Problem.OUTCOME_UNKNOWN
                             : PurchaseSubmissionResult.Problem.SESSION_NOT_FOUND;
@@ -139,7 +171,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
      * @return 原有详情、冲突或可重试故障
      */
     private PurchaseSubmissionResult fallback(SubmitPurchaseCommand command) {
-        try (var permit = reads.acquire(false)) {
+        try (var permit = reads.acquire(false, command.requestId())) {
             if (permit == null) {
                 return PurchaseSubmissionResult.Problem.UNAVAILABLE;
             }
@@ -158,6 +190,16 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
      * @return 已有答复或故障，可信查无时为空
      */
     private PurchaseSubmissionResult recorded(SubmitPurchaseCommand command) {
+        return experiment == null ? recordedResult(command)
+                : experiment.read(command.requestId(), "request", () -> recordedResult(command));
+    }
+
+    /**
+     * 执行主库查回并核实原号归属。
+     * @param command 提交时的账号、场次与待查原号
+     * @return 已记录的原申请、冲突或查无时的空值
+     */
+    private PurchaseSubmissionResult recordedResult(SubmitPurchaseCommand command) {
         try {
             Optional<PurchaseDetails> existing = queries.findForSubmission(command.userId(), command.sessionId(),
                     command.requestId());
@@ -194,8 +236,14 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
         if (route.state() != SessionEntryState.OPEN) {
             return PurchaseSubmissionResult.Problem.ENTRY_NOT_READY;
         }
-        boolean allowed = admission.latestSnapshot()
-                .filter(snapshot -> !snapshot.paused() && clock.instant().isBefore(snapshot.validUntil())).isPresent();
+        var snapshot = admission.latestSnapshot();
+        boolean allowed = snapshot.filter(value -> !value.paused() && clock.instant().isBefore(value.validUntil()))
+                .isPresent();
+        if (experiment != null && !allowed) {
+            experiment.event("admission_paused", "requestId", command.requestId(), "reason",
+                    snapshot.filter(value -> clock.instant().isBefore(value.validUntil())).isEmpty() ? "stale"
+                            : "backlog");
+        }
         return switch (reservations.reserveOrReuse(command, version, redisServerId, allowed)) {
             case PurchaseReservationResult.Held held -> {
                 PurchaseEvent event = held.newlyReserved() ? PurchaseEvent.NEW_RESERVATION : PurchaseEvent.REPLAY;
@@ -222,8 +270,10 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
      */
     private PurchaseSubmissionResult knownOwner(SubmitPurchaseCommand command, java.util.UUID original,
             boolean locked) {
-        PurchaseSubmissionResult known = recorded(
-                new SubmitPurchaseCommand(command.userId(), command.sessionId(), original, command.arrivedAt(), false));
+        var owner = new SubmitPurchaseCommand(command.userId(), command.sessionId(), original, command.arrivedAt(),
+                false);
+        PurchaseSubmissionResult known = experiment == null ? recordedResult(owner)
+                : experiment.read(command.requestId(), "account", () -> recordedResult(owner));
         if (known instanceof PurchaseSubmissionResult.Recorded record && record.purchase().order() != null) {
             return known;
         }
@@ -288,6 +338,9 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
         return switch (registration.accept(command, reservation, redisServerId)) {
             case PurchaseRegistrationService.Registered registered -> {
                 if (registered.firstAcceptance()) {
+                    if (experiment != null) {
+                        experiment.event("accepted", "requestId", command.requestId());
+                    }
                     producer.enqueueFirst(new OrderLockMessage(command.requestId()));
                 }
                 yield new PurchaseSubmissionResult.Recorded(registered.purchase());

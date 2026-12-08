@@ -7,6 +7,10 @@ import org.springframework.web.bind.annotation.*;
 /** Mock 专用的无签名回调，付款人的凭据不会赋予渠道身份。 */
 @RestController
 public class PaymentNotifications implements BusinessHandler {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 付款通知消费和补投所用的 MQ 标签。 */
     static final String KIND = "PAYMENT_NOTICE";
     /** 平台收悉事务。 */
@@ -30,6 +34,9 @@ public class PaymentNotifications implements BusinessHandler {
     @PostMapping("/api/payment-notifications")
     public ResponseEntity<Void> receive(@RequestBody ChannelProtocol.Notice n) {
         String id = notices.receive(n);
+        if (experiment != null) {
+            experiment.event("notice_committed", "noticeId", id, "orderId", n.statement().orderId());
+        }
         messages.first(KIND, id);
         return ResponseEntity.noContent().build();
     }
@@ -50,6 +57,9 @@ public class PaymentNotifications implements BusinessHandler {
     public boolean handle(String id) {
         Long paid = notices.consume(id);
         if (paid != null) {
+            if (experiment != null) {
+                experiment.event("payment_confirmed", "orderId", paid, "noticeId", id);
+            }
             messages.first("ISSUE_TICKET", paid.toString());
         }
         return true;

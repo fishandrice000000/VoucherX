@@ -32,6 +32,13 @@ import com.bethere.reservation.PurchaseReservation;
  */
 @Service
 final class MySqlOrderLockService implements OrderLockService {
+    /** 仅对登记原号协调真实事务的隔离夹具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.IdentityFixture identityFixture;
+
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
 
     /** 在读取主库未得到可信事实时关联原号诊断。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(MySqlOrderLockService.class);
@@ -108,6 +115,9 @@ final class MySqlOrderLockService implements OrderLockService {
      */
     @Override
     public OrderLockResult lockTicket(UUID purchaseRequestId) {
+        if (experiment != null) {
+            experiment.waitLock(purchaseRequestId);
+        }
         return com.bethere.common.PoolLeaseProbe.withRequest(purchaseRequestId, () -> lockObserved(purchaseRequestId));
     }
 
@@ -167,6 +177,9 @@ final class MySqlOrderLockService implements OrderLockService {
     private OrderLockResult lockFromStock(PurchaseReservation reservation, int bucketCount) {
         UUID requestId = reservation.requestId();
         int firstBucket = bucketPlan.firstBucket(reservation.userId(), bucketCount);
+        if (identityFixture != null) {
+            firstBucket = identityFixture.firstBucket(requestId, firstBucket);
+        }
         int remainingAttempts = properties.maxBucketAttempts();
         int firstAttempt = firstBucket;
         if (remainingAttempts == 1) {

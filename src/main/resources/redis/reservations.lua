@@ -538,6 +538,7 @@ if op == 'settle' then
     if redis.call('HINCRBY', meta, 'count', -1) == 0 then
         redis.call('SREM', directory, session .. ':' .. version)
     end
+    if ARGV[8] == 'receipt' then return 'EVAL_SETTLED:' .. nowMillis() end
     return 'SETTLED'
 end
 local arrived = ARGV[7]
@@ -558,6 +559,7 @@ if redis.call('HGET', meta, 'quota') == '0' then
     return 'NO_QUOTA_AVAILABLE'
 end
 if ARGV[8] ~= 'true' then
+    if ARGV[12] then return 'EVAL_OVERLOAD:admission' end
     return 'OVERLOADED'
 end
 local capacity, delay = tonumber(ARGV[9]), tonumber(ARGV[10])
@@ -566,12 +568,14 @@ if not valid then
     return 'UNTRUSTED'
 end
 if not rate then
+    if ARGV[12] then return 'EVAL_OVERLOAD:rate_missing' end
     return 'OVERLOADED'
 end
 local now = nowMillis()
 local effectiveNow
 credit, effectiveNow = refill(capacity, rate, credit, previous, now)
 if credit < 1000 then
+    if ARGV[12] then return 'EVAL_OVERLOAD:token' end
     return 'OVERLOADED'
 end
 if not typeIs(arrivals, 'hash') then return 'UNTRUSTED' end
@@ -579,7 +583,7 @@ if not typeIs(arrivals, 'hash') then return 'UNTRUSTED' end
 if readyFilter() then bloom(bitmap, request, true) end
 if redis.call('EXISTS', lease) == 1 and fullBitmap(staging) then bloom(staging, request, true) end
 redis.call('HSET', arrivals, request, arrived)
-redis.call('HINCRBY', meta, 'quota', -1)
+local balance = redis.call('HINCRBY', meta, 'quota', -1)
 redis.call('HSET', holders, user, request)
 redis.call('HSET', active, request, tuple)
 redis.call('HINCRBY', meta, 'count', 1)
@@ -588,4 +592,5 @@ redis.call('HSET', ledger, 'credit', credit - 1000, 'last', effectiveNow)
 redis.call('ZADD', due, now + delay, member)
 redis.call('HINCRBY', meta, 'hold-revision', 1)
 redis.call('SADD', directory, session .. ':' .. version)
+if ARGV[12] == 'receipt' then return 'EVAL_NEW:' .. now .. ':' .. (now + delay) .. ':' .. balance end
 return 'NEW:' .. version

@@ -45,6 +45,10 @@ import jakarta.annotation.PreDestroy;
 /** 在同一个 Redis 脚本内完成版本核对、预占和按原归属结清。 */
 @Component
 final class LuaReservationStore implements RedisReservationStore, RedisReservationVersionStore, RedisRateLimitStore {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 记录不能定位归属的残留 Redis 条目。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(LuaReservationStore.class);
     /** 待轮转的目录页。 */
@@ -60,6 +64,10 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     private final CircuitBreaker breaker;
     /** 不含客户端重放的 Redis 连接工厂。 */
     private final RedisClient client;
+    /** 实验给新预占单独指定的线端地址，其他 Redis 调用始终沿用原连接。 */
+    private RedisURI reserveEndpoint;
+    /** 仅 reserve 使用的连接，故障期间阻塞的响应不会排在其他 Redis 操作之前。 */
+    private volatile StatefulRedisConnection<String, String> reserveConnection;
     /** 已建立的连接，所有线程共享其同步命令视图。 */
     private volatile StatefulRedisConnection<String, String> connection;
     /** 令牌补充和巡检时间的配置。 */
@@ -106,6 +114,22 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     }
 
     /**
+     * 配置隔离试次的新预占专线。未注册实验探针时不会执行此装配。
+     * @param probe 显式启用的实验探针
+     * @param uri 代理地址，留空使用普通 Redis 连接
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureReserveEndpoint(com.bethere.eval.ExperimentProbe probe,
+            @org.springframework.beans.factory.annotation.Value("${bethere.eval.reserve-uri:}") String uri) {
+        if (!uri.isBlank()) {
+            reserveEndpoint = RedisURI.create(uri);
+            reserveEndpoint.setTimeout(properties.timeout());
+            probe.event("reserve_connection", "host", reserveEndpoint.getHost(), "port", reserveEndpoint.getPort(),
+                    "timeoutMs", properties.timeout().toMillis());
+        }
+    }
+
+    /**
      * 先申请许可再提交一次真实脚本，根据连接或消息阶段确定答复。
      * @param command 当前请求的可信身份和到达时间
      * @param version 主库授权的目标版本
@@ -121,6 +145,11 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
         }
         Optional<CircuitBreaker.Permit> acquired = breaker.tryAcquire();
         metrics.recordBreakerState(Operation.NEW_RESERVATION, breaker.state());
+        if (experiment != null) {
+            experiment.event(acquired.isEmpty() ? "breaker_rejected" : "breaker_permit", "dependency", "redis",
+                    "businessId", command.requestId(), "phase",
+                    acquired.map(CircuitBreaker.Permit::phaseAtAcquisition).orElse(breaker.state()));
+        }
         if (acquired.isEmpty()) {
             metrics.recordBreakerRejection(Operation.NEW_RESERVATION);
             return PurchaseReservationResult.Problem.BREAKER_OPEN;
@@ -129,18 +158,43 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
             long started = System.nanoTime();
             RedisCommands<String, String> commands;
             try {
-                commands = commands();
+                commands = reserveEndpoint == null ? commands() : reserveCommands();
             } catch (RedisException failure) {
                 report(permit, started, CallOutcome.CONNECTION_FAILED);
                 return PurchaseReservationResult.Problem.CONNECTION_FAILED;
             }
             try {
-                String result = execute(commands, "reserve", Long.toString(version.sessionId()),
+                boolean lose = experiment != null && experiment.targets("lose-reservation", command.requestId());
+                String[] args = { "reserve", Long.toString(version.sessionId()),
                         Long.toString(version.reservationVersion()), Long.toString(command.userId()),
                         command.requestId().toString(), redisServerId, timeKey(command.arrivedAt()),
                         Boolean.toString(allowNewReservation),
                         Integer.toString(properties.tokenCapacity()),
-                        Long.toString(properties.inspectionDelay().toMillis()), command.membership().name());
+                        Long.toString(properties.inspectionDelay().toMillis()), command.membership().name() };
+                if (experiment != null) {
+                    args = java.util.Arrays.copyOf(args, args.length + 1);
+                    args[args.length - 1] = lose ? "receipt" : "observe";
+                }
+                String result = execute(commands, args);
+                if (experiment != null && result.startsWith("EVAL_OVERLOAD:")) {
+                    experiment.event("reserve_overload", "requestId", command.requestId(),
+                            "reason", result.substring("EVAL_OVERLOAD:".length()));
+                    result = "OVERLOADED";
+                }
+                if (experiment != null && result.startsWith("NEW:")) {
+                    experiment.event("reserved", "requestId", command.requestId());
+                }
+                if (lose && result.startsWith("EVAL_NEW:")) {
+                    String[] receipt = result.split(":");
+                    experiment.event("reservation_reply_lost", "requestId", command.requestId(),
+                            "sessionId", command.sessionId(), "userId", command.userId(), "version",
+                            version.reservationVersion(),
+                            "redisMs", Long.parseLong(receipt[1]), "dueMs", Long.parseLong(receipt[2]),
+                            "quotaBefore", Long.parseLong(receipt[3]) + 1, "quotaAfter", Long.parseLong(receipt[3]),
+                            "arrivedAt", command.arrivedAt().toString());
+                    report(permit, started, CallOutcome.CONFIRMATION_UNKNOWN);
+                    return PurchaseReservationResult.Problem.OUTCOME_UNKNOWN;
+                }
                 report(permit, started, CallOutcome.RESPONDED);
                 return switch (result.split(":", 2)[0]) {
                     case "NEW" -> new PurchaseReservationResult.Held(new PurchaseReservation(command.sessionId(),
@@ -377,9 +431,21 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
      */
     @Override
     public boolean settleIfHeld(PurchaseReservation reservation, Settlement action) throws ResultUnavailableException {
-        return switch (call("settle", Long.toString(reservation.sessionId()),
-                Long.toString(reservation.reservationVersion()), Long.toString(reservation.userId()),
-                reservation.requestId().toString(), action.name(), timeKey(clock.instant()))) {
+        String[] args = { "settle", Long.toString(reservation.sessionId()),
+                Long.toString(reservation.reservationVersion()),
+                Long.toString(reservation.userId()), reservation.requestId().toString(), action.name(),
+                timeKey(clock.instant()) };
+        if (experiment != null && experiment.targets("lose-reservation", reservation.requestId())) {
+            args = java.util.Arrays.copyOf(args, args.length + 1);
+            args[args.length - 1] = "receipt";
+        }
+        String response = call(args);
+        if (response.startsWith("EVAL_SETTLED:") && experiment != null) {
+            experiment.event("reservation_settled", "requestId", reservation.requestId(), "redisMs",
+                    Long.parseLong(response.substring("EVAL_SETTLED:".length())), "action", action);
+            return true;
+        }
+        return switch (response) {
             case "SETTLED" -> true;
             case "ABSENT", "NOT_FOUND" -> false;
             default -> throw untrusted("settle");
@@ -654,6 +720,26 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
             return commands.evalsha(digest, ScriptOutputType.VALUE, new String[0], arguments);
         } catch (RedisNoScriptException missing) {
             return commands.eval(script, ScriptOutputType.VALUE, new String[0], arguments);
+        }
+    }
+
+    /**
+     * 连接本场预占专线；重用普通客户端的连接选项与超时。
+     * @return 专线同步命令视图
+     */
+    private RedisCommands<String, String> reserveCommands() {
+        var existing = reserveConnection;
+        if (existing != null && existing.isOpen()) {
+            return existing.sync();
+        }
+        synchronized (this) {
+            if (reserveConnection == null || !reserveConnection.isOpen()) {
+                if (reserveConnection != null) {
+                    reserveConnection.close();
+                }
+                reserveConnection = client.connect(io.lettuce.core.codec.StringCodec.UTF8, reserveEndpoint);
+            }
+            return reserveConnection.sync();
         }
     }
 

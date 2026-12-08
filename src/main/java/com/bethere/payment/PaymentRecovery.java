@@ -18,6 +18,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** 从平台已提交记录恢复通知补投、到期关单与有界主动查单。 */
 @Component
 public class PaymentRecovery {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 记录渠道通信失败的原号和阶段。 */
     private static final Logger LOG = LoggerFactory.getLogger(PaymentRecovery.class);
     /** 到期待办来源。 */
@@ -172,6 +176,9 @@ public class PaymentRecovery {
                 return o.transactionId() == null && receipt.timelyPayment();
             }));
             if (paid) {
+                if (experiment != null) {
+                    experiment.event("payment_confirmed", "orderId", original.orderId(), "source", "reconcile");
+                }
                 messages.first("ISSUE_TICKET", Long.toString(original.orderId()));
             }
         } catch (IOException ex) {

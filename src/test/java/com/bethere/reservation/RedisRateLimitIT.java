@@ -45,6 +45,51 @@ final class RedisRateLimitIT {
     }
 
     /**
+     * 在真实预占成功后丢回执；从另一条连接核实额度、原归属和到期索引，随后按原号结清。
+     * @throws Exception 隔离 Redis 容器或 Lua 调用失败
+     */
+    @Test
+    void losesOnlyRegisteredNewReceiptAndKeepsReservation() throws Exception {
+        String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
+        Clock clock = Clock.systemUTC();
+        var store = new LuaReservationStore(properties(endpoint, 10, 8), clock,
+                new PurchasePipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock));
+        var client = RedisClient.create(endpoint);
+        try (var connection = client.connect()) {
+            UUID target = UUID.randomUUID();
+            var probe = new com.bethere.eval.ExperimentProbe(null, false, false);
+            probe.register("lose-reservation", java.util.List.of(target));
+            org.springframework.test.util.ReflectionTestUtils.setField(store, "experiment", probe);
+            store.configureReserveEndpoint(probe, endpoint);
+            var version = new SessionVersion(23, 1);
+            Instant now = clock.instant();
+            String server = store.serverId();
+            var window = new TimeWindow(now.minusSeconds(2), now.plusSeconds(120));
+            assertThat(store.prepareIfAbsent(version, server, 2, window)).isTrue();
+            assertThat(store.enableIfReady(version, server, 2, window)).isTrue();
+            var command = new SubmitPurchaseCommand(9, 23, target, now, false);
+            assertThat(store.reserveOrReuse(command, version, server, true))
+                    .isEqualTo(PurchaseReservationResult.Problem.OUTCOME_UNKNOWN);
+            String base = "bethere:session:23:1";
+            var redis = connection.sync();
+            assertThat(redis.hget(base, "quota")).isEqualTo("1");
+            assertThat(redis.hget(base + ":holders", "9")).isEqualTo(target.toString());
+            assertThat(redis.zscore(base + ":due", "9:" + target)).isPositive();
+            var held = store.findExistingReservation(version, server, 9, target).orElseThrow();
+            assertThat(held.arrivedAt()).isEqualTo(now);
+            assertThat(store.settleIfHeld(held.reservation(), RedisReservationStore.Settlement.LOCKED)).isTrue();
+            assertThat(redis.hget(base + ":ordered", "9")).isEqualTo(target.toString());
+            assertThat(redis.hget(base, "quota")).isEqualTo("1");
+            var other = new SubmitPurchaseCommand(10, 23, UUID.randomUUID(), now, false);
+            assertThat(store.reserveOrReuse(other, version, server, true))
+                    .isInstanceOf(PurchaseReservationResult.Held.class);
+        } finally {
+            store.shutdown();
+            client.shutdown();
+        }
+    }
+
+    /**
      * 旧轮次及确认丢失后重试的同轮均只读状态，继续使用原余额和补充时刻。
      * @throws Exception 无法执行测试 Redis 客户端操作
      */

@@ -8,6 +8,10 @@ import org.springframework.stereotype.Component;
 /** 将主动支付查单、关单和未知退款查单的实例预算与原 P 的持久租约一起领取。 */
 @Component
 class PaymentLookupGate {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 原支付单保存正在执行的租约和下一次可呼叫时间。 */
     private final JdbcClient db;
     /** 三种查关操作共同占用的本实例速率与在途数。 */
@@ -45,7 +49,16 @@ class PaymentLookupGate {
      * @return 本次租约，本地限额、其他持有者或业务状态阻止领取时为空
      */
     Lease acquire(long orderId, boolean refund) {
-        if (!budget.acquire()) {
+        long grantNs = 0;
+        if (experiment != null) {
+            var grant = budget.measuredAcquire();
+            grantNs = grant.monoNs();
+            experiment.event("reconcile_budget", "orderId", orderId, "refund", refund,
+                    "grantNs", grant.monoNs(), "active", grant.active(), "reason", grant.reason());
+            if (!grant.granted()) {
+                return null;
+            }
+        } else if (!budget.acquire()) {
             return null;
         }
         boolean held = false;
@@ -59,6 +72,10 @@ class PaymentLookupGate {
                     UPDATE ticket_payment SET verify_lease=?,verify_lease_until=UNIX_TIMESTAMP(NOW(6))+?
                     WHERE order_id=? AND (verify_lease_until IS NULL OR verify_lease_until<=UNIX_TIMESTAMP(NOW(6)))
                     """ + due).params(token, leaseDuration, orderId).update() == 1;
+            if (experiment != null) {
+                experiment.event(held ? "reconcile_permit" : "reconcile_coalesced", "orderId", orderId,
+                        "lease", token, "refund", refund, "grantNs", grantNs);
+            }
             return held ? new Lease(orderId, token) : null;
         } finally {
             if (!held) {
@@ -80,6 +97,10 @@ class PaymentLookupGate {
                     """)
                     .params(sent, interval, sent, interval, lease.orderId(), lease.token()).update();
         } finally {
+            if (experiment != null) {
+                experiment.event("reconcile_returned", "orderId", lease.orderId(), "lease", lease.token(), "sent",
+                        sent);
+            }
             budget.release(sent);
         }
     }

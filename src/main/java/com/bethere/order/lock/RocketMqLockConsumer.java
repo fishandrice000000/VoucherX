@@ -32,6 +32,10 @@ import jakarta.annotation.PreDestroy;
 /** 将 RocketMQ 的并发交付送入已验收的锁票事务，以主库终态确认消费。 */
 @Component
 final class RocketMqLockConsumer implements OrderLockConsumer {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 按消息标签选择支付与出票的持久化处理器。 */
     private final Map<String, BusinessHandler> handlers;
     /** 消费、未完成结清及死信诊断。 */
@@ -171,6 +175,11 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
      */
     private ConsumeConcurrentlyStatus observe(MessageExt delivery) {
         var result = onDelivery(delivery);
+        if (experiment != null && result == ConsumeConcurrentlyStatus.CONSUME_SUCCESS) {
+            experiment.event("message_applied", "kind", delivery.getTags(),
+                    "businessId", new String(delivery.getBody(), StandardCharsets.UTF_8),
+                    "msgId", delivery.getMsgId(), "delivery", delivery.getUserProperty("BT_DELIVERY"));
+        }
         metrics.recordMessage(delivery.getTags(), "consume", result.name());
         return result;
     }
@@ -187,6 +196,14 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
         }
         try {
             String raw = new String(delivery.getBody(), StandardCharsets.UTF_8);
+            if (experiment != null) {
+                experiment.event("broker_store", "kind", delivery.getTags(), "businessId", raw,
+                        "brokerMs", delivery.getStoreTimestamp(), "msgId", delivery.getMsgId(),
+                        "delivery", delivery.getUserProperty("BT_DELIVERY"), "queueId", delivery.getQueueId(),
+                        "queueOffset", delivery.getQueueOffset(), "brokerHost", delivery.getStoreHost().toString(),
+                        "generation", delivery.getUserProperty("BT_GENERATION"), "reconsume",
+                        delivery.getReconsumeTimes());
+            }
             if (!"LOCK_ORDER".equals(delivery.getTags())) {
                 var handler = handlers.get(delivery.getTags());
                 if (handler == null || !slots.tryAcquire())

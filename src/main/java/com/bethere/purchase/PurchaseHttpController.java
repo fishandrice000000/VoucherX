@@ -24,6 +24,10 @@ import com.bethere.http.ApiProblemException;
 /** 将可信入口参数交给购票服务，将申请结果写成已约定的 HTTP 答复。 */
 @RestController
 final class PurchaseHttpController implements PurchaseController {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 负责原号查询与登记编排的提交服务。 */
     private final PurchaseSubmissionService submissions;
     /** 按本人从主库读取原申请。 */
@@ -115,13 +119,15 @@ final class PurchaseHttpController implements PurchaseController {
         } catch (TimeoutException rebuilding) {
             throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
         } catch (ResultUnavailableException unavailable) {
-            fallback = reads.acquire(true);
+            fallback = reads.acquire(true, requestId);
             if (fallback == null) {
                 throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);
             }
         }
         try (var permit = fallback) {
-            PurchaseDetails purchase = queries.findForUser(userId, requestId).orElseThrow(
+            var found = experiment == null || permit == null ? queries.findForUser(userId, requestId)
+                    : experiment.read(requestId, "fallback_get", () -> queries.findForUser(userId, requestId));
+            PurchaseDetails purchase = found.orElseThrow(
                     () -> new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.PURCHASE_NOT_FOUND));
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(purchase);
         } catch (ResultUnavailableException failure) {

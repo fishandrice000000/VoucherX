@@ -42,6 +42,13 @@ import com.bethere.reservation.PurchaseReservation;
 @Service
 @EnableConfigurationProperties(OrderPaymentWindow.class)
 final class MySqlOrderLockTransaction implements OrderLockTransaction {
+    /** 仅对登记原号协调真实事务的隔离夹具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.IdentityFixture identityFixture;
+
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
 
     /** 按申请号记录实际尝试和异常阶段。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(MySqlOrderLockTransaction.class);
@@ -110,7 +117,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
      */
     @Override
     public Optional<OrderLockResult> tryBucket(UUID purchaseRequestId, int bucketNo) {
-        return execute(purchaseRequestId, (reservation, tx) -> tryDebit(reservation, bucketNo, tx), true);
+        return execute(purchaseRequestId, (reservation, tx) -> tryDebit(reservation, bucketNo, tx), true, bucketNo);
     }
 
     /**
@@ -123,7 +130,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     public OrderLockResult finishIfSoldOut(UUID purchaseRequestId) {
         return execute(purchaseRequestId,
                 (reservation, tx) -> Optional.of(fail(reservation, PurchaseFailureReason.SOLD_OUT, null)),
-                true).orElseThrow();
+                true, -1).orElseThrow();
     }
 
     /**
@@ -131,19 +138,37 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
      *
      * @param requestId 当前锁票申请号
      * @param onEligible 申请仍待处理且通过资格判断时执行的操作
+     * @param bucketNo 成功建单所扣桶号，售罄裁决传负一
      * @param allowRecheck 本次发生状态或唯一键竞争时是否还可在新事务复查一次
      * @return 提交后才能返回的尝试结果
      */
     private Optional<OrderLockResult> execute(UUID requestId,
             BiFunction<PurchaseReservation, TransactionStatus, Optional<OrderLockResult>> onEligible,
-            boolean allowRecheck) {
+            boolean allowRecheck, int bucketNo) {
         AtomicBoolean readyToCommit = new AtomicBoolean();
+        var begin = experiment == null ? null : new long[1];
         try {
-            return writes.execute(status -> {
+            var committed = writes.execute(status -> {
+                if (begin != null) {
+                    begin[0] = System.nanoTime();
+                    experiment.event("lock_tx_start", "requestId", requestId, "txn", begin[0]);
+                }
                 Optional<OrderLockResult> result = decide(requestId, onEligible, status);
                 readyToCommit.set(result.orElse(null) instanceof Terminal terminal && terminal.firstCompletion());
                 return result;
             });
+            if (begin != null && readyToCommit.get()) {
+                if (committed.orElseThrow() instanceof Locked locked) {
+                    if (identityFixture != null) {
+                        identityFixture.committed(requestId);
+                    }
+                    experiment.event("lock_committed", "requestId", requestId, "txn", begin[0], "startNs", begin[0],
+                            "bucket", bucketNo, "orderId", locked.orderId());
+                } else {
+                    experiment.event("lock_failed", "requestId", requestId, "txn", begin[0], "startNs", begin[0]);
+                }
+            }
+            return committed;
         } catch (RuntimeException failure) {
             if (readyToCommit.get() && !(failure instanceof UnexpectedRollbackException)) {
                 LOGGER.atWarn().addKeyValue("purchase_request_id", requestId).setCause(failure)
@@ -156,7 +181,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
                 LOGGER.atDebug().addKeyValue("purchase_request_id", requestId).setCause(failure)
                         .log("锁票竞争已回滚，重新核实原号和原订单");
                 if (allowRecheck) {
-                    return execute(requestId, (ignored, tx) -> Optional.of(Retry.CONTENTION), false);
+                    return execute(requestId, (ignored, tx) -> Optional.of(Retry.CONTENTION), false, bucketNo);
                 }
                 return Optional.of(Retry.CONTENTION);
             }
@@ -223,8 +248,17 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     private Optional<OrderLockResult> tryDebit(PurchaseReservation reservation, int bucketNo, TransactionStatus tx) {
         // 申请锁在保存点之前取得。败方撤销本次扣桶与建单后，仍独占原申请直至裁决提交。
         Object beforeDebit = tx.createSavepoint();
-        if (buckets.decrementIfAvailable(reservation.sessionId(), bucketNo) == 0) {
+        long start = experiment == null ? 0 : System.nanoTime();
+        int changed = buckets.decrementIfAvailable(reservation.sessionId(), bucketNo);
+        if (experiment != null) {
+            experiment.event("bucket_update", "requestId", reservation.requestId(), "bucket", bucketNo,
+                    "sessionId", reservation.sessionId(), "affected", changed, "elapsedNs", System.nanoTime() - start);
+        }
+        if (changed == 0) {
             return Optional.empty();
+        }
+        if (identityFixture != null) {
+            identityFixture.debited(reservation.requestId(), bucketNo);
         }
         long orderId = identifiers.nextId(reservation);
         // 条件扣桶可能等到付款临界线之后。用新的主库语句裁决，未建单时回滚本次扣桶。

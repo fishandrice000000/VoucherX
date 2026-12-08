@@ -15,6 +15,10 @@ import io.micrometer.core.instrument.MeterRegistry;
 /** 消费已确认收款的订单，在同一主库事务裁决出票或停止出票并登记全额退款。 */
 @Service
 public class TicketIssuance implements BusinessHandler {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 普通池上的平台订单、资金及票据查询。 */
     private final JdbcTemplate jdbc;
     /** 一次锁单、出票或登记退款构成一个本地事务。 */
@@ -55,6 +59,9 @@ public class TicketIssuance implements BusinessHandler {
         long orderId = Long.parseLong(id);
         var result = Objects.requireNonNull(tx.execute(status -> decide(orderId)));
         if (result.elapsed() != null) {
+            if (experiment != null) {
+                experiment.event("ticket_issued", "orderId", orderId);
+            }
             meters.counter("bethere.ticket.issued").increment();
             meters.timer("bethere.ticket.after.confirmation").record(result.elapsed().movePointRight(9).longValue(),
                     java.util.concurrent.TimeUnit.NANOSECONDS);

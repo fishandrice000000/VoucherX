@@ -13,6 +13,10 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/api/orders/{orderId}")
 public class PaymentHttp implements AuthenticatedAudience {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 事务内的支付意图和到账裁决。 */
     private final PaymentLedger ledger;
     /** 调用独立 Mock。 */
@@ -62,6 +66,11 @@ public class PaymentHttp implements AuthenticatedAudience {
             return ResponseEntity.status(503).body(ready);
         }
         var permission = breaker.tryAcquire();
+        if (experiment != null) {
+            experiment.event(permission.isEmpty() ? "breaker_rejected" : "breaker_permit", "dependency", "payment",
+                    "businessId", ready.paymentId(), "orderId", orderId, "attemptId", a,
+                    "phase", permission.map(CircuitBreaker.Permit::phaseAtAcquisition).orElse(breaker.state()));
+        }
         if (permission.isEmpty()) {
             meters.counter("bethere.payment.calls", "outcome", "local_rejection").increment();
             return ResponseEntity.status(503).body(ready);

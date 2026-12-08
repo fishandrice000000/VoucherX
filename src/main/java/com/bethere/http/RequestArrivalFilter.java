@@ -23,6 +23,9 @@ import jakarta.servlet.http.HttpServletResponse;
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public final class RequestArrivalFilter extends OncePerRequestFilter {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
 
     /** 业务入口读取到达时刻的请求属性。 */
     public static final String ARRIVED_AT = "bethere.arrivedAt";
@@ -58,6 +61,31 @@ public final class RequestArrivalFilter extends OncePerRequestFilter {
         Instant arrived = clock.instant();
         request.setAttribute(ARRIVED_AT, arrived);
         response.setHeader("X-BeThere-Received-At", arrived.toString());
+        String actionId = request.getHeader("X-BeThere-Action-Id");
+        if (experiment != null && actionId != null && request.getRequestURI().startsWith("/api/")) {
+            experiment.arrived(actionId, "1".equals(request.getHeader("X-BeThere-Repeat")),
+                    request.getMethod(), request.getRequestURI());
+            try {
+                filterEntry(request, response, chain, arrived);
+            } finally {
+                experiment.finished(response.getStatus(), request.getMethod(), request.getRequestURI());
+            }
+        } else {
+            filterEntry(request, response, chain, arrived);
+        }
+    }
+
+    /**
+     * 在已有到达时刻上继续采样和实际业务处理。
+     * @param request 当前请求
+     * @param response 当前响应
+     * @param chain 后续处理链
+     * @param arrived 入口到达时刻
+     * @throws IOException 读写失败
+     * @throws ServletException 后续处理失败
+     */
+    private void filterEntry(HttpServletRequest request, HttpServletResponse response, FilterChain chain,
+            Instant arrived) throws IOException, ServletException {
         if (purchaseEntryDetails && "POST".equals(request.getMethod())
                 && request.getRequestURI().endsWith("/purchase-requests")) {
             PurchaseEntryProbe entry = PurchaseEntryProbe.sampled(arrived);

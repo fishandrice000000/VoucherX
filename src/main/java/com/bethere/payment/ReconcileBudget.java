@@ -41,6 +41,26 @@ final class ReconcileBudget {
         return true;
     }
 
+    /**
+     * 在领取速率和并发许可的同一临界区冻结时刻、在途数和本次拒绝原因。
+     * @return 本次领取实际观察值，未获许可时也保留当前并发数
+     */
+    synchronized Decision measuredAcquire() {
+        boolean granted = acquire();
+        String reason = granted ? "granted" : active >= settings.concurrency() ? "concurrency" : "token";
+        return new Decision(granted, last, active, reason);
+    }
+
+    /**
+     * 查关共享预算的一次真实裁决。
+     * @param granted 是否成功预留额度
+     * @param monoNs 执行令牌补充和裁决的单调时刻
+     * @param active 裁决后仍占用的在途名额
+     * @param reason 成功、并发耗尽或令牌耗尽
+     */
+    record Decision(boolean granted, long monoNs, int active, String reason) {
+    }
+
     /** 结束一笔调用，若实际未发出则退回令牌。
      * @param sent 是否已发出一次 HTTP
      */

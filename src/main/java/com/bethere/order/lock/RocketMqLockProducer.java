@@ -31,6 +31,10 @@ import jakarta.annotation.PreDestroy;
 /** 使用同一熔断器处理首次发送和到期补发，每次许可最多调用一次 Broker 发送。 */
 @Component
 final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 首投拒绝、发送答复及原号的诊断日志。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(RocketMqLockProducer.class);
     /** Broker 路由及等待限额。 */
@@ -102,7 +106,13 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         if (allowed.isEmpty())
             return false;
         try (var permit = allowed.get()) {
-            return postpone.getAsBoolean() && permit.send() == SendResult.CONFIRMED;
+            if (!postpone.getAsBoolean()) {
+                return false;
+            }
+            if (experiment != null) {
+                experiment.event("retry_scheduled", "kind", kind, "businessId", id);
+            }
+            return permit.send() == SendResult.CONFIRMED;
         }
     }
 
@@ -116,12 +126,18 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         if (!properties.enabled()) {
             return false;
         }
+        if (experiment != null && experiment.skipFirst(kind, id)) {
+            return false;
+        }
         try {
             first.execute(() -> acquire(kind, id, true).ifPresent(permit -> {
                 try (permit) {
                     permit.send();
                 }
             }));
+            if (experiment != null) {
+                experiment.event("first_queued", "kind", kind, "businessId", id);
+            }
             return true;
         } catch (RejectedExecutionException failure) {
             LOGGER.atWarn().addKeyValue("event", "lock_first_queue_full")
@@ -153,6 +169,12 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         }
         Optional<CircuitBreaker.Permit> permit = breaker.tryAcquire();
         metrics.recordBreakerState(Operation.MQ_SEND, breaker.state());
+        if (experiment != null) {
+            experiment.event(permit.isEmpty() ? "breaker_rejected" : "breaker_permit",
+                    "dependency", "mq", "businessId", id, "phase",
+                    permit.map(CircuitBreaker.Permit::phaseAtAcquisition).orElse(breaker.state()),
+                    "kind", kind, "delivery", firstAttempt ? "first" : "retry");
+        }
         if (permit.isEmpty()) {
             metrics.recordBreakerRejection(Operation.MQ_SEND);
             metrics.recordMessage(kind, firstAttempt ? "first" : "retry", "rejected");

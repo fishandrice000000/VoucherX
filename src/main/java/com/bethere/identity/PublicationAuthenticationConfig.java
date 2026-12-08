@@ -1,12 +1,12 @@
 package com.bethere.identity;
 
+import java.nio.file.Path;
 import java.util.List;
 
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.web.servlet.handler.MappedInterceptor;
 
 import com.bethere.identity.DevelopmentCredentials.Credential;
@@ -27,7 +27,7 @@ public class PublicationAuthenticationConfig {
     }
 
     /**
-     * 注册 MVC 拦截器，传入当前环境可用的凭据。拦截器按已匹配的 Controller 契约判断是否检查。
+     * 注册 MVC 拦截器。显式启用 test 配置和实验探针时，可附加本场文件中的观众和主办方身份。
      *
      * @param developmentCredentials 外部配置中预置的凭据和身份
      * @param environment 判断是否显式启用了 dev 或 test 的应用环境
@@ -40,6 +40,13 @@ public class PublicationAuthenticationConfig {
         List<Credential> available = List.of();
         if (environment.matchesProfiles("dev", "test")) {
             available = developmentCredentials.credentials();
+        }
+        if (environment.matchesProfiles("test")
+                && environment.getProperty("bethere.eval.probes", Boolean.class, false)) {
+            String file = environment.getProperty("bethere.eval.credentials-file");
+            if (file != null) {
+                available = EvaluationCredentials.load(available, Path.of(file));
+            }
         }
         return new MappedInterceptor(null,
                 new PublicationAuthentication(available, meters.timer("bethere.auth.token.lookup")));

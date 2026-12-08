@@ -17,6 +17,10 @@ import com.bethere.session.TicketSessionMapper.PurchaseEntry;
 /** 合并已经到达同一查询点的请求，并在 Redis 故障时限制单实例回查普通池的速率与并发。 */
 @Component
 final class PurchaseEntryReads {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 主库入口与基线点查。 */
     private final TicketSessionMapper sessions;
     /** 显式核实查无后的主库复核预算。 */
@@ -60,6 +64,15 @@ final class PurchaseEntryReads {
      */
     Optional<PurchaseEntry> cold(long session) {
         return batch(cold, session, false, () -> sessions.findPurchaseEntry(session));
+    }
+
+    /**
+     * 在前置点查对照组逐笔读取场次。
+     * @param session 本次提交的场次号
+     * @return 当前主库入口
+     */
+    Optional<PurchaseEntry> point(long session) {
+        return sessions.findPurchaseEntry(session);
     }
 
     /**
@@ -125,6 +138,44 @@ final class PurchaseEntryReads {
      */
     Permit acquire(boolean queryOnly) {
         return (queryOnly ? get : post).acquire();
+    }
+
+    /**
+     * 逐号记录 Redis 故障时的许可与归还，旁路组保留相同的实际主库查询。
+     * @param queryOnly 是否只读 GET
+     * @param id 真实购票原号
+     * @return 取得的并发许可，预算耗尽时为空
+     */
+    Permit acquire(boolean queryOnly, java.util.UUID id) {
+        if (experiment == null) {
+            return acquire(queryOnly);
+        }
+        var branch = queryOnly ? "get" : "post";
+        Object[] fields = { "requestId", id, "branch", branch, "bypass", experiment.fallbackBypass };
+        var budget = queryOnly ? get : post;
+        Permit permit;
+        if (experiment.fallbackBypass) {
+            permit = () -> {
+            };
+        } else {
+            // 在与实际授予相同的临界区读取失败原因，避免别的请求先释放槽位。
+            synchronized (budget) {
+                permit = budget.acquire();
+                if (permit == null) {
+                    experiment.event("lookup_rejected", "requestId", id, "branch", branch, "bypass", false,
+                            "reason", budget.running >= budget.parallel ? "concurrency" : "token");
+                    return null;
+                }
+            }
+        }
+        experiment.event("lookup_permit", fields);
+        return () -> {
+            try {
+                experiment.event("lookup_returned", fields);
+            } finally {
+                permit.close();
+            }
+        };
     }
 
     /**

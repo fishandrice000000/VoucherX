@@ -14,6 +14,10 @@ import tools.jackson.databind.ObjectMapper;
 /** 在平台本地事务结束后发出具有整次时限的渠道 HTTP 请求。 */
 @Component
 class ChannelClient {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 原号关联日志。 */
     private static final Logger LOG = LoggerFactory.getLogger(ChannelClient.class);
     /** 渠道地址和时限。 */
@@ -70,6 +74,10 @@ class ChannelClient {
         } else {
             req.POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
         }
+        String operation = suffix.length == 0 ? "lookup" : suffix[0];
+        if (experiment != null) {
+            experiment.event("channel_call_start", "paymentId", p, "operation", operation);
+        }
         try {
             var res = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
             if (res.statusCode() == 404 && body == null) {
@@ -84,6 +92,10 @@ class ChannelClient {
             throw new IOException("渠道通信被中断", ex);
         } catch (tools.jackson.core.JacksonException ex) {
             throw new IOException("渠道响应无法解析", ex);
+        } finally {
+            if (experiment != null) {
+                experiment.event("channel_call_end", "paymentId", p, "operation", operation);
+            }
         }
     }
 }

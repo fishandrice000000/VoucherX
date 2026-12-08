@@ -25,6 +25,9 @@ import com.bethere.checkin.CheckInResult.Succeeded;
 /** 以验票专用池中的一条已提交成功记录确认入场，在原事务结束后重读并发胜者。 */
 @Service
 final class MySqlCheckInService implements CheckInService {
+    /** 仅对登记原号协调真实事务的隔离夹具。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.IdentityFixture identityFixture;
 
     /** 记录验票结果、提交未知和数据库故障。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(MySqlCheckInService.class);
@@ -77,6 +80,9 @@ final class MySqlCheckInService implements CheckInService {
      */
     @Override
     public CheckInResult checkIn(CheckInCommand command) {
+        if (identityFixture != null) {
+            command = identityFixture.clock(command);
+        }
         long started = System.nanoTime();
         CheckInResult result = attempt(command);
         if (result instanceof Succeeded success) {
@@ -110,6 +116,9 @@ final class MySqlCheckInService implements CheckInService {
                     var checkin = new TicketCheckIn(command.ticketId(), command.organizerId(), command.requestNo(),
                             command.arrivedAt());
                     var success = new Succeeded(receipt(checkin), true);
+                    if (identityFixture != null) {
+                        identityFixture.beforeInsert(command);
+                    }
                     checkIns.insert(checkin);
                     if (checkIns.markCheckedIn(command.ticketId()) != 1) {
                         throw new IllegalStateException("电子票缺少可入场的原订单");

@@ -19,6 +19,10 @@ import com.bethere.observation.PurchasePipelineMetrics.OperationalEvent;
 /** 串行扫描已受理的到期申请，在确认推迟检查后才重发原号。 */
 @Component
 final class MySqlPendingPurchaseRetryJob implements PendingPurchaseRetryJob {
+    /** 本场显式开启才注入的隔离实验探针。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.bethere.eval.ExperimentProbe experiment;
+
     /** 补发事务的结构化日志。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(MySqlPendingPurchaseRetryJob.class);
     /** 申请索引和到期更新。 */
@@ -90,6 +94,9 @@ final class MySqlPendingPurchaseRetryJob implements PendingPurchaseRetryJob {
                     LOGGER.atInfo().addKeyValue("event", "purchase_retry_scheduled")
                             .addKeyValue("purchase_request_id", id)
                             .log("已确认推进下次检查时间，开始锁票补发");
+                    if (experiment != null) {
+                        experiment.event("retry_scheduled", "kind", "LOCK_ORDER", "businessId", id);
+                    }
                     permit.send();
                 }
             }

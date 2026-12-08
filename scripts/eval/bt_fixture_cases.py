@@ -326,6 +326,7 @@ async def mock_outage(exp, raw, whole):
         ),
     )
     window(raw, "mock-all" if whole else "mock-pay", begin, end)
+    exp.observe_payment_window(end)
     await until(begin + 20_000_000)
     if not whole:
         # 最少 8 笔线端超时后，本地会拒绝新付款。保留正常回调样本与两个原单的核实。

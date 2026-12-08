@@ -214,3 +214,77 @@ async def prepare_order(d, row, session, issue):
             if state == "ISSUED" and issue:
                 return order
     raise TimeoutError(f"夹具未就绪 {rid}")
+
+
+async def payment_states(stores, condition):
+    """单语句一致读平台库，保留原号、尝试、资格期限以及实际裁决时刻。"""
+    statement = f"""SELECT JSON_OBJECT(
+        'requestId',BIN_TO_UUID(o.purchase_request_id),'orderId',o.id,'status',o.status,
+        'paymentId',p.payment_id,'attemptId',CONVERT(p.current_attempt USING utf8mb4),'attemptStatus',a.status,
+        'paymentDeadlineNs',CAST(o.payment_deadline*1000000000 AS UNSIGNED),
+        'returnedNs',CAST(o.returned_at*1000000000 AS UNSIGNED),'ticketId',o.ticket_id,
+        'issuedNs',CAST(t.issued_at*1000000000 AS UNSIGNED),
+        'refundedNs',CAST(f.refunded_at*1000000000 AS UNSIGNED),
+        'dbReadNs',CAST(UNIX_TIMESTAMP(NOW(6))*1000000000 AS UNSIGNED))
+        FROM ticket_order o LEFT JOIN ticket_payment p ON p.order_id=o.id
+        LEFT JOIN ticket_payment_attempt a ON a.payment_id=p.payment_id AND a.attempt_id=p.current_attempt
+        LEFT JOIN electronic_ticket t ON t.order_id=o.id LEFT JOIN ticket_refund f ON f.order_id=o.id
+        WHERE {condition} ORDER BY o.id"""
+    return [json.loads(line) for line in (await stores.sql(statement)).splitlines()]
+
+
+async def payment_window(stores, out, scheduled):
+    from bt_drive_http import until
+    from bt_plan import write_json
+
+    await until(scheduled)
+    start = time.time_ns()
+    originals = await payment_states(stores, "o.status IN ('PAYMENT_VERIFYING','CLOSE_VERIFYING')")
+    write_json(
+        out / "payment-recovery-window.json",
+        dict(
+            scheduledNs=scheduled, queryStartedNs=start, queryFinishedNs=time.time_ns(), originals=originals
+        ),
+    )
+    return originals
+
+
+async def finish_payment_drain(stores, out, original):
+    from bt_plan import write_json
+
+    start = time.time_ns()
+    grace = 60_000_000_000
+    cutoff = max((r["paymentDeadlineNs"] + grace for r in original), default=None)
+    rows, overdue = [], []
+    if original:
+        ids = ",".join(str(int(r["orderId"])) for r in original)
+        selection = f"o.id IN ({ids})"
+        active = "o.status NOT IN ('CLOSED','ISSUED','CHECKED_IN','REFUNDED')"
+        while time.time_ns() < cutoff:
+            if await stores.sql(f"SELECT COUNT(*) FROM ticket_order o WHERE {selection} AND {active}") == "0":
+                break
+            await asyncio.sleep(min(1, max(0, (cutoff - time.time_ns()) / 1e9)))
+        rows = await payment_states(stores, selection)
+        by_id = {r["requestId"]: r for r in rows}
+        for before in original:
+            rid = before["requestId"]
+            final = by_id.get(rid, {})
+            field = {
+                "CLOSED": "returnedNs",
+                "REFUNDED": "refundedNs",
+                "ISSUED": "issuedNs",
+                "CHECKED_IN": "issuedNs",
+            }.get(final.get("status"))
+            decided = final.get(field)
+            if not decided or decided > before["paymentDeadlineNs"] + grace:
+                overdue.append(rid)
+    write_json(
+        out / "payment-final-drain.json",
+        dict(
+            startedNs=start,
+            finishedNs=time.time_ns(),
+            latestDeadlineGraceNs=cutoff,
+            originals=rows,
+            overdueOriginals=overdue,
+        ),
+    )

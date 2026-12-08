@@ -143,3 +143,62 @@ class ParallelDriverTests(unittest.TestCase):
                     [r for r in part if r["action"] == lane],
                 )
             self.assertEqual(sorted(part, key=lambda r: r["seq"]), part)
+
+
+class PaymentObservationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recovery_deadline_uses_actual_matching_proxy_close(self):
+        from bt_drive import observed_wire_release
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proxy.jsonl"
+            path.write_text('{"event":"window-close","kind":"mock-pay","ns":7}\n')
+            offset = path.stat().st_size
+            with path.open("a") as stream:
+                stream.write('{"event":"window-close","kind":"mq-lock","ns":9}\n')
+                stream.write('{"event":"window-close","kind":"mock-pay","ns":12}\n')
+            self.assertEqual(12, await observed_wire_release(path, offset, "mock-pay"))
+
+    async def test_observation_and_later_close_are_independent_and_late_ids_survive(self):
+        from unittest.mock import AsyncMock
+        from bt_fixture import payment_window, finish_payment_drain
+
+        deadline = 100
+        before = [
+            dict(requestId=r, orderId=i + 1, status="PAYMENT_VERIFYING", paymentDeadlineNs=deadline)
+            for i, r in enumerate(("on-time", "late", "still-unknown", "lost"))
+        ]
+
+        def end_state(i, status, returned):
+            return dict(before[i], status=status, returnedNs=returned)
+
+        after = [
+            end_state(0, "CLOSED", deadline + 1),
+            end_state(1, "CLOSED", deadline + 60_000_000_001),
+            end_state(2, "CLOSE_VERIFYING", None),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("bt_fixture.payment_states", new_callable=AsyncMock, side_effect=[before, after]),
+        ):
+            out = Path(tmp)
+            stores = AsyncMock()
+            original = await payment_window(stores, out, 1)
+            await finish_payment_drain(stores, out, original)
+            first = json.loads((out / "payment-recovery-window.json").read_text())
+            second = json.loads((out / "payment-final-drain.json").read_text())
+            self.assertEqual(before, first["originals"])
+            self.assertEqual(after, second["originals"])
+            self.assertEqual(["late", "still-unknown", "lost"], second["overdueOriginals"])
+
+    async def test_empty_observation_does_not_wait_for_unrelated_healthy_orders(self):
+        from unittest.mock import AsyncMock
+        from bt_fixture import finish_payment_drain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            stores = AsyncMock()
+            await finish_payment_drain(stores, out, [])
+            stores.sql.assert_not_awaited()
+            self.assertEqual(
+                [], json.loads((out / "payment-final-drain.json").read_text())["overdueOriginals"]
+            )

@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import time
 from bt_drive_http import Client, log, until
-from bt_fixture import Stores, prepare_order, publish
+from bt_fixture import Stores, prepare_order, publish, payment_window, finish_payment_drain
 from bt_plan import arrivals, make_row, trial_config, write_json
 
 NS = 10**9
@@ -33,6 +33,25 @@ def window(raw, kind, start, end):
     tmp = raw / "wire-window.tmp"
     tmp.write_text(json.dumps(dict(kind=kind, startNs=start, endNs=end)))
     tmp.replace(raw / "wire-window.json")
+
+
+async def observed_wire_release(path, offset, kind):
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            while True:
+                start = stream.tell()
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    stream.seek(start)
+                    break
+                if b'"window-close"' in line:
+                    event = json.loads(line)
+                    if event["event"] == "window-close" and event["kind"] == kind:
+                        return int(event["ns"])
+            await asyncio.sleep(0.02)
+    raise TimeoutError(f"未收到代理真实解除回执 {kind}")
 
 
 async def fixtures(d, stores, t, rows):
@@ -108,7 +127,25 @@ class Experiment:
         self.outcomes = (out / "outcomes.jsonl").open("x")
         self.pending = set()
         self.late = []
-        self.directed = t["kind"] == "directed"
+        self.payment_window_task = None
+
+    def observe_payment_window(self, planned_release_ns):
+        # 在发流前记下代理日志位置，按线端实际解除时间计算 120 秒。
+        path = self.out.parent / "proxy.jsonl"
+        offset = path.stat().st_size
+
+        async def observe():
+            await until(planned_release_ns)
+            close = await observed_wire_release(path, offset, self.t["fault"]["kind"])
+            self.recovery_end = close + 120 * NS
+            return await payment_window(self.stores, self.out, self.recovery_end)
+
+        self.payment_window_task = asyncio.create_task(observe())
+
+    async def settle_payments(self):
+        if self.payment_window_task:
+            await finish_payment_drain(self.stores, self.out, await self.payment_window_task)
+            self.payment_window_task = None
 
     def spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -384,7 +421,9 @@ async def execute(args):
         if t["kind"] == "directed":
             from bt_fixture_cases import run_case
 
-            return await run_case(exp, raw)
+            await run_case(exp, raw)
+            await exp.settle_payments()
+            return
         if t["batch"] == "bt-004" and t["kind"] != "smoke":
             from bt_fixture_cases import read_calibration
 
@@ -471,6 +510,8 @@ async def execute(args):
                 epoch + fault["start"] * NS,
                 epoch + (fault["start"] + fault["duration"]) * NS,
             )
+        if b == "bt-009" and fault["kind"] == "mock-pay":
+            exp.observe_payment_window(epoch + (fault["start"] + fault["duration"]) * NS)
         if fault["kind"] == "lock-pacing":
             config = dict(
                 rate=150,
@@ -559,6 +600,7 @@ async def execute(args):
                 or saved["body"] != gate["body"]
             ):
                 raise ValueError(("失联恢复后的原验票回执不符", recovery["requestId"]))
+        await exp.settle_payments()
         write_json(
             out / "drain.json",
             dict(atNs=time.time_ns(), unresolved=sorted(exp.unresolved), driverErrors=exp.failures),
@@ -575,6 +617,9 @@ async def execute(args):
                 raise RuntimeError(f"单笔冒烟未取得期望结果 {expected}")
     finally:
         if exp:
+            if exp.payment_window_task:
+                exp.payment_window_task.cancel()
+                await asyncio.gather(exp.payment_window_task, return_exceptions=True)
             exp.witness.close()
             exp.outcomes.close()
         d.close()

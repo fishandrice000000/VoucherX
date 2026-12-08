@@ -7,7 +7,17 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+import d1
 from d1_review import READY, pair_report, plan_hash, quantify, read_entries
+
+
+class DriverTest(unittest.TestCase):
+    def test_control_probe_opens_fresh_connection(self):
+        app = object.__new__(d1.Application)
+        path = "/api/activities/11/claims"
+        with patch.object(d1.run.Application, "request", return_value=(202, {})) as request:
+            self.assertEqual(app.request(path, 7, {"requestId": READY}), (202, {}))
+        request.assert_called_once_with(path, 7, {"requestId": READY}, False)
 
 
 class ReviewTest(unittest.TestCase):

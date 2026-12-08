@@ -55,9 +55,10 @@ class Application(run.Application):
         self.connections = threading.local()
 
     def request(self, path, role=None, body=None, management=False):
-        if not (body and path.startswith("/api/activities/") and path.endswith("/claims")):
+        if (threading.current_thread() is threading.main_thread()
+                or not (body and path.startswith("/api/activities/") and path.endswith("/claims"))):
             return super().request(path, role, body, management)
-        # 每个工作线程复用自己的 HTTP 连接，失败时仅为后续新请求重建。
+        # 发流工作线程复用自己的连接。开场和停压后的探针各开新连接。
         conn = getattr(self.connections, "conn", None)
         if conn is None:
             conn = HTTPConnection("127.0.0.1", self.http_port, timeout=self.options.request_timeout)

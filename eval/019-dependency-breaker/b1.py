@@ -31,6 +31,11 @@ RANDOM_GROUPS = [(131702, 20, "ABC"), (131703, 106, "CBA"), (131705, 42, "BCA"),
 
 
 def cases(suite="b1"):
+    if suite == "retry":
+        return [dict(name=f"F1-{batch}-{delay}", seed=19001, arm="A", warmup=90,
+                     offset=30, duration=30, cooldown="1s",
+                     retry={"retry-batch": batch, "scan-delay": delay})
+                for batch, delay in ((32, "1s"), (64, "500ms"))]
     if suite == "cooldown":
         return [dict(name=f"F1-{seconds}s", seed=19001, arm="A", warmup=90,
                      offset=30, duration=30, cooldown=f"{seconds}s") for seconds in (3, 1)]
@@ -77,6 +82,8 @@ def settings(case, out, jar):
         app["voucherx.claim.redis.tokens-per-second"] = 210
     if "cooldown" in case:
         app["voucherx.claim.delivery.breaker-cooldown"] = case["cooldown"]
+    for key, value in case.get("retry", {}).items():
+        app[f"voucherx.claim.delivery.{key}"] = value
     args = configure({"config": path, "out": out, "jar": jar}, ROOT, document_override=doc)
     trial = args.rounds["b1"]
     opts = trial.options
@@ -280,8 +287,8 @@ def worker(case, out, jar, *, preparation_only=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("plan","worker","preflight-random","batch","review"))
-    parser.add_argument("--suite", choices=("b1", "cooldown"), default="b1")
-    all_cases = [SMOKE, *cases(), *cases("cooldown")]
+    parser.add_argument("--suite", choices=("b1", "cooldown", "retry"), default="b1")
+    all_cases = [SMOKE, *cases(), *cases("cooldown"), *cases("retry")]
     parser.add_argument("--case", choices=[r["name"] for r in all_cases])
     parser.add_argument("--out", type=Path)
     parser.add_argument("--jar", type=Path, default=JAR)
@@ -337,7 +344,7 @@ def main():
     write_json(out / "comparisons.json", compared)
     chosen = {row["name"]:row["code"] for row in results}
     return int(len(chosen) != len(planned) or any(chosen.values())
-               or (args.suite == "cooldown" and not compared["pairs"][0]["eligible"]))
+               or (args.suite != "b1" and not compared["pairs"][0]["eligible"]))
 
 
 if __name__ == "__main__":

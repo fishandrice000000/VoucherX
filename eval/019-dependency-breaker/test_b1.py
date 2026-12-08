@@ -77,6 +77,21 @@ class TestB1(unittest.TestCase):
         self.assertEqual(8, candidate["voucherx.claim.delivery.breaker-minimum"])
         self.assertEqual(previous, candidate)
 
+    def test_retry_pair_holds_mq_cooldown_and_workload_constant(self):
+        configurations = []
+        with tempfile.TemporaryDirectory() as parent:
+            for case in cases("retry"):
+                _, trial = settings(case, Path(parent) / case["name"], JAR)
+                config = dict(trial.options.effective_app)
+                batch = config.pop("voucherx.claim.delivery.retry-batch")
+                delay = config.pop("voucherx.claim.delivery.scan-delay")
+                self.assertEqual("1s", config["voucherx.claim.delivery.breaker-cooldown"])
+                configurations.append((batch, delay, config, trial.options.workload.logical_sha256))
+        baseline, candidate = configurations
+        self.assertEqual((32, "1s"), baseline[:2])
+        self.assertEqual((64, "500ms"), candidate[:2])
+        self.assertEqual(baseline[2:], candidate[2:])
+
     def test_cohort_waiting_at_deadline(self):
         row = dict(kind="claim",request_id=RID,status=202,start_s=0,done_s=.01)
         summary = cohort([row],{RID:1},{RID:31},30,{})

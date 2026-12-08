@@ -228,18 +228,23 @@ def review(out):
                 evidence=write_detail)
 
 
-def compare_cooldown(out, cases, directories, outcomes):
+def compare_delivery_settings(out, cases, directories, outcomes):
     before, after = [case["name"] for case in cases]
-    pair = dict(case=after, against=before, comparison="cooldown", eligible=False)
+    comparison = "retry" if "retry" in cases[0] else "cooldown"
+    pair = dict(case=after, against=before, comparison=comparison, eligible=False)
     if before not in outcomes or after not in outcomes:
         return pair
     baseline, tuned = [outcomes[name] for name in (before, after)]
     inputs = [read(out / directories[name] / "inputs.json") for name in (before, after)]
-    key = "voucherx.claim.delivery.breaker-cooldown"
     configs = [meta["config"].copy() for meta in inputs]
-    cooldowns = [config.pop(key) for config in configs]
+    settings_match = True
+    for config, case in zip(configs, cases):
+        expected = {"breaker-cooldown": case["cooldown"], **case.get("retry", {})}
+        for key, value in expected.items():
+            if config.pop(f"voucherx.claim.delivery.{key}", None) != value:
+                settings_match = False
     pair["eligible"] = (
-        cooldowns == [case["cooldown"] for case in cases]
+        settings_match and all(meta["case"] == case for meta, case in zip(inputs, cases))
         and configs[0] == configs[1]
         and all(inputs[0][key] == inputs[1][key] for key in ("commit", "seconds"))
         and baseline["inputs"] == tuned["inputs"] and baseline["jar"] == tuned["jar"]
@@ -266,7 +271,7 @@ def comparisons(out, cases):
         if p.is_file():
             outcomes[case["name"]] = read(p)
     if "cooldown" in cases[0]:
-        return {"pairs": [compare_cooldown(out, cases, directories, outcomes)]}
+        return {"pairs": [compare_delivery_settings(out, cases, directories, outcomes)]}
     pairs = []
     for case in cases:
         if case["arm"]=="A":

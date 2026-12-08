@@ -42,3 +42,7 @@ scripts/remote-test/start-job.sh b1-cooldown bash -euc '
 ```
 
 使用 [collect.sh](../../scripts/remote-test/collect.sh) 回收至 `raw/019-2`，校验远端 SHA-256 清单并用 [archive.py](archive.py) 逐场复算。
+
+## 019-3 后台补发批量与扫描间隔
+
+沿用 019-2 的 F1 请求计划与故障窗口，两场的 MQ 冷却均为 1 秒。基线每批最多 32 笔、轮后等 1 秒，候选每批最多 64 笔、轮后等 500 毫秒。用上述持锁入口执行 `batch --suite retry`，归档至 `raw/019-3`。配对结果衡量两个参数共同调整后的变化。按解除时仍待发的原号核对补发批数、批间等待、最后一笔发券时间，以及恢复头 30 秒新用户拿券和核销表现。

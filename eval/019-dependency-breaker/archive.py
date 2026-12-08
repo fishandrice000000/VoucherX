@@ -13,7 +13,7 @@ def receipt(archive, job, number):
     root = archive / "report"
     status = int((archive / "exit.status").read_text())
     results = []
-    planned = cases("cooldown" if number == "019-2" else "b1")
+    planned = cases({"019-2": "cooldown", "019-3": "retry"}.get(number, "b1"))
     if number == "019-0":
         expected = [("smoke", root)]
     else:
@@ -35,11 +35,11 @@ def receipt(archive, job, number):
     compare = root / "comparisons.json"
     if compare.exists() and comparisons(root, planned) != read(compare):
         raise ValueError("接收端配对结果与原回执不同")
-    if number in ("019-1", "019-2") and status == 0:
+    if number in ("019-1", "019-2", "019-3") and status == 0:
         if not compare.is_file() or {r["case"] for r in results if r["recorded"]} != {c["name"] for c in planned}:
             raise ValueError("正式任务报告成功，但归档缺少正式试次或配对回执")
-        if number == "019-2" and not read(compare)["pairs"][0]["eligible"]:
-            raise ValueError("冷却时间配对未通过计量或正确性校验")
+        if number in ("019-2", "019-3") and not read(compare)["pairs"][0]["eligible"]:
+            raise ValueError("发券参数配对未通过计量或正确性校验")
     if number == "019-0" and (status or not results[0].get("measurement_valid") or results[0].get("violations")):
         raise ValueError("夜间预检没有完整通过")
     containers = (archive / "containers-after.txt").read_text().splitlines()

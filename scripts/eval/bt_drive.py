@@ -8,12 +8,14 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import resource
 import time
 from bt_drive_http import Client, log, until
 from bt_fixture import Stores, prepare_order, publish, payment_window, finish_payment_drain
 from bt_plan import arrivals, make_row, trial_config, write_json
 
 NS = 10**9
+FOLLOW_SLOTS = 512
 
 
 async def configure_target(d, action, ids):
@@ -411,7 +413,13 @@ async def execute(args):
     out = raw / "client"
     out.mkdir()
     url = os.environ["BT_BASE_URL"]
-    d = Client(url, out)
+    slots = t["load"]["maxInflight"]
+    # 为派生 GET 以外的调用、连接池和文件留出描述符。
+    required = FOLLOW_SLOTS + 1024
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < required:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
+    d = Client(url, out, slots=slots, follow_slots=FOLLOW_SLOTS)
     stores = Stores()
     exp = None
     try:
@@ -496,6 +504,12 @@ async def execute(args):
                 stopNs=stop,
                 sessionId=session,
                 driverCpus=sorted(os.sched_getaffinity(0)),
+                driverLimits=dict(
+                    regularInflight=slots,
+                    followInflight=FOLLOW_SLOTS,
+                    paymentInflight=t["load"]["paymentInflight"],
+                    openFiles=resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+                ),
                 warmupEpochNs=warm_epoch,
                 prepStartNs=start,
                 preparedNs=prepared,

@@ -13,6 +13,21 @@ from bt_plan import make_row, trial_config
 
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_follow_budget_is_independent_of_regular_and_payment_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = Client("http://127.0.0.1", Path(tmp), slots=256, follow_slots=2)
+            self.addCleanup(client.close)
+            for _ in range(2):
+                await client.slot["follow"].acquire()
+            self.assertTrue(client.slot["follow"].locked())
+            for _ in range(128):
+                await client.slot["payment"].acquire()
+            self.assertTrue(client.slot["payment"].locked())
+            for _ in range(256):
+                self.assertFalse(client.slot["purchase"].locked())
+                await client.slot["purchase"].acquire()
+            self.assertTrue(client.slot["purchase"].locked())
+
     async def test_slow_follow_does_not_block_new_post_or_overlap_same_original(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"BT_AUTH_SECRET": "offline"}):
             row = make_row(trial_config("bt-009", 1), "purchase", 0, 0, "formal")

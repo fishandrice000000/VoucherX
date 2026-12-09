@@ -67,6 +67,20 @@ class ConsumerResources(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile_settings("isolated32", (48, 96, 32))
 
+    def test_payment_notice_thread_and_pool_overrides_are_independent(self):
+        from bt_consumer_resources import profile_settings, pool_budgets
+        base = profile_settings("split32", (48, 96, 32))
+        changed = profile_settings("split32", (48, 96, 32), (24, 32))
+        self.assertEqual({k: v for k, v in changed.items() if base[k] != v}, {
+            "bethere.background.payment-notice.concurrency": 24,
+            "bethere.background.payment-notice.maximum-pool-size": 32,
+        })
+        self.assertEqual(sum(pool_budgets(changed).values()), 260)
+        with self.assertRaises(ValueError):
+            profile_settings("shared18", notice_resources=(32, 32))
+        with self.assertRaises(ValueError):
+            profile_settings("split32", notice_resources=(0, 32))
+
     def test_large_profile_threads_and_pools(self):
         from bt_consumer_resources import profile_settings, pool_budgets, subscriptions
         settings = profile_settings("isolated32")

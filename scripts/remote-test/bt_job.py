@@ -263,8 +263,8 @@ def direct_payment(t):
     return t["batch"] in ("bt-002", "bt-003") and t["kind"] != "directed" and t["fault"]["kind"] == "none"
 
 
-def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None):
-    requested_app = {**consumers.profile_settings(consumer_profile, foreground_maxima), **t["app"]}
+def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None, notice_resources=None):
+    requested_app = {**consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources), **t["app"]}
     platform_mysql_limit = 151
     if requested_app[consumers.SPLIT + "split"]:
         platform_mysql_limit = sum(consumers.pool_budgets(requested_app).values()) + 36
@@ -605,11 +605,13 @@ def main():
     parser.add_argument("--platform-cpus", type=int, choices=consumers.PLATFORM_CPU_MASKS, default=4)
     parser.add_argument("--foreground-pool-max", nargs=3, type=int, metavar=("PURCHASE", "PAYMENT", "CALLBACK"),
                         help="split32 档的购票、付款恢复、通知收悉池上限，最小空闲沿用 6/12/4")
+    parser.add_argument("--payment-notice-resources", nargs=2, type=int, metavar=("THREADS", "CONNECTIONS"),
+                        help="split32 档 MQ 确认收款回调线程数与专池上限")
     parser.add_argument("--build-timestamp", type=int, help="使用基准制品的 Unix 构建时间戳以复现 JAR 哈希")
     args = parser.parse_args()
-    if args.foreground_pool_max is not None:
+    if args.foreground_pool_max is not None or args.payment_notice_resources is not None:
         try:
-            consumers.profile_settings(args.consumer_profile or "shared18", args.foreground_pool_max)
+            consumers.profile_settings(args.consumer_profile or "shared18", args.foreground_pool_max, args.payment_notice_resources)
         except ValueError as error:
             parser.error(str(error))
     if (args.consumer_profile or args.platform_cpus != 4) and (args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
@@ -630,6 +632,8 @@ def main():
         selection = {"profile": args.consumer_profile}
         if args.foreground_pool_max is not None:
             selection["foregroundPoolMax"] = args.foreground_pool_max
+        if args.payment_notice_resources is not None:
+            selection["paymentNoticeResources"] = args.payment_notice_resources
         write(out / "consumer-profile.json", selection)
     write(out / "selection.json", series)
     work = runner / "state" / "bt-experiments" / out.name
@@ -643,7 +647,8 @@ def main():
             raw = out / key
             try:
                 trial(raw, work / key, os.environ, t, classes, args.consumer_profile or "shared18",
-                      platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max)
+                      platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
+                      notice_resources=args.payment_notice_resources)
                 code = 0
             except Exception as exc:
                 import traceback

@@ -11,7 +11,7 @@ ORDINARY_MAX = {"shared18": 40, "shared32": 56, "isolated": 48, "isolated32": 64
 PROFILES = tuple(ORDINARY_MAX)
 
 
-def profile_settings(profile, foreground_maxima=None):
+def profile_settings(profile, foreground_maxima=None, notice_resources=None):
     isolated = profile in ISOLATED_THREADS
     if profile not in PROFILES:
         raise ValueError("未知消费配置 " + profile)
@@ -37,6 +37,15 @@ def profile_settings(profile, foreground_maxima=None):
             prefix = BASE + tag.lower().replace("_", "-") + "."
             result.update({prefix + "concurrency": threads, prefix + "minimum-idle": minimum,
                            prefix + "maximum-pool-size": threads})
+    if notice_resources is not None:
+        if profile != "split32":
+            raise ValueError("确认收款专项需要 split32 档")
+        threads, maximum = notice_resources
+        prefix = BASE + "payment-notice."
+        if threads < 1 or maximum < result[prefix + "minimum-idle"]:
+            raise ValueError("确认收款并发须为正，连接上限须不小于当前最小空闲")
+        result[prefix + "concurrency"] = threads
+        result[prefix + "maximum-pool-size"] = maximum
     return result
 
 

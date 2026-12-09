@@ -195,3 +195,5 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 普通池分流专项使用 `--batch bt-002 --trial 1 --kind formal --consumer-profile split32 --platform-cpus 8`。隔离订阅沿用 32/16/16，购票及查询、付款与恢复、HTTP 通知分别使用 24/48/16 个连接，最小空闲 6/12/4。该档平台 MySQL 上限 192，启动时从数据库回读。旧档 isolated32 仍可按原普通池 64 对照。
 
 在 split32 单场命令后追加 `--foreground-pool-max 48 96 32` 可覆盖购票、付款、回调池的上限。该档平台池合计 244，平台 MySQL 设置 280，继续预留 36 个连接。
+
+同场可用 `--payment-notice-resources 32 32` 指定 MQ 确认收款回调线程数和专用池上限，两项可独立覆盖。前台 48/96/32 时，平台池合计 260，数据库上限 296。

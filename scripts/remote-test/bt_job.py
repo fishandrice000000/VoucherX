@@ -321,8 +321,8 @@ def trial(raw, state, env, t, classes):
     use_otel = bool(t["otelRatio"])
     profile = ["--profile", "otel"] if use_otel else []
     requested_app = {
-        "bethere.background.concurrency": 24,
-        "spring.datasource.hikari.maximum-pool-size": 48,
+        "bethere.background.concurrency": 18,
+        "spring.datasource.hikari.maximum-pool-size": 40,
         **t["app"],
     }
     props = dict(requested_app)

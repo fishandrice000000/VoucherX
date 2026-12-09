@@ -20,6 +20,20 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual(direct, direct_payment(trial_config(batch, trial, kind)))
         self.assertFalse(direct_payment(trial_config("bt-009", 1, "directed", "payment-recovery")))
 
+    def test_frozen_platform_supplies_reader_classes_and_skips_platform_build(self):
+        from zipfile import ZipFile
+        from bt_job import freeze_build
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jar = root / "platform.jar"
+            with ZipFile(jar, "w") as bundle:
+                bundle.writestr("BOOT-INF/lib/client.jar", b"frozen-client")
+            with patch("bt_job.run") as run:
+                self.assertEqual(jar, freeze_build(root, 123, jar))
+            self.assertEqual(b"frozen-client", (root / "client.jar").read_bytes())
+            self.assertEqual(["mvn", "javac"], [c.args[0] for c in run.call_args_list])
+            self.assertIn("mock-channel/pom.xml", run.call_args_list[0].args)
+
     def test_deployment_profile_preserves_exact_driver_input(self):
         import json
         import os

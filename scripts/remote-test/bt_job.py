@@ -196,15 +196,18 @@ def archive_broker(raw, classes):
     write(raw / "broker-queues.json", list(queues.values()))
 
 
-def freeze_build(classes, build_timestamp=None):
+def freeze_build(classes, build_timestamp=None, platform_jar=None):
     stamp = "-Dproject.build.outputTimestamp=" + str(build_timestamp or output("git", "show", "-s", "--format=%ct", "HEAD"))
-    run("mvn", "-B", "-ntp", stamp, "-DskipTests", "clean", "package")
+    if platform_jar is None:
+        run("mvn", "-B", "-ntp", stamp, "-DskipTests", "clean", "package")
+        platform_jar = JAR
     run("mvn", "-B", "-ntp", stamp, "-f", "mock-channel/pom.xml", "-DskipTests", "clean", "package")
-    with ZipFile(JAR) as bundle:
+    with ZipFile(platform_jar) as bundle:
         for item in bundle.namelist():
             if item.startswith("BOOT-INF/lib/") and item.endswith(".jar"):
                 (classes / Path(item).name).write_bytes(bundle.read(item))
     run("javac", "-cp", str(classes) + "/*", "-d", classes, HERE / "BtTopicEvidence.java")
+    return platform_jar
 
 
 def wait_topic(compose, raw):
@@ -263,8 +266,9 @@ def direct_payment(t):
     return t["batch"] in ("bt-002", "bt-003") and t["kind"] != "directed" and t["fault"]["kind"] == "none"
 
 
-def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None, notice_resources=None):
-    requested_app = {**consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources), **t["app"]}
+def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
+          notice_resources=None, issue_resources=None, platform_jar=JAR):
+    requested_app = {**consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources, issue_resources), **t["app"]}
     platform_mysql_limit = 151
     if requested_app[consumers.SPLIT + "split"]:
         platform_mysql_limit = sum(consumers.pool_budgets(requested_app).values()) + 36
@@ -437,7 +441,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 "java",
                 *jvm,
                 "-jar",
-                JAR,
+                platform_jar,
                 "--spring.profiles.active=test",
                 env=java_env,
             )
@@ -472,7 +476,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 jvm=jvm,
                 requestedApp=requested_app,
                 requestedMockPoolMaximum=MOCK_POOL_MAXIMUM,
-                artifacts={p.name: digest(p) for p in (JAR, MOCK)},
+                artifacts={p.name: digest(p) for p in (platform_jar, MOCK)},
                 containers=containers,
                 otelRatio=t["otelRatio"],
                 parentMask=mask(os.getpid()),
@@ -607,11 +611,15 @@ def main():
                         help="split32 档的购票、付款恢复、通知收悉池上限，最小空闲沿用 6/12/4")
     parser.add_argument("--payment-notice-resources", nargs=2, type=int, metavar=("THREADS", "CONNECTIONS"),
                         help="split32 档 MQ 确认收款回调线程数与专池上限")
+    parser.add_argument("--issue-ticket-resources", nargs=2, type=int, metavar=("THREADS", "CONNECTIONS"),
+                        help="split32 档 MQ 出票回调线程数与专池上限")
+    parser.add_argument("--platform-jar", type=Path, help="使用已冻结的平台 JAR，适合跨默认配置提交的同制品对照")
     parser.add_argument("--build-timestamp", type=int, help="使用基准制品的 Unix 构建时间戳以复现 JAR 哈希")
     args = parser.parse_args()
-    if args.foreground_pool_max is not None or args.payment_notice_resources is not None:
+    if any(v is not None for v in (args.foreground_pool_max, args.payment_notice_resources, args.issue_ticket_resources)):
         try:
-            consumers.profile_settings(args.consumer_profile or "shared18", args.foreground_pool_max, args.payment_notice_resources)
+            consumers.profile_settings(args.consumer_profile or "shared18", args.foreground_pool_max,
+                                       args.payment_notice_resources, args.issue_ticket_resources)
         except ValueError as error:
             parser.error(str(error))
     if (args.consumer_profile or args.platform_cpus != 4) and (args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
@@ -634,13 +642,16 @@ def main():
             selection["foregroundPoolMax"] = args.foreground_pool_max
         if args.payment_notice_resources is not None:
             selection["paymentNoticeResources"] = args.payment_notice_resources
+        if args.issue_ticket_resources is not None:
+            selection["issueTicketResources"] = args.issue_ticket_resources
         write(out / "consumer-profile.json", selection)
     write(out / "selection.json", series)
     work = runner / "state" / "bt-experiments" / out.name
     work.mkdir(parents=True)
     with TemporaryDirectory(dir=work) as temp:
         classes = Path(temp)
-        freeze_build(classes, args.build_timestamp)
+        platform_jar = freeze_build(classes, args.build_timestamp,
+                                    args.platform_jar.resolve(strict=True) if args.platform_jar else None)
         failures = []
         for t in series:
             key = f"{args.batch}-{args.kind}-{t['trial']:02}" + ("-" + args.case if args.case else "")
@@ -648,7 +659,8 @@ def main():
             try:
                 trial(raw, work / key, os.environ, t, classes, args.consumer_profile or "shared18",
                       platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
-                      notice_resources=args.payment_notice_resources)
+                      notice_resources=args.payment_notice_resources, issue_resources=args.issue_ticket_resources,
+                      platform_jar=platform_jar)
                 code = 0
             except Exception as exc:
                 import traceback

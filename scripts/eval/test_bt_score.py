@@ -81,6 +81,20 @@ class ConsumerResources(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile_settings("split32", notice_resources=(0, 32))
 
+    def test_redistribute_notice_and_issue_budget(self):
+        from bt_consumer_resources import profile_settings, pool_budgets, subscriptions
+        balanced = profile_settings("split32", (48, 96, 32), (24, 24), (24, 24))
+        self.assertEqual({"LOCK_ORDER": 32, "PAYMENT_NOTICE": 24, "ISSUE_TICKET": 24},
+                         dict(subscriptions(balanced).values()))
+        self.assertEqual(260, sum(pool_budgets(balanced).values()))
+        separate = profile_settings("split32", issue_resources=(12, 24))
+        self.assertEqual(12, dict(subscriptions(separate).values())["ISSUE_TICKET"])
+        self.assertEqual(24, pool_budgets(separate)["issue-ticket"])
+        self.assertEqual(16, pool_budgets(separate)["payment-notice"])
+        for profile, resources in (("shared18", (24, 24)), ("split32", (0, 24)), ("split32", (24, 4))):
+            with self.assertRaises(ValueError):
+                profile_settings(profile, issue_resources=resources)
+
     def test_large_profile_threads_and_pools(self):
         from bt_consumer_resources import profile_settings, pool_budgets, subscriptions
         settings = profile_settings("isolated32")

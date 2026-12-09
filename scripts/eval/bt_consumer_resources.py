@@ -11,10 +11,12 @@ ORDINARY_MAX = {"shared18": 40, "shared32": 56, "isolated": 48, "isolated32": 64
 PROFILES = tuple(ORDINARY_MAX)
 
 
-def profile_settings(profile):
+def profile_settings(profile, foreground_maxima=None):
     isolated = profile in ISOLATED_THREADS
     if profile not in PROFILES:
         raise ValueError("未知消费配置 " + profile)
+    if foreground_maxima is not None and profile != "split32":
+        raise ValueError("前台连接池上限覆盖需要 split32 档")
     result = {
         BASE + "mode": "isolated" if isolated else "shared",
         BASE + "concurrency": 32 if profile == "shared32" else 18,
@@ -23,10 +25,13 @@ def profile_settings(profile):
     }
     result[SPLIT + "split"] = profile == "split32"
     if profile == "split32":
-        result[ORDINARY + "minimum-idle"] = 6
-        for name, minimum, maximum in (("payment", 12, 48), ("callback", 4, 16)):
-            result[SPLIT + name + ".minimum-idle"] = minimum
-            result[SPLIT + name + ".maximum-pool-size"] = maximum
+        limits = (24, 48, 16) if foreground_maxima is None else foreground_maxima
+        for prefix, minimum, maximum in zip((ORDINARY, SPLIT + "payment.", SPLIT + "callback."),
+                                             (6, 12, 4), limits, strict=True):
+            if maximum < minimum:
+                raise ValueError(f"{prefix}maximum-pool-size 不能低于最小空闲 {minimum}")
+            result[prefix + "minimum-idle"] = minimum
+            result[prefix + "maximum-pool-size"] = maximum
     if isolated:
         for tag, threads, minimum in zip(TAGS, ISOLATED_THREADS[profile], (10, 5, 5)):
             prefix = BASE + tag.lower().replace("_", "-") + "."

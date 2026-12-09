@@ -52,6 +52,21 @@ class ConsumerResources(unittest.TestCase):
         result = pool_summary(rows)
         self.assertEqual((2, 1), (result["fullSamples"], result["fullWithWaitersSamples"]))
 
+    def test_foreground_override_only_changes_three_maxima(self):
+        from bt_consumer_resources import profile_settings, pool_budgets
+        base = profile_settings("split32")
+        raised = profile_settings("split32", (48, 96, 32))
+        self.assertEqual({k: v for k, v in raised.items() if base[k] != v}, {
+            "spring.datasource.hikari.maximum-pool-size": 48,
+            "bethere.database.ordinary.payment.maximum-pool-size": 96,
+            "bethere.database.ordinary.callback.maximum-pool-size": 32,
+        })
+        self.assertEqual(sum(pool_budgets(raised).values()), 244)
+        with self.assertRaises(ValueError):
+            profile_settings("split32", (48, 10, 32))
+        with self.assertRaises(ValueError):
+            profile_settings("isolated32", (48, 96, 32))
+
     def test_large_profile_threads_and_pools(self):
         from bt_consumer_resources import profile_settings, pool_budgets, subscriptions
         settings = profile_settings("isolated32")

@@ -115,3 +115,5 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 专项启用渠道进程内连接池采样，作业从容器日志提取 `mock-pool.jsonl`，与渠道 MySQL 的连接总数分别核验采样覆盖。
 
 普通池分流专项使用 `--batch bt-002 --trial 1 --kind formal --consumer-profile split32 --platform-cpus 8`。隔离订阅沿用 32/16/16，购票及查询、付款与恢复、HTTP 通知分别使用 24/48/16 个连接，最小空闲 6/12/4。该档平台 MySQL 上限 192，启动时从数据库回读。旧档 isolated32 仍可按原普通池 64 对照。
+
+在 split32 单场命令后追加 `--foreground-pool-max 48 96 32` 可覆盖购票、付款、回调池的上限。该档平台池合计 244，平台 MySQL 设置 280，继续预留 36 个连接。

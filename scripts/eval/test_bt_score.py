@@ -39,7 +39,7 @@ class ConsumerResources(unittest.TestCase):
 
     def test_shared_and_isolated_connection_budgets(self):
         from bt_consumer_resources import profile_settings, pool_budgets
-        for profile, budget in (("shared18",44), ("shared32",60), ("isolated",60)):
+        for profile, budget in (("shared18", 44), ("shared32", 60), ("isolated", 84)):
             self.assertEqual(budget, sum(pool_budgets(profile_settings(profile)).values()))
 
 

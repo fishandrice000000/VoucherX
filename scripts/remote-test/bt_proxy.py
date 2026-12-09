@@ -2,8 +2,10 @@
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import os
 import struct
 import time
 from pathlib import Path
@@ -259,6 +261,8 @@ class Links:
 
 
 async def serve(args):
+    workers = ThreadPoolExecutor(max_workers=args.forward_workers, thread_name_prefix="bt-http-forward")
+    asyncio.get_running_loop().set_default_executor(workers)
     with (args.out / "proxy.jsonl").open("x", buffering=1) as log:
         links = Links(args.out, log, fixture=args.fixture)
         servers = []
@@ -271,7 +275,9 @@ async def serve(args):
                 (28092, args.callback_bind, lambda r, w: links.http(r, w, 28089, callback=True)),
             ]:
                 servers.append(await asyncio.start_server(handler, host, port))
-            (args.out / "proxy.ready").touch(exist_ok=False)
+            ready = args.out / "proxy.ready.tmp"
+            ready.write_text(json.dumps({"forwardWorkers": args.forward_workers}) + "\n")
+            ready.replace(args.out / "proxy.ready")
             await links.watch()
             await asyncio.Event().wait()
         finally:
@@ -283,5 +289,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--callback-bind", required=True)
+    parser.add_argument("--forward-workers", type=int, default=os.environ.get("BT_PROXY_FORWARD_WORKERS", "96"))
     parser.add_argument("--fixture", action="store_true")
     asyncio.run(serve(parser.parse_args()))

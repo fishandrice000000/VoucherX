@@ -13,7 +13,7 @@ def profile_settings(profile):
     result = {
         BASE + "mode": "isolated" if isolated else "shared",
         BASE + "concurrency": 32 if profile == "shared32" else 18,
-        ORDINARY + "maximum-pool-size": 24 if isolated else 56 if profile == "shared32" else 40,
+        ORDINARY + "maximum-pool-size": 48 if isolated else 56 if profile == "shared32" else 40,
         ORDINARY + "minimum-idle": 12 if isolated else 32,
     }
     if isolated:

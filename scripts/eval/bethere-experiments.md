@@ -195,6 +195,6 @@ bt-007、bt-008 额外安排五次旧单付款和五次旧单 GET，两侧使用
 
 ## 消费资源专项
 
-在 WSL 源码目录运行 `scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal --consumer-profile isolated`。同一入口支持 shared18、shared32、isolated 三档。每次使用新任务目录，按当次授权选择档位和场数。各场按 CPU 掩码部署、静置 60 秒后准备夹具，按同一种子与原定时窗发流，独立回收。本命令仅选实验二固定健康侧一场。
+在 WSL 源码目录运行 `scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal --consumer-profile isolated`。同一入口支持 shared18、shared32、isolated 三档。isolated 的普通池最小空闲 12、上限 48，三个消费专池仍为 16/8/8。实验代理的付款、查单及回调 HTTP 共用 96 个转发线程，默认值可用 BT_PROXY_FORWARD_WORKERS 覆盖。实际配置随 proxy.ready 和 runtime.json 回收。每次使用新任务目录，按当次授权选择档位和场数。各场按 CPU 掩码部署、静置 60 秒后准备夹具，按同一种子与原定时窗发流，独立回收。本命令仅选实验二固定健康侧一场。
 
 报告的 `consumerGroups` 按消费组记录八队列的客户端缓存峰值、平均在用线程、满占比例及停发后首次观察到最终主题水位和队列排空的时间。该时间包含采样间隔。带标签订阅的位点在整个物理主题内推进；组内缓存只含交付给该组的消息。`firstBrokerToCallbackMs` 按正式窗开始回调的首投消息分标签计量。各池平均借连接耗时取窗口首末获取耗时增量除以次数增量，另列等待人数及活动峰值、超时增量。Mock 在独立线程每秒读取本进程的 Hikari 指标，样本随容器日志回收至 `mock-pool.jsonl`。渠道 MySQL 的连接总数单独采集。行锁明细记录会话、事务、请求锁、阻塞锁的模式、可得的池名和 SQL 摘要；累计等待边观测次数可重复采到同一等待。业务和性能打分沿用原场。[采集与评分口径](bt_consumer_resources.py)

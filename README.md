@@ -33,7 +33,7 @@ bethere.dev-auth.credentials[1].user-id=102
 
 | 入口 | 线程 | 最小空闲 / 最大连接 | 配置前缀 |
 | --- | ---: | ---: | --- |
-| 普通 | — | 12 / 24 | `spring.datasource.hikari` |
+| 普通 | — | 12 / 48 | `spring.datasource.hikari` |
 | 锁票 | 16 | 10 / 16 | `bethere.background.lock-order` |
 | 确认收款 | 8 | 5 / 8 | `bethere.background.payment-notice` |
 | 出票 | 8 | 5 / 8 | `bethere.background.issue-ticket` |

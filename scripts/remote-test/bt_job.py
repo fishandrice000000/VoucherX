@@ -427,6 +427,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
             containers = inspect_services(compose)
             runtime = dict(
                 consumerProfile=consumer_profile,
+                proxyForwardWorkers=json.loads((raw / "proxy.ready").read_text())["forwardWorkers"],
                 rowLockIntervalMs=250,
                 mockPoolSource="process",
                 matrixSize=MATRIX,

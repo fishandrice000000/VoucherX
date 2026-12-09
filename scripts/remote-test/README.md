@@ -108,6 +108,6 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 
 电源工具的 `wait-hibernate` 读取已保存的任务回执，等待约定时刻过后连续观察 Windows SSH 端口离线。该回执供监控会话在本地统计前核对。
 
-单笔冒烟可设 `BETHERE_SMOKE_FRESH=1` 将新原号留在该作业目录，`BETHERE_SMOKE_PROJECT` 指向本次创建的独立票务 Compose 项目。三档资源专项的单场启动参数及采集口径见[消费资源专项](../eval/bethere-experiments.md#消费资源专项)。
+单笔冒烟可设 `BETHERE_SMOKE_FRESH=1` 将新原号留在该作业目录，`BETHERE_SMOKE_PROJECT` 指向本次创建的独立票务 Compose 项目。代理的 HTTP 转发线程上限默认 96，生效配置写入 `proxy.ready` 和 `runtime.json`。三档资源专项的单场启动参数及采集口径见[消费资源专项](../eval/bethere-experiments.md#消费资源专项)。
 
 专项启用渠道进程内连接池采样，作业从容器日志提取 `mock-pool.jsonl`，与渠道 MySQL 的连接总数分别核验采样覆盖。

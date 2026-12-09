@@ -18,8 +18,9 @@ PORT = int(subprocess.check_output(
     ["bash", "-euc", 'source "$1"; printf "%s" "${BETHERE_PLATFORM_PORT:-18089}"',
      "bethere-port", str(STATE / ".env")], text=True))
 BASE = f"http://127.0.0.1:{PORT}"
-COMPOSE = ["docker", "compose", "-p", "bethere", "--env-file", str(STATE / ".env")]
-FIXTURE = STATE / "smoke-order.json"
+PROJECT = os.environ.get("BETHERE_SMOKE_PROJECT", "bethere")
+COMPOSE = ["docker", "compose", "-p", PROJECT, "--env-file", str(STATE / ".env")]
+FIXTURE = (RESULT if os.environ.get("BETHERE_SMOKE_FRESH") == "1" else STATE) / "smoke-order.json"
 
 
 def api(method, path, token=None, body=None):
@@ -132,7 +133,7 @@ def exercise(tokens, platform_pid):
     subprocess.run(["python3", "-B", "scripts/eval/bethere_driver.py", "smoke", "--base-url", BASE,
                     "--fixture", str(FIXTURE), "--output", str(client)], cwd=ROOT, env=env, check=True)
     subprocess.run(["python3", "-B", "scripts/eval/bethere_ledger.py", "snapshot", "--compose-env", str(STATE / ".env"),
-                    "--platform-pid", str(platform_pid), "--platform-log", str(RESULT / "platform.log"),
+                    "--project", PROJECT, "--platform-pid", str(platform_pid), "--platform-log", str(RESULT / "platform.log"),
                     "--fault-since", now.isoformat(), "--output", str(ledger)], cwd=ROOT, check=True)
     verify = ["python3", "-B", "scripts/eval/bethere_ledger.py", "verify", str(ledger), "--client", str(client)]
     with (ledger / "verification.json").open("x") as report:

@@ -1,7 +1,10 @@
 """从部署、计时与指标回执验证试次环境，分开保存请求值和实际值。"""
 
+from collections import Counter, defaultdict
+from bisect import bisect_right
+import bt_consumer_resources as consumers
 from bt_plan import LEGACY_MATRIX
-from bt_score import delta_ms, in_window
+from bt_score import delta_ms, in_window, distribution
 
 
 def expected_settings(trial, requested_app=None):
@@ -66,6 +69,7 @@ def expected_settings(trial, requested_app=None):
             ("half-open-probes", 2),
         ):
             expected[f"bethere.breaker.{dep}.{tag}"] = v
+    expected.update({k: v for k, v in requested_app.items() if k.startswith((consumers.BASE, consumers.ORDINARY))})
     expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
     return expected
 
@@ -156,38 +160,107 @@ def environment(s):
             gauges.append(
                 {"ns": row["ns"], **{m["name"]: m["value"] for m in row["meters"] if m["name"] in names}}
             )
-    waits = [
-        {"ns": r["ns"], "waits": len(r["waits"]), "connections": r.get("connections")}
-        for r in s.rows("bucket-waits.jsonl")
-        if in_window(r["ns"], s.begin, s.end) and "waits" in r
-    ]
+    locks = [r for r in s.rows("bucket-waits.jsonl") if in_window(r["ns"], s.begin, s.end) and "waits" in r]
+    counts = Counter()
+    roles = Counter()
+    for row in locks:
+        for w in row["waits"]:
+            table = w.get("table", "inventory_bucket")
+            counts[table] += 1
+            roles[(table, w.get("waitingPool") or "unknown", w.get("blockingPool") or "unknown")] += 1
+    waits = [{"ns": r["ns"], "waits": sum(w.get("table", "inventory_bucket") == "inventory_bucket" for w in r["waits"]),
+              "connections": r.get("connections")} for r in locks]
     s.extra["windowSamples"] = {"admission": gauges, "bucketLocks": waits}
+    s.extra["rowLockWaits"] = {"samples": len(locks), "edgesByTable": dict(counts),
+        "byPool": [{"table": t, "waiting": w, "blocking": b, "observations": n}
+                   for (t, w, b), n in roles.most_common()]}
     if s.trial["kind"] in ("formal", "rerun", "prerun") and (not gauges or not waits):
         s.problem("missing-formal-resource-samples")
+    settings = runtime.get("requestedApp", {})
     if s.trial["kind"] in ("formal", "rerun", "prerun"):
         from bt_score_sampling import audit
 
-        audit(s)
+        audit(s, runtime)
     final = s.file("final-queues.json", {})
-    s.extra["endQueues"] = final.get("brokerQueues", [])
-    local = {r["queue"]: r for r in final.get("queues", [])}
-    if len(s.extra["endQueues"]) != 8 or len(local) != 8:
+    s.extra["endQueues"] = (final["groups"] if "groups" in final else final.get("brokerQueues", []))
+    if not consumers.ready(final, settings):
         s.problem("missing-final-queue-progress")
     else:
-        for r in s.extra["endQueues"]:
-            q = local.get(r["queue"], {})
-            if (
-                q.get("cached")
-                or q.get("callbacks")
-                or (r["maxOffset"] and q.get("localConsumedOffset") != r["maxOffset"])
-            ):
-                s.problem(
-                    "undrained-broker-queue",
-                    r["queue"],
-                    r["maxOffset"],
-                    q.get("localConsumedOffset"),
-                    business=True,
-                )
+        for name, group in consumers.groups(final).items():
+            for row, q in consumers.pending(group):
+                s.problem("undrained-broker-queue", name, row["queue"], row["maxOffset"],
+                          q.get("localConsumedOffset"), business=True)
+    if consumers.BASE + "mode" in settings:
+        consumer_windows(s, settings, final)
     errors = s.file("execution-errors.json", [])
     if errors:
         s.problem("execution-errors", errors)
+
+def consumer_windows(s, settings, final):
+    """从同窗首末累计计数和分组八队列观测复算占用、借连接与停发排空。"""
+    windows = defaultdict(list)
+    pools = defaultdict(list)
+    complete = {}
+    end_groups = consumers.groups(final)
+    for row in s.rows("queue-progress.jsonl"):
+        sample = row.get("diagnostics", {})
+        if not consumers.ready(sample, settings):
+            continue
+        for name, group in consumers.groups(sample).items():
+            if in_window(row["ns"], s.begin, s.end):
+                windows[name].append((row["ns"], group))
+            if row["ns"] >= s.stop:
+                # 只在已经追到最终主题水位且缓存和在途均清零时开始计时。
+                ends = {(q["queue"], q["maxOffset"]) for q in end_groups.get(name, {}).get("brokerQueues", [])}
+                seen = {(q["queue"], q["maxOffset"]) for q in group["brokerQueues"]}
+                if ends == seen and not list(consumers.pending(group)):
+                    complete.setdefault(name, row["endedNs"])
+                else:
+                    complete.pop(name, None)
+        if in_window(row["ns"], s.begin, s.end) and consumers.pools_ready(sample, settings):
+            for name, pool in sample["pools"].items():
+                pools[name].append(pool)
+    for row in s.rows("channel-connections.jsonl"):
+        if in_window(row["ns"], s.begin, s.end) and "pool" in row:
+            pools["mock"].append(row["pool"])
+    s.extra["connectionPools"] = {k: consumers.pool_summary(v) for k, v in pools.items() if v}
+    groups = {}
+    for name, samples in windows.items():
+        first_ns, first = samples[0]
+        last_ns, last = samples[-1]
+        duration = last_ns - first_ns
+        if not duration:
+            continue
+        a, b = first["session"], last["session"]
+        if name not in complete and name in end_groups and consumers.ready(final, settings):
+            end = end_groups[name]
+            if not list(consumers.pending(end)):
+                complete[name] = end["brokerObservedMs"] * 1_000_000
+        groups[name] = {
+            "tag": last["tag"], "limit": b["limit"], "entered": b["entered"] - a["entered"],
+            "exited": b["exited"] - a["exited"], "sampleSeconds": duration / 1e9,
+            "fullPercent": 100 * (b["fullNanos"] - a["fullNanos"]) / duration,
+            "meanActive": (b["occupiedNanos"] - a["occupiedNanos"]) / duration,
+            "cachedPeak": max(sum(q["cached"] for q in g["queues"]) for _, g in samples),
+            "drainObservedMs": delta_ms(complete.get(name), s.stop),
+        }
+    s.extra["consumerGroups"] = groups
+    waits = defaultdict(list)
+    for e in s.event["broker_store"]:
+        if in_window(e["atNs"], s.begin, s.end) and not e.get("reconsume") and e.get("delivery") == "first":
+            waits[e["kind"]].append(delta_ms(e["atNs"], e["brokerMs"] * 1_000_000))
+    s.extra["firstBrokerToCallbackMs"] = {k: distribution(v) for k, v in waits.items()}
+    # 以同一消息最近一次已开始的回调配对，重试与首投均计入成功回调的占用。
+    starts = defaultdict(list)
+    for e in s.event["broker_store"]:
+        starts[(e["kind"], e["msgId"], e["businessId"])].append(e["atNs"])
+    for times in starts.values():
+        times.sort()
+    durations = defaultdict(list)
+    for e in s.event["message_applied"]:
+        if in_window(e["atNs"], s.begin, s.end):
+            candidates = starts.get((e["kind"], e["msgId"], e["businessId"]), [])
+            pos = bisect_right(candidates, e["atNs"])
+            if pos:
+                durations[e["kind"]].append(delta_ms(e["atNs"], candidates[pos - 1]))
+    s.extra["successfulCallbackMs"] = {k: {**distribution(v), "total": sum(v)} for k, v in durations.items()}

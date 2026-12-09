@@ -24,6 +24,7 @@ EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bt_plan import BATCHES, COUNTS, MATRIX, trial_config
 from bt_observe import api
+import bt_consumer_resources as consumers
 
 JAR = ROOT / "target/bethere-0.1.0-SNAPSHOT.jar"
 MOCK = ROOT / "mock-channel/target/bethere-mock-channel-0.1.0-SNAPSHOT.jar"
@@ -112,19 +113,14 @@ def inspect_services(compose):
     return result
 
 
-def drain_queues(raw, platform):
+def drain_queues(raw, platform, settings):
     """等待异步回调退出并观察所有有效队列，包括快照时 SDK 尚未持久提交位点的尾部。"""
     deadline = time.monotonic() + 10
     while True:
         sample = api("lockdiagnostics?broker=true")
-        local = {q["queue"]: q for q in sample.get("queues", [])}
-        broker = sample.get("brokerQueues", [])
         write(raw / "final-queues.json", sample)
-        if len(local) == len(broker) == 8 and all(
-            not local[q["queue"]]["cached"]
-            and not local[q["queue"]]["callbacks"]
-            and (q["maxOffset"] == 0 or q["maxOffset"] == local[q["queue"]]["localConsumedOffset"])
-            for q in broker
+        if consumers.ready(sample, settings) and all(
+            not list(consumers.pending(g)) for g in consumers.groups(sample).values()
         ):
             return
         if platform.poll() is not None or time.monotonic() >= deadline:
@@ -269,7 +265,7 @@ def trial(raw, state, env, t, classes):
         (ROOT / "docker/rocketmq/broker.conf").read_text().replace("listenPort=11911", "listenPort=32911")
     )
     (state / "broker.conf").chmod(0o644)
-    (state / "mock.env").write_text(f"SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE={MOCK_POOL_MAXIMUM}\n")
+    (state / "mock.env").write_text(f"SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE={MOCK_POOL_MAXIMUM}\nMANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,metrics\n")
     otel = raw / "otel"
     otel.mkdir()
     config = dict(
@@ -321,8 +317,7 @@ def trial(raw, state, env, t, classes):
     use_otel = bool(t["otelRatio"])
     profile = ["--profile", "otel"] if use_otel else []
     requested_app = {
-        "bethere.background.concurrency": 18,
-        "spring.datasource.hikari.maximum-pool-size": 40,
+        **consumers.profile_settings(t.get("consumerProfile", "shared18")),
         **t["app"],
     }
     props = dict(requested_app)
@@ -413,9 +408,11 @@ def trial(raw, state, env, t, classes):
                 env=java_env,
             )
             until(lambda: api("health").get("status") == "UP", platform)
-            until(lambda: len(api("lockdiagnostics?broker=false").get("queues", [])) == 8, platform)
+            until(lambda: consumers.ready(api("lockdiagnostics?broker=false"), requested_app, broker=False), platform)
             containers = inspect_services(compose)
             runtime = dict(
+                consumerProfile=t.get("consumerProfile", "shared18"),
+                rowLockIntervalMs=250,
                 matrixSize=MATRIX,
                 project=project,
                 revision=output("git", "rev-parse", "HEAD"),
@@ -488,7 +485,7 @@ def trial(raw, state, env, t, classes):
                 errors.append(["driver", exit_code])
             phase("driverEnd")
             attempt("pacing", lambda: write(raw / "pacing.json", api("lockpacing")))
-            attempt("queues", lambda: drain_queues(raw, platform))
+            attempt("queues", lambda: drain_queues(raw, platform, requested_app))
             stop(observer)
             attempt(
                 "snapshot",
@@ -549,7 +546,10 @@ def main():
         "--kind", choices=["smoke", "directed", "prerun", "formal", "rerun"], default="formal"
     )
     parser.add_argument("--case")
+    parser.add_argument("--consumer-profile", choices=consumers.PROFILES)
     args = parser.parse_args()
+    if args.consumer_profile and (args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
+        parser.error("专项消费配置用于 bt-002 正式第 1 场")
     out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
     runner = Path.home() / "voucherx-runner"
     if out.parent != runner / "results" or ROOT != runner / "src":
@@ -562,6 +562,8 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     trials = range(1, COUNTS[BATCHES.index(args.batch)] + 1) if args.trial == "all" else [int(args.trial)]
     series = [trial_config(args.batch, n, args.kind, args.case) for n in trials]
+    if args.consumer_profile:
+        series[0]["consumerProfile"] = args.consumer_profile
     write(out / "selection.json", series)
     work = runner / "state" / "bt-experiments" / out.name
     work.mkdir(parents=True)

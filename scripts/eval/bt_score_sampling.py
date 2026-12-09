@@ -1,6 +1,7 @@
 """对照 250 ms 与 1 s 采集计划核对每条原始序列在正式窗口的覆盖范围。"""
 
 from bt_score import MS, NS
+import bt_consumer_resources as consumers
 
 
 def coverage(rows, start, end, interval, usable):
@@ -36,7 +37,8 @@ def coverage(rows, start, end, interval, usable):
     }
 
 
-def audit(s):
+def audit(s, runtime):
+    settings = runtime.get("requestedApp", {})
     roles = {
         "mysql",
         "redis",
@@ -50,7 +52,7 @@ def audit(s):
 
     def queues(row):
         d = row.get("diagnostics", {})
-        return len(d.get("brokerQueues", [])) == len(d.get("queues", [])) == 8 and bool(d.get("pools"))
+        return consumers.ready(d, settings) and consumers.pools_ready(d, settings)
 
     def host(row):
         return roles <= set(row.get("processes", {})) and bool(row.get("cpu"))
@@ -61,10 +63,11 @@ def audit(s):
         "queue-progress": (NS, queues),
         "host": (NS, host),
         "bucket-waits": (
-            NS,
+            runtime.get("rowLockIntervalMs", 1000) * MS,
             lambda row: isinstance(row.get("waits"), list) and row.get("connections") is not None,
         ),
-        "channel-connections": (NS, lambda row: row.get("connections") is not None),
+        "channel-connections": (NS, lambda row: row.get("connections") is not None and (
+            consumers.BASE + "mode" not in settings or {"active", "pending", "acquireCount", "acquireNanos", "timeouts", "max"} <= row.get("pool", {}).keys())),
     }
     reports = {}
     for name, (period, check) in checks.items():

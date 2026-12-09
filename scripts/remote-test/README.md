@@ -107,3 +107,5 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 [设施验收](verify-bt-facilities.sh)运行离线矩阵、评分和组件测试。[整套协调器](bt_campaign.py)管理 40 场正式矩阵的执行、暂停、旧检查点转换和编号回收。[整套启动脚本](launch-bt-campaign.sh)组合 [Windows 电源工具](bt_windows.py)和[本场电源请求](bt_windows_guard.ps1)。部署、线端和原件分别由[实验模板](bt-compose.yaml)、[协议代理](bt_proxy.py)、[运行采样](bt_observe.py)和[独立队列读取](BtTopicEvidence.java)提供。
 
 电源工具的 `wait-hibernate` 读取已保存的任务回执，等待约定时刻过后连续观察 Windows SSH 端口离线。该回执供监控会话在本地统计前核对。
+
+单笔冒烟可设 `BETHERE_SMOKE_FRESH=1` 将新原号留在该作业目录，`BETHERE_SMOKE_PROJECT` 指向本次创建的独立票务 Compose 项目。三档资源专项的单场启动参数及采集口径见[消费资源专项](../eval/bethere-experiments.md#消费资源专项)。

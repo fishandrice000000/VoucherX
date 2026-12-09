@@ -20,6 +20,29 @@ def write(path, data):
         path.write_text(json.dumps(data))
 
 
+class ConsumerResources(unittest.TestCase):
+    def test_isolated_groups_and_filtered_queue_tails(self):
+        from bt_consumer_resources import profile_settings, ready, pending, subscriptions, pools_ready
+        settings = profile_settings("isolated")
+        groups = {}
+        for name, (tag, threads) in subscriptions(settings).items():
+            groups[name] = dict(tag=tag, threadsMin=threads, threadsMax=threads,
+                                queues=[dict(queue=q, cached=0, callbacks=0, localConsumedOffset=10) for q in range(8)],
+                                brokerQueues=[dict(queue=q, maxOffset=10) for q in range(8)])
+        self.assertTrue(ready({"groups": groups}, settings))
+        self.assertFalse(pools_ready({"pools": {"ordinary": {}}}, settings))
+        last = groups.pop(next(reversed(groups)))
+        self.assertFalse(ready({"groups": groups}, settings))
+        self.assertFalse(list(pending(last)))
+        last["queues"][2]["localConsumedOffset"] -= 1
+        self.assertEqual(2, next(pending(last))[0]["queue"])
+
+    def test_shared_and_isolated_connection_budgets(self):
+        from bt_consumer_resources import profile_settings, pool_budgets
+        for profile, budget in (("shared18",44), ("shared32",60), ("isolated",60)):
+            self.assertEqual(budget, sum(pool_budgets(profile_settings(profile)).values()))
+
+
 class RawFixture:
     """只准备一个已出票原号；克隆到每个反例的临时目录。"""
 

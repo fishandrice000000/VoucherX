@@ -73,7 +73,7 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 | client/plan.jsonl、actions.jsonl、http.jsonl、run.json、drain.json | 独立到达与派生动作、服务端响应头、超时、排队、未获知结果、预置/预热/发流/排空边界 |
 | client/witness.jsonl、client/case.json 和相应定向名册 | 独立连接所见 Redis/主库事实、定向回执与异常原号 |
 | platform.log、services.log、proxy.jsonl、wire-window.json | 每个 HTTP 动作的服务器收件、事务完成、本地拒绝、三类首投及补投、代理实际起止和逐号线端命中 |
-| app-samples.jsonl、host.jsonl、clock.jsonl、queue-progress.jsonl、bucket-waits.jsonl | 250 ms 应用/时钟，1 s 资源、队列进度和 InnoDB 桶行锁等待样本 |
+| app-samples.jsonl、host.jsonl、clock.jsonl、queue-progress.jsonl、bucket-waits.jsonl | 250 ms 应用/时钟，1 s 资源、分组队列和渠道池计量，250 ms 平台 InnoDB 行锁等待（旧原件只含每秒库存桶样本） |
 | broker.tsv、broker.jsonl、broker-queues.json | 逐队列从零读到冻结末位点，保存业务键、标签、首投/补投和 Broker 存入时间 |
 | snapshot/、final-queues.json、otel/ | 两个独立库的只读一致性快照、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
 | execution-errors.json、driver.exit、exit.status、sha256.json | 设施异常、真实退出状态和回收文件摘要 |
@@ -191,3 +191,10 @@ WSL 全套作业 `bt-facility-verification-20261208T215002Z-T0QsfJ` 退出 0，�
 最终干净检出 `cc22dc4` 上，对同一协调标识连续调用两次 ensure，WSL 仅建立 `btm-03dad2f1f50a-000-a1-20261208T220103Z-DDtUDQ`。该单笔健康冒烟的计量和业务均通过。连续两次回收核对相同的 50 个文件，归档目录唯一。
 
 bt-007、bt-008 额外安排五次旧单付款和五次旧单 GET，两侧使用同一到达计划。bt-010 将每进程 64 槽分为新 POST 52 槽，两类 GET 和验票各 4 槽。四路各自轮转 CPU，校准、正式两臂使用同一分配。以上为在公共参数预算内选取的调度方式。
+
+
+## 消费资源专项
+
+在 WSL 源码目录运行 `scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal --consumer-profile shared18`。依次替换最后一项为 shared18、shared32、isolated、isolated、shared32、shared18，每次使用新任务目录。各场按 CPU 掩码部署、静置 60 秒后准备夹具，按同一种子与原定时窗发流，独立回收。本命令仅选实验二固定健康侧一场。
+
+报告的 `consumerGroups` 按消费组记录八队列的客户端缓存峰值、平均在用线程、满占比例及停发后首次观察到最终主题水位和队列排空的时间。该时间包含采样间隔。带标签订阅的位点在整个物理主题内推进；组内缓存只含交付给该组的消息。`firstBrokerToCallbackMs` 按正式窗开始回调的首投消息分标签计量。各池平均借连接耗时取窗口首末获取耗时增量除以次数增量，另列等待人数及活动峰值、超时增量。Mock 通过本场管理指标读取独立渠道池。行锁明细记录会话、事务、请求锁、阻塞锁的模式、可得的池名和 SQL 摘要；累计等待边观测次数可重复采到同一等待。业务和性能打分沿用原场。[采集与评分口径](bt_consumer_resources.py)

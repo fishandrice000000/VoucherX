@@ -88,7 +88,12 @@ final class CommittedReservationSettlement implements ReservationSettlementServi
      */
     private void apply(PurchaseReservation reservation, Settlement action) throws ResultUnavailableException {
         if (action == Settlement.SOLD_OUT) {
-            entries.pauseForInspection(new SessionVersion(reservation.sessionId(), reservation.reservationVersion()));
+            try {
+                reservations.evictPending(reservation.requestId());
+            } finally {
+                entries.pauseForInspection(
+                        new SessionVersion(reservation.sessionId(), reservation.reservationVersion()));
+            }
         } else {
             reservations.settleIfHeld(reservation, action);
         }

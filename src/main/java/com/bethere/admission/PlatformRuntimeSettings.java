@@ -84,6 +84,9 @@ public class PlatformRuntimeSettings {
         out.put(key + "sample-validity", admission.sampleValidity());
         out.put(key + "resume-samples", admission.resumeSamples());
         out.put(key + "growth-samples", admission.growthSamples());
+        var pending = app.getBean(com.bethere.reservation.PendingCacheSettings.class);
+        out.put("bethere.lookup.pending-cache.base-ttl", pending.baseTtl());
+        out.put("bethere.lookup.pending-cache.max-jitter", pending.maxJitter());
         for (String branch : new String[] { "post", "get", "verification" }) {
             for (String dimension : new String[] { "per-second", "concurrency" }) {
                 String property = "bethere.lookup." + branch + "-" + dimension;

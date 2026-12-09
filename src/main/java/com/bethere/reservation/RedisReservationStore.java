@@ -71,6 +71,13 @@ public interface RedisReservationStore {
     }
 
     /**
+     * 售罄需要保留原占用，单独清除主库已提交终态的待锁票快照和回填凭据。
+     * @param request 原申请号
+     * @throws ResultUnavailableException Redis 未确认清除
+     */
+    void evictPending(UUID request) throws ResultUnavailableException;
+
+    /**
      * 原子核对完整归属并调整既有巡检成员的分数，迟到的延期不能重建已经结清的成员。
      *
      * @param due 本轮读到的原占用和实例

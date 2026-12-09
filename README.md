@@ -49,6 +49,8 @@ bethere.dev-auth.credentials[1].user-id=102
 
 ## 取票与验票
 
+观众轮询原号时，平台可用 Redis 返回已从 MySQL 确认的本人 `PENDING`。锁票成功或失败提交后清除该号缓存，后续查回走主库取得订单或失败原因。默认有效期为 `5000ms` 加均匀随机的 `0..2000ms`（含端点），从开始回源读取计时，命中不续期。可在平台配置中覆盖 `bethere.lookup.pending-cache.base-ttl` 和 `bethere.lookup.pending-cache.max-jitter`，后者设为 `0ms` 即固定 TTL。
+
 平台确认收款后按原订单异步出票。观众用购票原号查询 `GET /api/purchase-requests/{requestId}`。看到 `ISSUED` 时，`order.ticketId` 即为该订单的电子票号。验票后用同一原号可查到 `CHECKED_IN` 和同一张票。
 
 主办方调用 `POST /api/organizer/check-ins`，提交 `{"ticketId":123,"requestNo":"gate-001"}`。成功回执保存原验票号、票号和 `checkedInAt`。终端可用 `GET /api/organizer/check-ins?requestNo=gate-001` 查回本主办方的原回执。原号同票重复提交返回相同回执。

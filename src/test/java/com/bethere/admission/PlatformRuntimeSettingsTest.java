@@ -10,6 +10,7 @@ import com.bethere.order.lock.LockDeliveryProperties;
 import com.bethere.payment.PaymentSettings;
 import com.bethere.purchase.PurchaseProcessingProperties;
 import com.bethere.reservation.RedisPurchaseProperties;
+import com.bethere.reservation.PendingCacheSettings;
 import com.bethere.session.PublicationInventorySettings;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.Test;
@@ -30,6 +31,7 @@ class PlatformRuntimeSettingsTest {
         var env = new MockEnvironment().withProperty("bethere.purchase.redis.tokens-per-second", "75")
                 .withProperty("bethere.purchase.delivery.consumer-concurrency", "3")
                 .withProperty("bethere.purchase.delivery.retry-batch", "17")
+                .withProperty("bethere.lookup.pending-cache.max-jitter", "1777ms")
                 .withProperty("bethere.breaker.new-payment.cooldown", "7s")
                 .withProperty("bethere.redis.uri", "redis://private-key@private-address:6379")
                 .withProperty("bethere.payment.channel-base-url", "https://private-address")
@@ -45,6 +47,8 @@ class PlatformRuntimeSettingsTest {
                 .thenReturn(bind.bindOrCreate("bethere.purchase.redis", RedisPurchaseProperties.class));
         when(app.getBean(LockDeliveryProperties.class))
                 .thenReturn(bind.bindOrCreate("bethere.purchase.delivery", LockDeliveryProperties.class));
+        when(app.getBean(PendingCacheSettings.class))
+                .thenReturn(bind.bindOrCreate("bethere.lookup.pending-cache", PendingCacheSettings.class));
         when(app.getBean(PurchaseProcessingProperties.class))
                 .thenReturn(bind.bindOrCreate("bethere.purchase", PurchaseProcessingProperties.class));
         when(app.getBean(PublicationInventorySettings.class))
@@ -67,6 +71,8 @@ class PlatformRuntimeSettingsTest {
             assertThat(root.get("process").asString()).isEqualTo("platform");
             var values = root.get("settings");
             assertThat(values.get("bethere.admission.initial-rate").asInt()).isEqualTo(75);
+            assertThat(values.get("bethere.lookup.pending-cache.max-jitter").asString()).isEqualTo("PT1.777S");
+            assertThat(values.get("bethere.lookup.pending-cache.base-ttl").asString()).isEqualTo("PT5S");
             assertThat(values.get("bethere.background.concurrency").asInt()).isEqualTo(3);
             assertThat(values.get("bethere.recovery.lock-order.batch-size").asInt()).isEqualTo(17);
             assertThat(values.get("bethere.breaker.new-payment.cooldown").asString()).isEqualTo("PT7S");

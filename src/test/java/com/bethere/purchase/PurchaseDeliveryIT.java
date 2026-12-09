@@ -236,6 +236,52 @@ final class PurchaseDeliveryIT {
     }
 
     /**
+     * 同一原号先只有 Redis 预占，主库受理后才可回填。命中不续期，结清删除快照并使并发旧回填失效。
+     * @throws Exception 无法取得真实组件回执或原号查询结果
+     */
+    @Test
+    void cachesOnlyCommittedPendingForItsOwnerAndFencesLateFills() throws Exception {
+        long session = publish(1);
+        UUID id = UUID.randomUUID();
+        String path = "/api/purchase-requests/" + id;
+        String key = "bethere:pending:" + versions.serverId() + ":" + id;
+        var cmd = command(session, 901, id);
+        var held = (PurchaseReservationResult.Held) reserve(cmd);
+        assertThat(request("GET", path, "user-fixture", "").status()).isEqualTo(404);
+        // 模拟受理前查无产生的短期读者凭据已被淘汰。
+        redis("DEL", key);
+        assertThat(registration.accept(cmd, held.reservation(), versions.serverId()))
+                .isInstanceOf(PurchaseRegistrationService.Registered.class);
+        jdbc.update("UPDATE purchase_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
+                id.toString().replace("-", ""));
+        var first = request("GET", path, "user-fixture", "");
+        assertThat(first.body().path("progress").asString()).isEqualTo("PENDING");
+        assertThat(redis("GET", key)).isEqualTo("P:901:" + session);
+        String expiry = redis("PEXPIRETIME", key);
+        var hits = meters.get("bethere.purchase.get.pending.hits").counter();
+        double before = hits.count();
+        var cached = request("GET", path, "user-fixture", "");
+        assertThat(cached.body()).isEqualTo(first.body());
+        assertThat(cached.cacheControl()).isEqualTo("no-store");
+        assertThat(hits.count()).isEqualTo(before + 1);
+        assertThat(redis("PEXPIRETIME", key)).isEqualTo(expiry);
+        assertThat(request("GET", path, "other-fixture", "").status()).isEqualTo(404);
+        // 让旧快照自然过期，然后在慢读者取得回填权后提交锁票。
+        redis("PEXPIRE", key, "1");
+        await().atMost(Duration.ofSeconds(2)).until(() -> redis("EXISTS", key).equals("0"));
+        var reader = index.lookupPending(901, id);
+        assertThat(reader.token()).isNotNull();
+        var old = queries.findForUser(901, id).orElseThrow();
+        assertThat(old.status()).isEqualTo(PurchaseStatus.PENDING);
+        assertThat(consumer.consume(new OrderLockMessage(id))).isEqualTo(Acknowledgement.ACKNOWLEDGE);
+        assertThat(redis("EXISTS", key)).isEqualTo("0");
+        index.cachePending(901, id, old.sessionId(), reader.token());
+        assertThat(redis("EXISTS", key)).isEqualTo("0");
+        assertThat(request("GET", path, "user-fixture", "").body().path("progress").asString())
+                .isEqualTo("AWAITING_PAYMENT");
+    }
+
+    /**
      * 端到端验证首投、漏投补发、同号重放、身份、原预占结清及待支付原单查回。
      * @throws Exception 无法完成联合组件调用
      */
@@ -661,6 +707,12 @@ final class PurchaseDeliveryIT {
         var held = (PurchaseReservationResult.Held) reserve(command(session, 901, id));
         assertThat(registration.accept(command(session, 901, id), held.reservation(), versions.serverId()))
                 .isInstanceOf(PurchaseRegistrationService.Registered.class);
+        String path = "/api/purchase-requests/" + id;
+        jdbc.update("UPDATE purchase_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
+                id.toString().replace("-", ""));
+        String cacheKey = "bethere:pending:" + versions.serverId() + ":" + id;
+        assertThat(request("GET", path, "user-fixture", "").body().path("progress").asString()).isEqualTo("PENDING");
+        assertThat(redis("GET", cacheKey)).isEqualTo("P:901:" + session);
         UUID other = UUID.randomUUID();
         assertThat(registration.accept(command(session, 902, other), new PurchaseReservation(session, 1, 902, other),
                 versions.serverId()))
@@ -682,6 +734,9 @@ final class PurchaseDeliveryIT {
                 .isEqualTo(OrderLockConsumer.Acknowledgement.ACKNOWLEDGE);
         assertThat(queries.findForUser(901, id).orElseThrow().failureReason())
                 .isEqualTo(PurchaseFailureReason.SOLD_OUT);
+        assertThat(redis("EXISTS", cacheKey)).isEqualTo("0");
+        assertThat(request("GET", path, "user-fixture", "").body().path("failureReason").asString())
+                .isEqualTo("SOLD_OUT");
         assertThat(entryState(session)).isEqualTo("OPEN");
         try (var restarted = new SpringApplicationBuilder(BeThereApplication.class).web(WebApplicationType.NONE)
                 .run("--spring.datasource.url=" + MYSQL.getJdbcUrl(),

@@ -26,7 +26,7 @@ import jakarta.annotation.PreDestroy;
 
 /** 在同一 Redis 实例上读取原号过滤器与场次路由。缺键时各请求等待后台唯一持有者完成重建。 */
 @Service
-@EnableConfigurationProperties(PurchaseFilterRebuildProperties.class)
+@EnableConfigurationProperties({ PurchaseFilterRebuildProperties.class, PendingCacheSettings.class })
 public final class PurchaseEntryIndex {
     /** 记录重建的主库错误，后台稍后重试。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(PurchaseEntryIndex.class);
@@ -40,6 +40,8 @@ public final class PurchaseEntryIndex {
     private final CircuitBreaker breaker;
     /** 应用于前台等待、持有者租约和每类分页的启动配置。 */
     private final PurchaseFilterRebuildProperties rebuildConfig;
+    /** 本人待锁票 GET 的回填期限。 */
+    private final PendingCacheSettings pendingCache;
     /** Redis 脚本认领和续约均使用此毫秒数字串。 */
     private final String leaseMillis;
     /** 同一 JVM 的等待者共用的本次任务。 */
@@ -53,10 +55,13 @@ public final class PurchaseEntryIndex {
      * @param requests 普通池主库原号扫描
      * @param sessions 原实例基线及条件撤销
      * @param properties Redis 通信参数
+     * @param pendingCache 待锁票缓存过期配置
      * @param rebuildConfig 前台等待与后台重建参数
      */
     PurchaseEntryIndex(LuaReservationStore store, PurchaseRequestMapper requests, TicketSessionMapper sessions,
-            RedisPurchaseProperties properties, PurchaseFilterRebuildProperties rebuildConfig) {
+            RedisPurchaseProperties properties, PurchaseFilterRebuildProperties rebuildConfig,
+            PendingCacheSettings pendingCache) {
+        this.pendingCache = pendingCache;
         this.store = store;
         this.requests = requests;
         this.sessions = sessions;
@@ -77,6 +82,66 @@ public final class PurchaseEntryIndex {
      */
     public Probe lookup(long session, UUID request)
             throws ResultUnavailableException, InterruptedException, TimeoutException {
+        return parseProbe(probe("index-probe", Long.toString(session), request.toString()));
+    }
+
+    /**
+     * 同次探测原号过滤器和本人待锁票快照，未命中时只向一个读者授予回填资格。
+     * @param user 认证账号
+     * @param request 原申请号
+     * @return 是否可能受理、已缓存的场次或本次查库可用的回填凭据
+     * @throws ResultUnavailableException Redis 失联或答复异常
+     * @throws InterruptedException 等待位图重建时被中断
+     * @throws TimeoutException 前台重建等待超时
+     */
+    public PendingProbe lookupPending(long user, UUID request)
+            throws ResultUnavailableException, InterruptedException, TimeoutException {
+        UUID token = UUID.randomUUID();
+        String result = probe("pending-get", request.toString(), Long.toString(user), token.toString(),
+                Long.toString(pendingCache.ttlMillis()));
+        return switch (result) {
+            case "NO" -> new PendingProbe(false, null, null);
+            case "MISS" -> new PendingProbe(true, null, null);
+            case "FILL" -> new PendingProbe(true, null, token);
+            default -> {
+                if (result.startsWith("HIT:")) {
+                    try {
+                        yield new PendingProbe(true, Long.valueOf(result.substring(4)), null);
+                    } catch (NumberFormatException malformed) {
+                        throw new ResultUnavailableException(malformed);
+                    }
+                }
+                throw new ResultUnavailableException(new IllegalStateException("未知待锁票缓存答复"));
+            }
+        };
+    }
+
+    /**
+     * 主库确认本人 PENDING 后凭原读者令牌回填。提交后删键或令牌过期都会使回填失效。
+     * @param user 主库已确认的本人账号
+     * @param request 原申请号
+     * @param session 主库已确认的场次
+     * @param token 本次查库前取得的单次令牌
+     * @throws ResultUnavailableException Redis 未返回可信的回填结果
+     */
+    public void cachePending(long user, UUID request, long session, UUID token) throws ResultUnavailableException {
+        String answer = store.call("pending-fill", request.toString(), token.toString(), Long.toString(user),
+                Long.toString(session));
+        if (!"OK".equals(answer) && !"SKIP".equals(answer)) {
+            throw new ResultUnavailableException(new IllegalStateException("未知待锁票回填答复"));
+        }
+    }
+
+    /**
+     * 使用入口现有的 Redis 通信熔断和位图重建等待预算完成探测。
+     * @param arguments 同一次 Redis 脚本的操作和参数
+     * @return 位图就绪时的原始答复
+     * @throws ResultUnavailableException Redis 未确认或重建失败
+     * @throws InterruptedException 等待重建时被中断
+     * @throws TimeoutException 等待超过本次预算
+     */
+    private String probe(String... arguments)
+            throws ResultUnavailableException, InterruptedException, TimeoutException {
         long deadline = System.nanoTime() + TimeUnit.NANOSECONDS.convert(rebuildConfig.waitTimeout());
         while (true) {
             var acquired = breaker.tryAcquire();
@@ -86,7 +151,7 @@ public final class PurchaseEntryIndex {
             String answer;
             try (var permit = acquired.orElseThrow()) {
                 try {
-                    answer = store.call("index-probe", Long.toString(session), request.toString());
+                    answer = store.call(arguments);
                     permit.complete(true);
                 } catch (ResultUnavailableException failure) {
                     permit.complete(false);
@@ -94,7 +159,7 @@ public final class PurchaseEntryIndex {
                 }
             }
             if (!"BUILD".equals(answer)) {
-                return parseProbe(answer);
+                return answer;
             }
             try {
                 startRebuild().get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
@@ -267,6 +332,15 @@ public final class PurchaseEntryIndex {
         if (worker != null) {
             worker.interrupt();
         }
+    }
+
+    /**
+     * 本人 GET 在可信过滤器上取得的答复。
+     * @param maybe 原号可能已受理
+     * @param session 缓存命中的本人场次，其余为空
+     * @param token 仅当本次读者获准按主库结果回填时有值
+     */
+    public record PendingProbe(boolean maybe, Long session, UUID token) {
     }
 
     /**

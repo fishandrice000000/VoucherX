@@ -56,6 +56,45 @@ local function globalValid()
     local e, count = unpack(redis.call('HMGET', ledger, 'server', 'count'))
     return e == server and count == tostring(redis.call('HLEN', active))
 end
+-- A pending read is scoped to this Redis process. A restarted instance can never
+-- serve or publish a snapshot restored from an earlier process.
+local function pendingKey(request)
+    return prefix .. 'pending:' .. server .. ':' .. request
+end
+if op == 'pending-get' then
+    if not readyFilter() then return 'BUILD' end
+    local request, user = ARGV[2], ARGV[3]
+    if not bloom(bitmap, request, false) then return 'NO' end
+    local key = pendingKey(request)
+    local cached = redis.call('GET', key)
+    if cached then
+        local buyer, id = string.match(cached, '^P:(%d+):(%d+)$')
+        if buyer == user and positiveLong(id) then return 'HIT:' .. id end
+    else
+        -- Only in-flight requests can benefit. The hold alone never answers GET.
+        local held = redis.call('HGET', active, request)
+        if held and string.match(held, ':(%d+)$') == user then
+            redis.call('SET', key, ARGV[4], 'PX', ARGV[5])
+            return 'FILL'
+        end
+    end
+    return 'MISS'
+end
+if op == 'pending-fill' then
+    local key = pendingKey(ARGV[2])
+    if redis.call('GET', key) ~= ARGV[3] then return 'SKIP' end
+    -- Preserve the original deadline even if the MySQL read took a long time.
+    redis.call('SET', key, 'P:' .. ARGV[4] .. ':' .. ARGV[5], 'KEEPTTL')
+    return 'OK'
+end
+if op == 'pending-evict' then
+    redis.call('DEL', pendingKey(ARGV[2]))
+    return 'OK'
+end
+if op == 'settle' then
+    -- The caller already observed a committed terminal state, even on redelivery.
+    redis.call('DEL', pendingKey(ARGV[5]))
+end
 if op == 'index-probe' then
     if not readyFilter() then return 'BUILD' end
     local base = prefix .. 'session:' .. ARGV[2]

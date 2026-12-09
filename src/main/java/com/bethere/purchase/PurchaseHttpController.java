@@ -16,6 +16,8 @@ import org.springframework.web.bind.annotation.InitBinder;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import com.bethere.common.ResultUnavailableException;
 import com.bethere.reservation.PurchaseEntryIndex;
 import com.bethere.http.ApiProblem;
@@ -35,6 +37,12 @@ final class PurchaseHttpController implements PurchaseController {
 
     /** GET 以可信阴性快速答复，可能存在时再核对本人详情。 */
     private final PurchaseEntryIndex index;
+    /** 本人待锁票快照直接答复的次数。 */
+    private final Counter pendingHits;
+    /** GET 实际调用主库查询的次数，包含故障回查。 */
+    private final Counter databaseReads;
+    /** 主库已确认待锁票而 Redis 回填通信失败的次数。 */
+    private final Counter fillFailures;
     /** GET 独立预留的故障查回预算。 */
     private final PurchaseEntryReads reads;
 
@@ -44,10 +52,14 @@ final class PurchaseHttpController implements PurchaseController {
      * @param queries 主库查询服务
      * @param index 全局原号过滤器
      * @param reads GET 故障回查额度
+     * @param meters 原号 GET 的缓存命中与主库读取计数
      */
     PurchaseHttpController(PurchaseSubmissionService submissions, PurchaseQueryService queries,
             PurchaseEntryIndex index,
-            PurchaseEntryReads reads) {
+            PurchaseEntryReads reads, MeterRegistry meters) {
+        this.pendingHits = meters.counter("bethere.purchase.get.pending.hits");
+        this.databaseReads = meters.counter("bethere.purchase.get.database.reads");
+        this.fillFailures = meters.counter("bethere.purchase.get.pending.fill.failures");
         this.submissions = submissions;
         this.queries = queries;
         this.index = index;
@@ -100,7 +112,7 @@ final class PurchaseHttpController implements PurchaseController {
     }
 
     /**
-     * 只查本人并要求客户端不缓存本次主库结果。
+     * 按原号读取本人结果。只有已从主库核实的待锁票结果可从 Redis 返回，客户端始终重新查询。
      * @param userId 服务端认证的用户
      * @param requestId 需要查回的全局申请号
      * @return 已核实的本人申请详情
@@ -109,8 +121,16 @@ final class PurchaseHttpController implements PurchaseController {
     @Override
     public ResponseEntity<PurchaseDetails> find(long userId, UUID requestId) {
         PurchaseEntryReads.Permit fallback = null;
+        UUID fillToken = null;
         try {
-            if (!index.lookup(0, requestId).maybe()) {
+            var probe = index.lookupPending(userId, requestId);
+            if (probe.session() != null) {
+                pendingHits.increment();
+                var pending = new PurchaseDetails(requestId, probe.session(), PurchaseStatus.PENDING, null, null, null);
+                return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(pending);
+            }
+            fillToken = probe.token();
+            if (!probe.maybe()) {
                 throw new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.PURCHASE_NOT_FOUND);
             }
         } catch (InterruptedException interrupted) {
@@ -125,10 +145,19 @@ final class PurchaseHttpController implements PurchaseController {
             }
         }
         try (var permit = fallback) {
+            databaseReads.increment();
             var found = experiment == null || permit == null ? queries.findForUser(userId, requestId)
                     : experiment.read(requestId, "fallback_get", () -> queries.findForUser(userId, requestId));
             PurchaseDetails purchase = found.orElseThrow(
                     () -> new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.PURCHASE_NOT_FOUND));
+            if (fillToken != null && purchase.status() == PurchaseStatus.PENDING) {
+                try {
+                    index.cachePending(userId, requestId, purchase.sessionId(), fillToken);
+                } catch (ResultUnavailableException unavailable) {
+                    // 主库快照已提交，回填故障不改变本次答复。
+                    fillFailures.increment();
+                }
+            }
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(purchase);
         } catch (ResultUnavailableException failure) {
             throw new ApiProblemException(HttpStatus.SERVICE_UNAVAILABLE, ApiProblem.Code.TEMPORARILY_UNAVAILABLE);

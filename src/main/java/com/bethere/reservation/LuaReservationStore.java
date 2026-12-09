@@ -423,6 +423,18 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     }
 
     /**
+     * 独立清除售罄原号的待锁票缓存，库存差异留给场次暂停流程。
+     * @param request 主库已确认终态的原号
+     * @throws ResultUnavailableException Redis 未确认删除
+     */
+    @Override
+    public void evictPending(UUID request) throws ResultUnavailableException {
+        if (!"OK".equals(call("pending-evict", request.toString()))) {
+            throw untrusted("pending-evict");
+        }
+    }
+
+    /**
      * 核对原版及全局映射后结清或保留差异，迟到的操作对新占用无影响。
      * @param reservation 来源于主库终态的原占用
      * @param action 主库终态对应的处理

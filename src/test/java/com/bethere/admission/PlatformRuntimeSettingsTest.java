@@ -29,6 +29,7 @@ class PlatformRuntimeSettingsTest {
     @Test
     void selectsEffectiveBudgetOverridesAndOmitsSecrets() throws IOException, SQLException {
         var env = new MockEnvironment().withProperty("bethere.purchase.redis.tokens-per-second", "75")
+                .withProperty("bethere.background.mode", "shared")
                 .withProperty("bethere.purchase.delivery.consumer-concurrency", "3")
                 .withProperty("bethere.purchase.delivery.retry-batch", "17")
                 .withProperty("bethere.lookup.pending-cache.max-jitter", "1777ms")
@@ -40,6 +41,8 @@ class PlatformRuntimeSettingsTest {
         env.getPropertySources().addLast(new ResourcePropertySource("classpath:application.properties"));
         var bind = Binder.get(env);
         var app = mock(ApplicationContext.class);
+        when(app.getBean(com.bethere.messaging.ConsumerSettings.class))
+                .thenReturn(bind.bindOrCreate("bethere.background", com.bethere.messaging.ConsumerSettings.class));
         when(app.getEnvironment()).thenReturn(env);
         when(app.getBean(PurchaseAdmissionProperties.class))
                 .thenReturn(bind.bindOrCreate("bethere.admission", PurchaseAdmissionProperties.class));

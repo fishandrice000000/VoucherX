@@ -19,7 +19,7 @@ public class TicketIssuance implements BusinessHandler {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.bethere.eval.ExperimentProbe experiment;
 
-    /** 普通池上的平台订单、资金及票据查询。 */
+    /** 当前出票事务的平台订单、资金及票据查询。 */
     private final JdbcTemplate jdbc;
     /** 一次锁单、出票或登记退款构成一个本地事务。 */
     private final TransactionTemplate tx;
@@ -30,7 +30,7 @@ public class TicketIssuance implements BusinessHandler {
 
     /**
      * 连接出票所需的平台服务。
-     * @param jdbc 平台普通池
+     * @param jdbc 与默认事务管理器共享数据源的 SQL 入口
      * @param manager 管理同一池的事务管理器
      * @param refunds 原交易全额退款义务登记服务
      * @param meters 平台业务指标

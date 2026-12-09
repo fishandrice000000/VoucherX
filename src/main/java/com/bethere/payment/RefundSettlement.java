@@ -40,10 +40,10 @@ public class RefundSettlement {
     /** 配置恢复扫描及平台本地事务。
      * @param inventory 库存返还服务
      * @param ledger 原订单锁和进度
-     * @param db 普通池
+     * @param db 绑定调用方事务的主库 SQL 入口
      * @param channel 渠道客户端
      * @param lookup 与普通查、关单共享的持久租约及实例预算
-     * @param manager 普通池事务
+     * @param manager 平台默认事务管理器
      * @param batch 每轮退款数
      * @param interval 再次核实间隔
      * @param delay 扫描周期

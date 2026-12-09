@@ -12,7 +12,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param sendTimeout 单次同步发送时限
  * @param firstThreads 首投线程数
  * @param firstQueueCapacity 首投队列容量
- * @param consumerConcurrency 借普通池连接前的锁票许可上限
+ * @param consumerConcurrency 共享模式的 SDK 回调线程数
  * @param maxRedeliveries Broker 投递重试上限
  * @param retryBatch 每次扫描的到期申请数
  * @param retryInterval 领取到期申请后推迟的间隔
@@ -31,7 +31,7 @@ public record LockDeliveryProperties(String nameserver, String topic, String pro
      * @param sendTimeout 发送超时
      * @param firstThreads 首投线程上限
      * @param firstQueueCapacity 首投队列上限
-     * @param consumerConcurrency 锁票并发许可
+     * @param consumerConcurrency 共享模式的回调线程数
      * @param maxRedeliveries 消费重试上限
      * @param retryBatch 扫描批量
      * @param retryInterval 推迟检查的间隔

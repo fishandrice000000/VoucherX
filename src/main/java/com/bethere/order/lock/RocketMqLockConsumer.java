@@ -9,7 +9,10 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import com.bethere.messaging.BusinessHandler;
 import java.util.UUID;
-import java.util.concurrent.Semaphore;
+import java.util.LinkedHashMap;
+import com.bethere.messaging.ConsumerSettings;
+import com.bethere.messaging.ConsumerSettings.Subscription;
+import com.bethere.messaging.ConsumerDataSource;
 
 import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
 import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus;
@@ -42,8 +45,8 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
     private static final Logger LOGGER = LoggerFactory.getLogger(RocketMqLockConsumer.class);
     /** 消费和路由配置。 */
     private final LockDeliveryProperties properties;
-    /** 进入任何锁票主库读取之前需要取得的并发名额。 */
-    private final Semaphore slots;
+    /** 按模式确定回调线程和物理连接归属。 */
+    private final ConsumerSettings settings;
     /** 按原号锁票或查回业务事实。 */
     private final OrderLockService locks;
     /** 按该事实处理 Redis 原版占用。 */
@@ -59,13 +62,14 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
     /** 进程内重投耗尽告警的原号保留上限。 */
     private static final int EXHAUSTION_LIMIT = 4096;
     /** 当前应用已启动的消费客户端。 */
-    private DefaultMQPushConsumer consumer;
+    private final Map<String, DefaultMQPushConsumer> consumers = new LinkedHashMap<>();
     /** 应用是否已经停止接收交付。 */
     private boolean stopped;
 
     /**
      * 初始化消费编排，连接 Broker 由独立调度尝试。
      * @param properties Broker 路由与消费设置
+     * @param settings 各消费组资源配置
      * @param locks 主库锁票服务
      * @param settlements 原预占结清服务
      * @param metrics 消费交付的计量入口
@@ -73,7 +77,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
      * @param handlers 按业务号核实结果的具名处理器
      * @param pacing 评测专用的定时节流，常规部署为空
      */
-    RocketMqLockConsumer(LockDeliveryProperties properties, OrderLockService locks,
+    RocketMqLockConsumer(LockDeliveryProperties properties, ConsumerSettings settings, OrderLockService locks,
             ReservationSettlementService settlements, PurchasePipelineMetrics metrics,
             Optional<LockConsumerDiagnostics> diagnostics, Optional<LockPacing> pacing,
             List<BusinessHandler> handlers) {
@@ -85,49 +89,79 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
         this.metrics = metrics;
         this.diagnostics = diagnostics;
         this.pacing = pacing;
-        this.slots = new Semaphore(properties.consumerConcurrency());
+        this.settings = settings;
     }
 
     /** 独立启动消费客户端，记录已生效的消费线程数，启动异常后由后续轮次重试。 */
     @Scheduled(fixedDelayString = "${bethere.purchase.delivery.connect-delay}")
     synchronized void startSubscription() {
-        if (!properties.enabled() || stopped || consumer != null) {
+        if (!properties.enabled() || stopped) {
             return;
         }
-        var candidate = new DefaultMQPushConsumer(properties.consumerGroup());
+        for (Subscription subscription : settings.subscriptions(properties)) {
+            if (!consumers.containsKey(subscription.group())) {
+                start(subscription);
+            }
+        }
+    }
+
+    /**
+     * 从 Broker 入口按组过滤标签，组内 SDK 回调线程数就是业务并发上限。
+     * @param subscription 当前模式的一个订阅
+     */
+    private void start(Subscription subscription) {
+        var candidate = new DefaultMQPushConsumer(subscription.group());
         candidate.setNamesrvAddr(properties.nameserver());
         candidate.setVipChannelEnabled(false);
         candidate.setConsumeMessageBatchMaxSize(1);
-        candidate.setConsumeThreadMin(properties.consumerConcurrency());
-        candidate.setConsumeThreadMax(properties.consumerConcurrency());
+        candidate.setConsumeThreadMin(subscription.concurrency());
+        candidate.setConsumeThreadMax(subscription.concurrency());
         candidate.setMaxReconsumeTimes(properties.maxRedeliveries());
         candidate.setConsumeFromWhere(ConsumeFromWhere.CONSUME_FROM_FIRST_OFFSET);
+        var observation = diagnostics.map(d -> d.group(subscription.group())).orElse(null);
         try {
-            candidate.subscribe(properties.topic(), "*");
+            candidate.subscribe(properties.topic(), subscription.tag());
             candidate.registerMessageListener((MessageListenerConcurrently) (messages, context) -> {
-                if (diagnostics.isEmpty()) {
-                    return observe(messages.getFirst());
+                var message = messages.getFirst();
+                if (observation != null) {
+                    observation.callbackEntered(context.getMessageQueue());
                 }
-                var observation = diagnostics.get();
-                observation.callbackEntered(context.getMessageQueue());
                 try {
-                    return observe(messages.getFirst());
+                    return dispatch(subscription, message);
                 } finally {
-                    observation.callbackExited(context.getMessageQueue());
+                    if (observation != null) {
+                        observation.callbackExited(context.getMessageQueue());
+                    }
                 }
             });
             candidate.start();
-            consumer = candidate;
-            diagnostics.ifPresent(observation -> observation.started(candidate));
-            metrics.recordLockConsumerConcurrency(candidate.getConsumeThreadMax());
+            consumers.put(subscription.group(), candidate);
+            if (observation != null) {
+                observation.started(candidate);
+            }
+            metrics.recordLockConsumerConcurrency(
+                    consumers.values().stream().mapToInt(DefaultMQPushConsumer::getConsumeThreadMax).sum());
             LOGGER.atInfo().addKeyValue("event", "lock_consumer_started")
-                    .addKeyValue("consumer_group", properties.consumerGroup())
-                    .addKeyValue("consumer_concurrency", candidate.getConsumeThreadMax())
-                    .log("锁票消费订阅已启动");
+                    .addKeyValue("consumer_group", candidate.getConsumerGroup()).addKeyValue("tag", subscription.tag())
+                    .addKeyValue("consumer_concurrency", candidate.getConsumeThreadMax()).log("业务消费订阅已启动");
         } catch (MQClientException | RuntimeException failure) {
             candidate.shutdown();
-            LOGGER.atWarn().setCause(failure).log("锁票消费订阅待重试");
+            LOGGER.atWarn().addKeyValue("consumer_group", subscription.group()).setCause(failure).log("消费订阅待重试");
         }
+    }
+
+    /**
+     * 校验交付标签，在组内回调线程进入正确的主库事务资源。
+     * @param subscription 当前监听器绑定的订阅
+     * @param message Broker 交付的单条消息
+     * @return 业务提交后的确认或重投建议
+     */
+    ConsumeConcurrentlyStatus dispatch(Subscription subscription, MessageExt message) {
+        if (!subscription.accepts(message.getTags())) {
+            return ConsumeConcurrentlyStatus.RECONSUME_LATER;
+        }
+        return settings.mode() == ConsumerSettings.Mode.SHARED ? observe(message)
+                : ConsumerDataSource.deliver(subscription.tag(), () -> observe(message));
     }
 
     /**
@@ -145,17 +179,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
                 return Acknowledgement.RETRY;
             }
         }
-        if (!slots.tryAcquire()) {
-            return Acknowledgement.RETRY;
-        }
-        diagnostics.ifPresent(LockConsumerDiagnostics::permitAcquired);
-        OrderLockResult result;
-        try {
-            result = locks.lockTicket(message.purchaseRequestId());
-        } finally {
-            diagnostics.ifPresent(LockConsumerDiagnostics::permitReleased);
-            slots.release();
-        }
+        OrderLockResult result = locks.lockTicket(message.purchaseRequestId());
         if (!(result instanceof OrderLockResult.Terminal terminal)) {
             return Acknowledgement.RETRY;
         }
@@ -169,7 +193,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
     }
 
     /**
-     * 按消息标签区分已确认和待重投的消费，使用同一线程上限。
+     * 按消息标签区分已确认和待重投的消费，观察本组处理结果。
      * @param delivery 平台内部消息
      * @return 消费者向 Broker 返回的结果
      */
@@ -206,14 +230,11 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
             }
             if (!"LOCK_ORDER".equals(delivery.getTags())) {
                 var handler = handlers.get(delivery.getTags());
-                if (handler == null || !slots.tryAcquire())
+                if (handler == null) {
                     return ConsumeConcurrentlyStatus.RECONSUME_LATER;
-                try {
-                    return handler.handle(raw) ? ConsumeConcurrentlyStatus.CONSUME_SUCCESS
-                            : ConsumeConcurrentlyStatus.RECONSUME_LATER;
-                } finally {
-                    slots.release();
                 }
+                return handler.handle(raw) ? ConsumeConcurrentlyStatus.CONSUME_SUCCESS
+                        : ConsumeConcurrentlyStatus.RECONSUME_LATER;
             }
             requestId = UUID.fromString(raw);
             if (requestId.version() != 4 || requestId.variant() != 2 || !requestId.toString().equals(raw)) {
@@ -256,7 +277,8 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
         }
         metrics.recordEvent(OperationalEvent.MESSAGE_REDELIVERY_EXHAUSTED);
         LOGGER.atError().addKeyValue("event", "purchase_message_exhausted").addKeyValue("message_id", messageId)
-                .addKeyValue("purchase_request_id", requestId).addKeyValue("consumer_group", properties.consumerGroup())
+                .addKeyValue("purchase_request_id", requestId)
+                .addKeyValue("consumer_group", settings.subscriptions(properties).getFirst().group())
                 .log("锁票消息已达到死信重投上限");
     }
 
@@ -280,9 +302,8 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
     @PreDestroy
     synchronized void stopSubscription() {
         stopped = true;
-        if (consumer != null) {
-            consumer.shutdown();
-            metrics.recordLockConsumerConcurrency(0);
-        }
+        consumers.values().forEach(DefaultMQPushConsumer::shutdown);
+        consumers.clear();
+        metrics.recordLockConsumerConcurrency(0);
     }
 }

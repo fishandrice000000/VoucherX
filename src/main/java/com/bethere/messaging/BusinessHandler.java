@@ -1,6 +1,6 @@
 package com.bethere.messaging;
 
-/** 根据 RocketMQ 消息类型定位原业务记录，处理进入共用后台并发预算。 */
+/** 根据 RocketMQ 消息类型定位原业务记录，处理在该订阅的回调线程和数据库资源上执行。 */
 public interface BusinessHandler {
     /**
      * 返回处理器订阅的标签。

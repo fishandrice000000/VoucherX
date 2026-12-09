@@ -8,12 +8,12 @@ import org.springframework.transaction.annotation.Transactional;
 /** 在关单或停止出票的原事务内释放原桶，并持久通知入口按同场次主库余额重建。 */
 @Service
 public class OrderInventoryReturn {
-    /** 与结算、出票事务共享普通数据源。 */
+    /** 与关单或出票调用方共享同一事务连接。 */
     private final JdbcTemplate jdbc;
 
     /**
      * 装配平台主库。
-     * @param jdbc 普通池 SQL 入口
+     * @param jdbc 绑定调用方事务的 SQL 入口
      */
     public OrderInventoryReturn(JdbcTemplate jdbc) {
         this.jdbc = jdbc;

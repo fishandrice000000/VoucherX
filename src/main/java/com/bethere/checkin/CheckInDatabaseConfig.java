@@ -50,6 +50,7 @@ class CheckInDatabaseConfig {
         HikariDataSource primary = ordinary.unwrap(HikariDataSource.class);
         HikariDataSource pool = DataSourceBuilder.derivedFrom(primary).type(HikariDataSource.class).build();
         pool.setDataSourceProperties(primary.getDataSourceProperties());
+        pool.addDataSourceProperty("connectionAttributes", "bt_pool:checkin");
         pool.setPoolName("bethere-checkin");
         pool.setMaximumPoolSize(properties.maximumPoolSize());
         pool.setMinimumIdle(properties.minimumIdle());

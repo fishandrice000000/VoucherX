@@ -27,6 +27,23 @@ bethere.dev-auth.credentials[1].role=user
 bethere.dev-auth.credentials[1].user-id=102
 ```
 
+## MQ 消费资源与切换
+
+平台默认启用 `bethere.background.mode=isolated`。购票、查询、付款 HTTP、渠道回调收悉和巡检借普通池，验票与验票号查询借验票池。其余三个池连接同一个平台 MySQL。
+
+| 入口 | 线程 | 最小空闲 / 最大连接 | 配置前缀 |
+| --- | ---: | ---: | --- |
+| 普通 | — | 12 / 24 | `spring.datasource.hikari` |
+| 锁票 | 16 | 10 / 16 | `bethere.background.lock-order` |
+| 确认收款 | 8 | 5 / 8 | `bethere.background.payment-notice` |
+| 出票 | 8 | 5 / 8 | `bethere.background.issue-ticket` |
+| 验票 | — | 0 / 4 | `bethere.check-in.datasource.hikari` |
+| Mock 渠道 MySQL | — | 2 / 64 | Mock 进程的 `spring.datasource.hikari` |
+
+各池均可设置 `minimum-idle`、`maximum-pool-size`。三路消费分别设置 `concurrency`。同制品切为 `bethere.background.mode=shared` 后，只启用原通配组 G 和普通池，验票继续独立。共享线程默认 18，普通池默认 32 / 40。共享扩容在外部配置另设 `bethere.background.concurrency=32` 和 `spring.datasource.hikari.maximum-pool-size=56`。实际池预算见启动日志 `BETHERE_RUNTIME_SETTINGS`，SDK 的各组线程及标签见 `lock_consumer_started`。
+
+G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一主题注册 G-lock-order、G-payment-notice 和 G-issue-ticket，分别订阅 LOCK_ORDER、PAYMENT_NOTICE 和 ISSUE_TICKET。切换或回退前记录旧组每队列位点、在途回调和三类待办，暂停新购票放量，等待在途完成并停止旧模式的全部实例。以新配置重启，核实各组订阅、队列分配及池预算，确认原号补投持续推进后恢复放量。各组续用自己的位点，新组从 Broker 保留区间起点读取。旧组重试及死信按旧组核对；空窗遗留的申请、通知和已付款订单由主库巡检分别按原号补投。
+
 ## 场次发布
 
 主办方凭 Bearer 令牌调用 `POST /api/organizer/sessions`。先在主办方表创建对应 ID。票价以分计，售票和入场窗口均含开始、不含结束。

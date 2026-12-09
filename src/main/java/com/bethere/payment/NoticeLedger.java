@@ -15,7 +15,7 @@ import tools.jackson.databind.ObjectMapper;
 /** 先收悉未签名的渠道通知，再在消费事务按已登记的 P 核对资金。 */
 @Service
 public class NoticeLedger {
-    /** 平台普通数据源。 */
+    /** 绑定收悉或消费事务的主库 SQL 入口。 */
     private final JdbcClient db;
     /** 原单锁及通用支付裁决。 */
     private final PaymentLedger ledger;

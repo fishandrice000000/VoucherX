@@ -91,6 +91,7 @@ import tools.jackson.databind.ObjectMapper;
 @SpringBootTest(classes = { BeThereApplication.class,
         PurchaseDeliveryIT.Fixtures.class }, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
                 "spring.profiles.active=test",
+                "bethere.background.mode=shared",
                 "bethere.dev-auth.credentials[0].token=organizer-fixture",
                 "bethere.dev-auth.credentials[0].role=ORGANIZER",
                 "bethere.dev-auth.credentials[0].organizer-id=900",

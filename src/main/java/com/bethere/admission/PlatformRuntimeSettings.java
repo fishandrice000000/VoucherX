@@ -14,6 +14,8 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import com.bethere.order.OrderPaymentWindow;
+import com.bethere.messaging.ConsumerSettings;
+import com.bethere.messaging.ConsumerDataSource;
 import com.bethere.order.lock.LockDeliveryProperties;
 import com.bethere.payment.PaymentSettings;
 import com.bethere.purchase.PurchaseProcessingProperties;
@@ -61,6 +63,19 @@ public class PlatformRuntimeSettings {
         out.put("bethere.inventory.default-bucket-count", inventory.defaultBucketCount());
         out.put("bethere.inventory.max-bucket-count", inventory.maxBucketCount());
         out.put("bethere.inventory.max-bucket-attempts", processing.maxBucketAttempts());
+        var background = app.getBean(ConsumerSettings.class);
+        out.put("bethere.background.mode", background.mode().name().toLowerCase(Locale.ROOT));
+        out.put("bethere.background.subscriptions", background.subscriptions(mq));
+        if (background.mode() == ConsumerSettings.Mode.ISOLATED) {
+            var targets = app.getBean(ConsumerDataSource.class).getResolvedDataSources();
+            for (String tag : ConsumerSettings.TAGS) {
+                String prefix = "bethere.background." + ConsumerSettings.name(tag) + ".";
+                var pool = targets.get(tag).unwrap(HikariDataSource.class);
+                out.put(prefix + "maximum-pool-size", pool.getMaximumPoolSize());
+                out.put(prefix + "minimum-idle", pool.getMinimumIdle());
+                out.put(prefix + "concurrency", background.lane(tag).concurrency());
+            }
+        }
         out.put("bethere.background.concurrency", mq.consumerConcurrency());
         out.put("bethere.redis.command-timeout", redis.timeout());
         out.put("bethere.mq.send-timeout", mq.sendTimeout());

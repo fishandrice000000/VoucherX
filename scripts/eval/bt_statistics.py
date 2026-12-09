@@ -22,9 +22,11 @@ STAGES = (
     "serverFirstReceivedNs",
     "acceptedNs",
     "lockCommitNs",
+    "firstPaymentSentNs",
     "paidNs",
     "confirmedNs",
     "issuedNs",
+    "issueCommitNs",
     "seenLockNs",
     "seenTicketNs",
 )
@@ -126,6 +128,11 @@ def compact(report, source):
             if k in lat
         },
         overWindow={k: len(v) for k, v in m.get("overWindow", {}).items()},
+        paymentFulfillment={
+            phase: {k: (len(v) if isinstance(v, list) else v) for k, v in values.items()
+                    if not isinstance(v, dict)}
+            for phase, values in m.get("paymentFulfillment", {}).items()
+        },
         quantiles=dict(quantiles(m)),
         phaseDurationsMs=m.get("phaseDurationsMs", {}),
     )
@@ -319,6 +326,15 @@ def markdown(stats):
             for name, g in sorted(r["traffic"].items())
         ],
     )
+    fulfillment = [
+        [i, phase, *(values[k] for k in ("paymentSent", "channelPaid", "paidAndIssued",
+                                         "sentWithoutTicket", "paidWithoutTicket", "missingIssueCommit"))]
+        for i, r in enumerate(rows, 1)
+        for phase, values in r.get("paymentFulfillment", {}).items()
+    ]
+    if fulfillment:
+        section("付款与出票", ["编号", "购票阶段", "付款实发原单", "渠道实收", "实收且出票",
+                            "付款后无票", "实收后无票", "已出票缺提交事件"], fulfillment)
     section(
         "逐场分位数",
         ["编号", "指标", "N", "P50", "P99", "最大", "超门槛数"],

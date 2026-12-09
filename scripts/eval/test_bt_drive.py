@@ -161,6 +161,51 @@ class ParallelDriverTests(unittest.TestCase):
 
 
 class PaymentObservationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_visible_lock_pays_once_and_stops_before_ticket_poll(self):
+        from unittest.mock import AsyncMock
+        from bt_drive import Experiment
+
+        for batch in ("bt-002", "bt-003"):
+            with self.subTest(batch=batch), tempfile.TemporaryDirectory() as tmp:
+                t = trial_config(batch, 1)
+                r = make_row(t, "purchase", 0, 0, "formal")
+                client = AsyncMock()
+                now = time.time_ns()
+                pending = dict(requestId=r["requestId"], progress="PENDING")
+                locked = dict(pending, progress="AWAITING_PAYMENT", order={"id": 13})
+                client.call.side_effect = [
+                    dict(status=200, body=pending, returnedNs=now + 300_000_000),
+                    dict(status=200, body=locked, returnedNs=now + 600_000_000),
+                    dict(status=0, body={"error": "TimeoutError"}, sentNs=now + 610_000_000,
+                         returnedNs=now + 4_610_000_000),
+                ]
+                exp = Experiment(client, AsyncMock(), t, 1, 1, Path(tmp))
+                self.addCleanup(exp.witness.close)
+                self.addCleanup(exp.outcomes.close)
+                exp.deadline = now + 10_000_000_000
+                await exp.follow(r, True, received=now)
+                calls = client.call.await_args_list
+                self.assertEqual(["poll-1", "poll-2", "pay"], [call.args[1] for call in calls])
+                self.assertEqual([now + 250_000_000, now + 550_000_000], [c.kwargs["planned"] for c in calls[:2]])
+                self.assertEqual("/api/orders/13/payments", calls[2].args[3])
+
+    async def test_late_channel_charge_extends_issue_observation_without_http(self):
+        from unittest.mock import AsyncMock
+        from bt_drive import Experiment, NS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stores = AsyncMock()
+            stores.sql.side_effect = ["10", "20", "20"]
+            exp = Experiment(AsyncMock(), stores, trial_config("bt-002", 1), 1, 1, Path(tmp))
+            self.addCleanup(exp.witness.close)
+            self.addCleanup(exp.outcomes.close)
+            exp.payments["R"] = {"sentNs": 9 * NS}
+            with patch("bt_drive.time.time_ns", side_effect=[12 * NS, 70 * NS, 80 * NS]), patch("bt_drive.until") as wait:
+                obs = await exp.wait_for_issue_commits()
+            self.assertEqual([70 * NS, 80 * NS], [c.args[0] for c in wait.await_args_list])
+            self.assertEqual(80 * NS, obs["deadlineNs"])
+            exp.d.call.assert_not_awaited()
+
     async def test_recovery_deadline_uses_actual_matching_proxy_close(self):
         from bt_drive import observed_wire_release
 

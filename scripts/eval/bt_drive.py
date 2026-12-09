@@ -220,27 +220,48 @@ class Experiment:
                 if payment_gate is not None:
                     await payment_gate.wait()
                 payment = await self.pay(r, order["id"])
+                if not self.t["load"]["pollAfterPayment"]:
+                    self.result(r, "payment-request-finished", body)
+                    return
                 previous = payment["returnedNs"]
                 flag = True
             elif p in ("FAILED", "CLOSED", "REFUNDED", "ISSUED", "CHECKED_IN"):
                 if self.t["kind"] == "smoke" and p == "ISSUED":
-                    gate = await self.d.call(
-                        r,
-                        "gate",
-                        "POST",
-                        "/api/organizer/check-ins",
-                        dict(ticketId=order["ticketId"], requestNo=r["checkInNo"]),
-                    )
-                    if gate["body"].get("ticketId") != order["ticketId"]:
-                        raise ValueError(("smoke-gate", gate))
-                    verify = await self.d.call(
-                        r, "gate-lookup", "GET", "/api/organizer/check-ins?requestNo=" + r["checkInNo"]
-                    )
-                    if verify["body"] != gate["body"]:
-                        raise ValueError(("smoke-gate-replay", verify))
+                    await self.check_smoke_ticket(r, order)
                 self.result(r, p, body)
                 return
         self.result(r, "unknown")
+
+    async def check_smoke_ticket(self, r, order):
+        gate = await self.d.call(
+            r,
+            "gate",
+            "POST",
+            "/api/organizer/check-ins",
+            dict(ticketId=order["ticketId"], requestNo=r["checkInNo"]),
+        )
+        if gate["body"].get("ticketId") != order["ticketId"]:
+            raise ValueError(("smoke-gate", gate))
+        verify = await self.d.call(
+            r, "gate-lookup", "GET", "/api/organizer/check-ins?requestNo=" + r["checkInNo"]
+        )
+        if verify["body"] != gate["body"]:
+            raise ValueError(("smoke-gate-replay", verify))
+
+    async def wait_for_issue_commits(self):
+        """派生付款均已结束。按最后一次实发与渠道最后实收留足观察期，迟到实收延长观察。"""
+        last_send = max((r["sentNs"] for r in self.payments.values() if r.get("sentNs")), default=0)
+        while True:
+            value = await self.stores.sql("SELECT COALESCE(MAX(paid_at),0) FROM channel_payment", "channel-mysql")
+            last_paid = int(Decimal(value) * NS)
+            deadline = max(last_send, last_paid) + 60 * NS
+            observed = time.time_ns()
+            if observed >= deadline:
+                return dict(
+                    lastPaymentSentNs=last_send, lastChannelPaidNs=last_paid,
+                    deadlineNs=deadline, observedNs=observed,
+                )
+            await until(deadline)
 
     async def pay(self, r, order, primary=False, planned=None, stop=None):
         act = "payment" if primary else "pay"
@@ -546,7 +567,7 @@ async def execute(args):
         else:
             await exp.dispatch(formal, epoch, stop)
         await until(stop)
-        if b != "bt-005" and (
+        if t["load"]["pollAfterPayment"] and b != "bt-005" and (
             exp.payments or b in ("bt-001", "bt-002", "bt-003", "bt-006", "bt-007", "bt-008", "bt-009")
         ):
             # 读取渠道账本的实际最后到账时刻。新到账可延长观察，HTTP 首次回复时间不参与截止。
@@ -562,6 +583,20 @@ async def execute(args):
 
             await observe_payments()
         await exp.close_tasks()
+        issue_observation = None
+        if not t["load"]["pollAfterPayment"]:
+            issue_observation = await exp.wait_for_issue_commits()
+            if t["kind"] == "smoke":
+                (r,) = formal
+                receipt = await d.call(r, "smoke-ticket-get", "GET", "/api/purchase-requests/" + r["requestId"])
+                body = receipt["body"]
+                if (
+                    receipt["status"] != 200 or body.get("requestId") != r["requestId"]
+                    or body.get("progress") != "ISSUED"
+                ):
+                    raise ValueError(("smoke-ticket-after-drain", receipt))
+                await exp.check_smoke_ticket(r, body["order"])
+                exp.result(r, "ISSUED", body)
         if b == "bt-004":
             # 后置查回逐笔送达，30 秒锁票裁决截止仍由快照与提交证据单独评分。
             for pos in range(0, len(exp.late), 200):
@@ -617,7 +652,8 @@ async def execute(args):
         await exp.settle_payments()
         write_json(
             out / "drain.json",
-            dict(atNs=time.time_ns(), unresolved=sorted(exp.unresolved), driverErrors=exp.failures),
+            dict(atNs=time.time_ns(), unresolved=sorted(exp.unresolved), driverErrors=exp.failures,
+                 issueObservation=issue_observation),
         )
         if exp.failures:
             raise RuntimeError(exp.failures[:3])

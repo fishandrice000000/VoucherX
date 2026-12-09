@@ -28,6 +28,8 @@ class RawFixture:
         (path / "snapshot").mkdir()
         (path / "client").mkdir()
         self.trial = trial_config("bt-003", 1, "smoke")
+        # 早期原件缺少该字段，按付款后主动查票的协议复算。
+        del self.trial["load"]["pollAfterPayment"]
         (row,) = arrivals(self.trial)
         self.rid = rid = row["requestId"]
         self.row = row
@@ -180,6 +182,58 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual(47, report["originals"][f.rid]["ticketId"])
             self.assertEqual(1, report["business"]["ledger"]["bucketBalances"][0]["issued"])
             self.assertEqual("not-applicable", report["performance"]["verdict"])
+
+    def test_issue_commit_durations_without_client_ticket_get(self):
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            f = RawFixture(p)
+            f.trial["load"]["pollAfterPayment"] = False
+            write(p / "trial.json", f.trial)
+            lookup = f.calls[-1]
+            lookup["body"]["order"]["ticketId"] = None
+            lookup["body"]["progress"] = "AWAITING_PAYMENT"
+            lookup.update(plannedNs=3 * NS, sentNs=3 * NS, returnedNs=3 * NS + MS)
+            pay = dict(f.row, actionId="payment-one", action="pay", method="POST", path="/api/orders/13/payments",
+                       attemptId="A", status=0, body={"error": "TimeoutError"}, plannedNs=4 * NS,
+                       sentNs=4 * NS, returnedNs=8 * NS)
+            write(p / "client/actions.jsonl", [lookup, pay])
+            write(p / "client/http.jsonl", [*f.calls, pay])
+            with (p / "platform.log").open("a") as dst:
+                for event in (dict(event="http_received", actionId=pay["actionId"], atNs=4 * NS),
+                              dict(event="ticket_issued", orderId=13, atNs=10 * NS + MS)):
+                    dst.write("BETHERE_EVAL " + json.dumps(event) + "\n")
+            write(p / "clock.jsonl", [dict(ns=j * NS, monoNs=j * NS) for j in (0, 2, 68)])
+            obs = dict(lastPaymentSentNs=4 * NS, lastChannelPaidNs=8 * NS, deadlineNs=68 * NS, observedNs=68 * NS)
+            write(p / "client/drain.json", dict(atNs=68 * NS, issueObservation=obs))
+            report = Round(p).build()
+            self.assertEqual([], report["measurement"]["issues"] + report["business"]["issues"])
+            metrics = report["metrics"]["paymentFulfillment"]["formal"]
+            self.assertEqual((6001, 2001), (metrics["firstPaymentToIssueMs"]["p99"], metrics["paidToIssueMs"]["p50"]))
+            self.assertIsNone(report["metrics"]["latencyMs"]["paidToFirstVisible"])
+            self.assertEqual([], metrics["sentWithoutTicket"])
+
+            write(p / "clock.jsonl", [dict(ns=0, monoNs=0), dict(ns=68 * NS, monoNs=67 * NS)])
+            report = Round(p).build()
+            self.assertEqual(0, report["metrics"]["paymentFulfillment"]["formal"]["firstPaymentToIssueMs"]["n"])
+            self.assertFalse(report["measurement"]["pass"])
+            write(p / "clock.jsonl", [dict(ns=j * NS, monoNs=j * NS) for j in (0, 2, 68)])
+            repeated = dict(lookup, sentNs=8 * NS, action="ticket-poll-2", actionId="forbidden")
+            write(p / "client/http.jsonl", [*f.calls, pay, repeated])
+            report = Round(p).build()
+            self.assertIn("unexpected-ticket-poll", {i["issue"] for i in report["measurement"]["issues"]})
+            write(p / "client/http.jsonl", [*f.calls, pay])
+
+            platform = json.loads((p / "snapshot/platform.json").read_text())
+            platform["tickets"].clear()
+            write(p / "snapshot/platform.json", platform)
+            obs["observedNs"] -= 1
+            write(p / "client/drain.json", dict(atNs=68 * NS, issueObservation=obs))
+            report = Round(p).build()
+            metrics = report["metrics"]["paymentFulfillment"]["formal"]
+            self.assertEqual(([f.rid], [f.rid], 0), (metrics["paidWithoutTicket"], metrics["sentWithoutTicket"],
+                                                      metrics["firstPaymentToIssueMs"]["n"]))
+            self.assertFalse(report["business"]["pass"])
+            self.assertIn("incomplete-issue-observation", {i["issue"] for i in report["measurement"]["issues"]})
 
     def test_synthetic_defects_return_ids_and_preserve_failed_report(self):
         with TemporaryDirectory() as d:
@@ -525,6 +579,16 @@ class ScoreTest(unittest.TestCase):
                 "mock-channel-1 | 1970-01-01T08:00:02.123+08:00 INFO [x] com.bethere.mock.ChannelHttp : operation=pay payment=P attempt=A\n"
             )
             self.assertEqual(list(mock_receipts(p)), [dict(paymentId="P", attemptId="A", atNs=2123000000)])
+
+    def test_polling_workloads_cannot_form_a_pair(self):
+        reports = [
+            dict(trial=trial_config("bt-002", i), inputHash="X", metrics={}, measurement={"pass": True},
+                 business={"pass": True}, performance={"verdict": "pass"})
+            for i in (1, 2)
+        ]
+        del reports[0]["trial"]["load"]["pollAfterPayment"]
+        group = compare(reports)["groups"][0]
+        self.assertEqual(("different-ticket-polling", []), (group["status"], group["comparisons"]))
 
     def test_comparison_excludes_invalid_round_and_duplicate_rerun(self):
         def make(i, calls):

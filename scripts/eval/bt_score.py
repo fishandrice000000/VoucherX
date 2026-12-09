@@ -104,6 +104,7 @@ class Round:
         self.extra = {}
         self.trial = read_json(root / "trial.json")
         self.batch = self.trial["batch"]
+        self.poll_after_payment = self.trial["load"].get("pollAfterPayment", True)
         directed = self.trial["kind"] == "directed"
         self.case = self.file("client/case.json", {}) if directed else {}
         # 定向组件只产生逐单和测试回执，没有常规定速到达计划。
@@ -202,8 +203,13 @@ class Round:
         span = (max(offsets) - min(offsets)) / MS if offsets else None
         samples = [realtime(r) for r in points if "monoNs" in r]
         # 采集器每 250 ms 取一次时间对；覆盖到本轮停发或定向观察终点所在的采样周期。
+        start, end = self.begin, self.stop
+        if not self.poll_after_payment:
+            start = self.run.get("warmupStartNs", start)
+            drain = self.file("client/drain.json", {})
+            end = max(end, (drain.get("issueObservation") or {}).get("observedNs", 0))
         covers = bool(
-            samples and min(samples) <= self.begin + 250 * MS and max(samples) >= self.stop - 250 * MS
+            samples and min(samples) <= start + 250 * MS and max(samples) >= end - 250 * MS
         )
         ok = bool(
             covers and gaps and len(offsets) == len(points) and max(gaps) <= 10 and clock_check(clocks, 10)
@@ -263,6 +269,8 @@ class Round:
         )
         for aid in sorted(plan.keys() | sent.keys()):
             row = plan.get(aid) or sent[aid]
+            if not self.poll_after_payment and lane(row) == "ticket-poll":
+                self.problem("unexpected-ticket-poll", row["requestId"], aid)
             g = groups[row["phase"] + "/" + lane(row)]
             epoch = self.run.get("warmupEpochNs", self.begin) if row["phase"] == "warmup" else self.begin
             expect = row["plannedNs"] if "plannedNs" in row else epoch + row["offsetUs"] * 1000
@@ -346,6 +354,12 @@ class Round:
             ticket = self.tickets.get(oid, {})
             submit = [x for x in active_calls if x["action"] == "purchase"]
             clicks = [x for x in active_calls if x["action"] in ("pay", "payment", "restore-pay")]
+            first_pay = first(clicks, "sentNs")
+            if not self.poll_after_payment and first_pay is not None:
+                for c in polls:
+                    smoke_read = self.trial["kind"] == "smoke" and c["action"] == "smoke-ticket-get"
+                    if c["sentNs"] >= first_pay and not smoke_read and lane(c) != "ticket-poll":
+                        self.problem("unexpected-post-payment-get", rid, identity(c))
             if (
                 clicks
                 and channel.get("paid_at") is not None
@@ -414,7 +428,7 @@ class Round:
                 "sessionId": request.get("session_id"),
                 "orderId": oid,
                 "plannedActionIds": [identity(c) for c in submit],
-                "firstPaymentSentNs": first(clicks, "sentNs"),
+                "firstPaymentSentNs": first_pay,
                 "paidAttemptIds": sorted(paid_attempts[p.get("payment_id")]),
                 "failureCommitNs": failure_commit,
                 "confirmedCommitNs": first(confirms[oid], "atNs"),
@@ -543,13 +557,14 @@ class Round:
             ),
             "firstCheckin": {"sent": len(healthy_gate), "correct": len(gate_success)},
         }
-        waiting = [
-            k for k, r in stages.items() if r["firstPaymentSentNs"] and r["paidNs"] and not r["seenTicketNs"]
-        ]
-        self.extra["latencyMs"]["paidButNeverSeen"] = waiting
-        if healthy and waiting:
-            self.problem("paid-original-ticket-not-visible", *waiting, business=True)
-        if self.batch == "bt-004":
+        if self.poll_after_payment:
+            waiting = [
+                k for k, r in stages.items() if r["firstPaymentSentNs"] and r["paidNs"] and not r["seenTicketNs"]
+            ]
+            self.extra["latencyMs"]["paidButNeverSeen"] = waiting
+            if healthy and waiting:
+                self.problem("paid-original-ticket-not-visible", *waiting, business=True)
+        if self.batch == "bt-004" or not self.poll_after_payment:
             self.extra["latencyMs"]["paidToFirstVisible"] = None
         if (self.root / "client/drain.json").exists():
             observed = self.file("client/drain.json", {})
@@ -574,6 +589,81 @@ class Round:
             else [],
         }
 
+    def payment_fulfillment(self, stages):
+        """按首次购票所属阶段统计付款起发至出票提交，保留付款或履约不完整的原号。"""
+
+        def duration(ids, start):
+            samples = []
+            if self.clock_ok:
+                for rid in sorted(ids):
+                    ms = delta_ms(stages[rid]["issueCommitNs"], stages[rid][start])
+                    if ms < 0:
+                        if not self.poll_after_payment:
+                            self.problem("negative-issue-duration", rid, start)
+                    else:
+                        samples.append(ms)
+            return distribution(samples)
+
+        ticket_counts = Counter(ticket["order_id"] for ticket in self.platform["tickets"])
+        commits = Counter(event["orderId"] for event in self.event["ticket_issued"])
+        phases = {}
+        for phase in ("warmup", "formal", "valley"):
+            rows = {rid: stages[rid] for rid, plan in self.new_plan.items() if plan["phase"] == phase}
+            clicked = {rid for rid, row in rows.items() if row["firstPaymentSentNs"] is not None}
+            paid = {rid for rid, row in rows.items() if row["paidNs"] is not None}
+            issued = {rid for rid, row in rows.items() if row["ticketId"] is not None}
+            complete = {
+                rid for rid in issued & paid
+                if ticket_counts[rows[rid]["orderId"]] == commits[rows[rid]["orderId"]] == 1
+            }
+            missing_commit = sorted(rid for rid in issued & paid if rows[rid]["issueCommitNs"] is None)
+            ambiguous = sorted((issued & paid) - complete - set(missing_commit))
+            if not self.poll_after_payment:
+                if missing_commit:
+                    self.problem("missing-ticket-issue-commit", *missing_commit)
+                if ambiguous:
+                    self.problem("ambiguous-ticket-issue", *ambiguous)
+                if paid - clicked:
+                    self.problem("missing-payment-dispatch", *sorted(paid - clicked))
+            payments = [
+                call for rid in clicked for call in self.call_by_request[rid]
+                if call["action"] == "pay" and call.get("sentNs") is not None
+            ]
+            phases[phase] = dict(
+                paymentSent=len(clicked), channelPaid=len(paid), paidAndIssued=len(paid & issued),
+                sentWithoutTicket=sorted(clicked - issued), paidWithoutTicket=sorted(paid - issued),
+                missingIssueCommit=missing_commit, ambiguousIssue=ambiguous,
+                paymentNoResponse=sum(not call["status"] for call in payments),
+                paymentHttpMs=distribution(
+                    delta_ms(c.get("returnedNs"), c["sentNs"]) for c in payments if c["status"]
+                ),
+                firstPaymentToIssueMs=duration(complete & clicked, "firstPaymentSentNs"),
+                paidToIssueMs=duration(complete, "paidNs"),
+            )
+        self.extra["paymentFulfillment"] = phases
+        if self.poll_after_payment:
+            return
+        drain = self.file("client/drain.json", {})
+        observation = drain.get("issueObservation") or {}
+        last_send = max((r["firstPaymentSentNs"] or 0 for r in stages.values()), default=0)
+        last_paid = max((db_ns(c.get("paid_at")) or 0 for c in self.channel["channel"]), default=0)
+        deadline = max(last_send, last_paid) + 60 * NS
+        if (
+            observation.get("lastChannelPaidNs") != last_paid
+            or observation.get("lastPaymentSentNs") != last_send
+            or observation.get("deadlineNs") != deadline
+            or not deadline <= observation.get("observedNs", 0) <= drain.get("atNs", 0)
+        ):
+            self.problem("incomplete-issue-observation")
+        if self.clock_ok:
+            cutoff = last_paid + 60 * NS
+            over_window = sorted(
+                rid for rid, row in stages.items()
+                if rid in self.new_plan and row["paidNs"] is not None
+                and (row["issueCommitNs"] is None or row["issueCommitNs"] > cutoff)
+            )
+            self.extra["overWindow"]["fulfillment"] = over_window
+
     def build(self):
         from bt_score_batches import batch_metrics
 
@@ -582,6 +672,8 @@ class Round:
         traffic = self.traffic()
         rows = self.stages()
         self.performance(rows)
+        if self.batch in ("bt-002", "bt-003"):
+            self.payment_fulfillment(rows)
         from bt_score_environment import environment
 
         environment(self)

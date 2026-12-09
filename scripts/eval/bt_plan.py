@@ -159,6 +159,7 @@ def trial_config(batch, trial, kind="formal", case=None):
             purchasePerSecond=3000 if n == 10 else 1000 if n == 4 else 175,
             gatePerSecond=60 if n == 10 else 0 if n in (4, 9) else 10,
             pollMs=250,
+            pollAfterPayment=n not in (2, 3),
             httpTimeoutMs=4000,
             maxInflight=256,
             paymentInflight=128,

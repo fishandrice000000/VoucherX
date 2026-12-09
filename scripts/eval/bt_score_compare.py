@@ -30,6 +30,8 @@ def difference(reference, comparison):
 METRICS = {
     "entryAcceptedP99": ("latencyMs", "entry", "accepted", "p99"),
     "entryBusyP99": ("latencyMs", "entry", "busy", "p99"),
+    "firstPaymentToIssueP99": ("paymentFulfillment", "formal", "firstPaymentToIssueMs", "p99"),
+    "paidToIssueP99": ("paymentFulfillment", "formal", "paidToIssueMs", "p99"),
     "paidToVisibleP99": ("latencyMs", "paidToFirstVisible", "p99"),
     "formalTps": ("windows", "formal", "tps"),
     "formalCommitCount": ("windows", "formal", "commitCount"),
@@ -94,6 +96,9 @@ def compare(reports):
             continue
         if len({r["inputHash"] for r in formal}) != 1:
             pair["status"] = "different-input"
+            continue
+        if len({r["trial"]["load"].get("pollAfterPayment", True) for r in formal}) != 1:
+            pair["status"] = "different-ticket-polling"
             continue
         environments = [r["metrics"].get("environment") for r in formal]
         if any(environments):

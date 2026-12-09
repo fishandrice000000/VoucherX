@@ -507,13 +507,19 @@ def random_workload(s, rows):
     s.extra["protectionReasons"] = dict(
         Counter(e["reason"] for e in s.event["reserve_overload"] if in_window(e["atNs"], s.begin, s.end))
     )
+    check_first_payments(s, rows)
+
+
+def check_first_payments(s, rows):
     for rid in s.new_plan:
         polls = [
             c for c in s.call_by_request[rid] if c["method"] == "GET" and body(c).get("requestId") == rid
         ]
         pending = [c for c in polls if body(c).get("progress") == "AWAITING_PAYMENT"]
         pays = [c for c in s.call_by_request[rid] if c["action"] == "pay"]
-        if len(pays) != int(bool(pending)) or (pays and pays[0]["sentNs"] < first(pending, "returnedNs")):
+        if len(pays) != int(bool(pending)) or (
+            pays and (pays[0].get("sentNs") is None or pays[0]["sentNs"] < first(pending, "returnedNs"))
+        ):
             s.problem("pay-on-first-visible-order", rid, len(pays))
         if pays and rows[rid]["paidNs"] is None:
             s.problem("scheduled-payment-unsuccessful", rid, business=True)
@@ -986,6 +992,8 @@ def batch_metrics(s, stages):
         directed(s, stages)
         return
     check_arrivals(s)
+    if kind in ("smoke", "prerun") and not s.poll_after_payment:
+        check_first_payments(s, stages)
     if kind == "smoke":
         if s.batch in ("bt-001", "bt-005") and s.trial["fault"]["kind"] != "none":
             target_tests(s, stages)

@@ -32,7 +32,7 @@ class ConsumerProfileSelection(unittest.TestCase):
             runner = home / "voucherx-runner"
             out = runner / "results/example"
             out.mkdir(parents=True)
-            args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "isolated"]
+            args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "isolated", "--platform-cpus", "8"]
             with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
                   patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
                   patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
@@ -42,6 +42,7 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual([frozen], json.loads((out / "selection.json").read_text()))
             self.assertEqual(frozen, trial.call_args.args[3])
             self.assertEqual("isolated", trial.call_args.args[-1])
+            self.assertEqual(8, trial.call_args.kwargs["platform_cpus"])
 
 
 class ChannelPoolArchive(unittest.TestCase):

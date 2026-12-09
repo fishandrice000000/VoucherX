@@ -96,12 +96,12 @@ def environment(s):
     deploy = s.file("snapshot/deployment.json", {})
     runtime = s.file("runtime.json", {})
     lifecycle = s.file("deployment-phases.json", {})
+    cpu_count = runtime.get("platformCpuCount", 4)
+    if type(cpu_count) is not int or cpu_count not in consumers.PLATFORM_CPU_MASKS:
+        s.problem("platform-cpu-count", cpu_count)
+        cpu_count = 4
     masks = {
-        "platform": "4-7",
-        "mysql": "4-7",
-        "redis": "4-7",
-        "rocketmq-broker": "4-7",
-        "rocketmq-namesrv": "4-7",
+        **dict.fromkeys(consumers.PLATFORM_CPU_ROLES, consumers.PLATFORM_CPU_MASKS[cpu_count]),
         "mock-channel": "20-21",
         "channel-mysql": "22-23",
         "proxy": "10-11",
@@ -116,8 +116,9 @@ def environment(s):
     if len(queues) != 1 or (queues[0].get("readQueueNums"), queues[0].get("writeQueueNums")) != (8, 8):
         s.problem("actual-mq-queues")
     jvm = runtime.get("jvmActual", "")
-    for flag in ("InitialHeapSize=268435456", "MaxHeapSize=805306368", "ActiveProcessorCount=4"):
-        if flag not in jvm:
+    flags = {token.removeprefix("-XX:") for token in jvm.split()}
+    for flag in ("InitialHeapSize=268435456", "MaxHeapSize=805306368", f"ActiveProcessorCount={cpu_count}"):
+        if flag not in flags:
             s.problem("actual-jvm", flag)
     from bt_score_otel import tracing
 

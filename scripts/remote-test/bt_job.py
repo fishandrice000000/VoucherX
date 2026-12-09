@@ -30,13 +30,8 @@ JAR = ROOT / "target/bethere-0.1.0-SNAPSHOT.jar"
 MOCK = ROOT / "mock-channel/target/bethere-mock-channel-0.1.0-SNAPSHOT.jar"
 COMPOSE = HERE / "bt-compose.yaml"
 TOPIC = "BeThere_TicketWork"
-JAVA = ["-Xms256m", "-Xmx768m", "-XX:ActiveProcessorCount=4"]
 MOCK_POOL_MAXIMUM = 64
 MASKS = {
-    "mysql": "4-7",
-    "redis": "4-7",
-    "rocketmq-broker": "4-7",
-    "rocketmq-namesrv": "4-7",
     "channel-mysql": "22-23",
     "mock-channel": "20-21",
     "collector": "10-11",
@@ -98,7 +93,8 @@ def start(stack, log, *args, env=None):
     return proc
 
 
-def inspect_services(compose):
+def inspect_services(compose, platform_mask):
+    expected = {**dict.fromkeys(consumers.PLATFORM_CPU_ROLES, platform_mask), **MASKS}
     ids = output(*compose, "ps", "-q").split()
     info = json.loads(output("docker", "inspect", *ids))
     result = {}
@@ -112,7 +108,7 @@ def inspect_services(compose):
             result[service]["networkMode"] = row["HostConfig"]["NetworkMode"]
             result[service]["callbackUrl"] = next(v.split("=", 1)[1] for v in row["Config"]["Env"]
                                                   if v.startswith("BETHERE_MOCK_CALLBACKURL="))
-        if result[service]["mask"] != MASKS[service]:
+        if result[service]["mask"] != expected[service] or result[service]["configured"] != expected[service]:
             raise RuntimeError(f"CPU 掩码错误 {service} {result[service]}")
     return result
 
@@ -200,8 +196,8 @@ def archive_broker(raw, classes):
     write(raw / "broker-queues.json", list(queues.values()))
 
 
-def freeze_build(classes):
-    stamp = "-Dproject.build.outputTimestamp=" + output("git", "show", "-s", "--format=%ct", "HEAD")
+def freeze_build(classes, build_timestamp=None):
+    stamp = "-Dproject.build.outputTimestamp=" + str(build_timestamp or output("git", "show", "-s", "--format=%ct", "HEAD"))
     run("mvn", "-B", "-ntp", stamp, "-DskipTests", "clean", "package")
     run("mvn", "-B", "-ntp", stamp, "-f", "mock-channel/pom.xml", "-DskipTests", "clean", "package")
     with ZipFile(JAR) as bundle:
@@ -267,7 +263,8 @@ def direct_payment(t):
     return t["batch"] in ("bt-002", "bt-003") and t["kind"] != "directed" and t["fault"]["kind"] == "none"
 
 
-def trial(raw, state, env, t, classes, consumer_profile):
+def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4):
+    platform_mask = consumers.PLATFORM_CPU_MASKS[platform_cpus]
     state.mkdir(mode=0o700, parents=True, exist_ok=False)
     project = "bteval" + secrets.token_hex(8)
     direct = direct_payment(t)
@@ -299,6 +296,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
     otel = raw / "otel"
     otel.mkdir()
     config = dict(
+        BT_PLATFORM_CPU_MASK=platform_mask,
         BT_SOURCE_DIR=ROOT,
         BT_MOCK_TAG=digest(MOCK)[:24],
         BT_UID=os.getuid(),
@@ -371,7 +369,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
     if t["batch"] == "bt-007":
         props["bethere.eval.reserve-uri"] = "redis://127.0.0.1:26390"
     java_env = dict(env, SPRING_APPLICATION_JSON=json.dumps(props))
-    jvm = JAVA.copy()
+    jvm = ["-Xms256m", "-Xmx768m", f"-XX:ActiveProcessorCount={platform_cpus}"]
     if use_otel:
         agent = Path.home() / "voucherx-runner/state/opentelemetry-javaagent-2.28.1.jar"
         if not agent.exists():
@@ -430,7 +428,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
                 raw / "platform.log",
                 "taskset",
                 "-c",
-                "4-7",
+                platform_mask,
                 "java",
                 *jvm,
                 "-jar",
@@ -440,7 +438,9 @@ def trial(raw, state, env, t, classes, consumer_profile):
             )
             until(lambda: api("health").get("status") == "UP", platform)
             until(lambda: consumers.ready(api("lockdiagnostics?broker=false"), requested_app, broker=False), platform)
-            containers = inspect_services(compose)
+            containers = inspect_services(compose, platform_mask)
+            if mask(platform.pid) != platform_mask:
+                raise RuntimeError(f"平台进程 CPU 掩码与请求不符，实际 {mask(platform.pid)}，预期 {platform_mask}")
             proxy_ready = json.loads((raw / "proxy.ready").read_text())
             payment_url = props["bethere.payment.channel-base-url"]
             callback_url = containers["mock-channel"]["callbackUrl"]
@@ -454,6 +454,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
                 paymentChannelUrl=payment_url,
                 callbackUrl=callback_url,
                 paymentHttpListeners=proxy_ready["paymentHttpListeners"],
+                platformCpuCount=platform_cpus,
                 consumerProfile=consumer_profile,
                 proxyForwardWorkers=proxy_ready["forwardWorkers"],
                 rowLockIntervalMs=250,
@@ -595,9 +596,11 @@ def main():
     )
     parser.add_argument("--case")
     parser.add_argument("--consumer-profile", choices=consumers.PROFILES)
+    parser.add_argument("--platform-cpus", type=int, choices=consumers.PLATFORM_CPU_MASKS, default=4)
+    parser.add_argument("--build-timestamp", type=int, help="使用基准制品的 Unix 构建时间戳以复现 JAR 哈希")
     args = parser.parse_args()
-    if args.consumer_profile and (args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
-        parser.error("专项消费配置用于 bt-002 正式第 1 场")
+    if (args.consumer_profile or args.platform_cpus != 4) and (args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
+        parser.error("专项消费及 CPU 配置用于 bt-002 正式第 1 场")
     out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
     runner = Path.home() / "voucherx-runner"
     if out.parent != runner / "results" or ROOT != runner / "src":
@@ -617,13 +620,14 @@ def main():
     work.mkdir(parents=True)
     with TemporaryDirectory(dir=work) as temp:
         classes = Path(temp)
-        freeze_build(classes)
+        freeze_build(classes, args.build_timestamp)
         failures = []
         for t in series:
             key = f"{args.batch}-{args.kind}-{t['trial']:02}" + ("-" + args.case if args.case else "")
             raw = out / key
             try:
-                trial(raw, work / key, os.environ, t, classes, args.consumer_profile or "shared18")
+                trial(raw, work / key, os.environ, t, classes, args.consumer_profile or "shared18",
+                      platform_cpus=args.platform_cpus)
                 code = 0
             except Exception as exc:
                 import traceback

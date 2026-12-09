@@ -1,5 +1,7 @@
 """按试次配置核对 SDK 订阅、八队列和物理连接池，兼容早期共享组原件。"""
 
+PLATFORM_CPU_MASKS = {4: "4-7", 8: "4-7,12-15"}
+PLATFORM_CPU_ROLES = ("platform", "mysql", "redis", "rocketmq-broker", "rocketmq-namesrv")
 TAGS = ("LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET")
 BASE = "bethere.background."
 ORDINARY = "spring.datasource.hikari."

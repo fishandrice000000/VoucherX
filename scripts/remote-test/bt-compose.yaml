@@ -9,7 +9,7 @@ x-mysql: &mysql
 services:
   mysql:
     <<: *mysql
-    cpuset: 4-7
+    cpuset: "${BT_PLATFORM_CPU_MASK:-4-7}"
     environment:
       MYSQL_DATABASE: bethere
       MYSQL_USER: bethere
@@ -46,7 +46,7 @@ services:
       retries: 45
   redis:
     image: redis:7.4-alpine
-    cpuset: 4-7
+    cpuset: "${BT_PLATFORM_CPU_MASK:-4-7}"
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     ports: ["127.0.0.1:26389:6379"]
     volumes: [redis-data:/data]
@@ -57,7 +57,7 @@ services:
       retries: 25
   rocketmq-namesrv:
     image: apache/rocketmq:5.3.4
-    cpuset: 4-7
+    cpuset: "${BT_PLATFORM_CPU_MASK:-4-7}"
     command: ["sh","mqnamesrv"]
     environment: {HEAP_OPTS: "-Xms128m -Xmx256m -Xmn64m"}
     ports: ["127.0.0.1:29876:9876"]
@@ -69,7 +69,7 @@ services:
   rocketmq-broker:
     image: bethere-eval-broker:5.3.4
     build: ${BT_SOURCE_DIR:?}/docker/rocketmq
-    cpuset: 4-7
+    cpuset: "${BT_PLATFORM_CPU_MASK:-4-7}"
     command: ["sh","mqbroker","-c","/home/rocketmq/broker.conf"]
     environment:
       NAMESRV_ADDR: rocketmq-namesrv:9876

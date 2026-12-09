@@ -232,6 +232,26 @@ class ScoreTest(unittest.TestCase):
             write(deployment, data)
             self.assertEqual([], Round(path).build()["measurement"]["issues"])
 
+    def test_all_platform_roles_and_jvm_use_eight_logical_cpus(self):
+        from bt_consumer_resources import PLATFORM_CPU_ROLES
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            RawFixture(path)
+            runtime = path / "runtime.json"
+            data = json.loads(runtime.read_text())
+            data["platformCpuCount"] = 8
+            data["masks"].update(dict.fromkeys(PLATFORM_CPU_ROLES, "4-7,12-15"))
+            data["jvmActual"] = data["jvmActual"].replace("Count=4", "Count=8")
+            write(runtime, data)
+            self.assertEqual([], Round(path).build()["measurement"]["issues"])
+            data["masks"]["mysql"] = "4-7"
+            data["jvmActual"] = data["jvmActual"].replace("Count=8", "Count=80")
+            write(runtime, data)
+            issues = Round(path).build()["measurement"]["issues"]
+            self.assertIn({"issue": "actual-cpu-mask", "ids": ["mysql", "4-7,12-15", "4-7"]}, issues)
+            self.assertIn({"issue": "actual-jvm", "ids": ["ActiveProcessorCount=8"]}, issues)
+
     def test_verified_mock_pool_uses_requested_budget(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)

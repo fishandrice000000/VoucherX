@@ -435,12 +435,15 @@ async def execute(args):
     out.mkdir()
     url = os.environ["BT_BASE_URL"]
     slots = t["load"]["maxInflight"]
+    purchase_slots = args.purchase_inflight or slots
+    payment_slots = args.payment_inflight or t["load"]["paymentInflight"]
     # 为派生 GET 以外的调用、连接池和文件留出描述符。
-    required = FOLLOW_SLOTS + 1024
+    required = FOLLOW_SLOTS + 1024 + max(0, purchase_slots - slots) + max(0, payment_slots - t["load"]["paymentInflight"])
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft != resource.RLIM_INFINITY and soft < required:
         resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
-    d = Client(url, out, slots=slots, follow_slots=FOLLOW_SLOTS)
+    d = Client(url, out, slots=slots, follow_slots=FOLLOW_SLOTS,
+               purchase_slots=purchase_slots, payment_slots=payment_slots)
     stores = Stores()
     exp = None
     try:
@@ -528,7 +531,8 @@ async def execute(args):
                 driverLimits=dict(
                     regularInflight=slots,
                     followInflight=FOLLOW_SLOTS,
-                    paymentInflight=t["load"]["paymentInflight"],
+                    purchaseInflight=purchase_slots,
+                    paymentInflight=payment_slots,
                     openFiles=resource.getrlimit(resource.RLIMIT_NOFILE)[0],
                 ),
                 warmupEpochNs=warm_epoch,
@@ -678,7 +682,12 @@ async def execute(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
-    asyncio.run(execute(parser.parse_args()))
+    parser.add_argument("--purchase-inflight", type=int)
+    parser.add_argument("--payment-inflight", type=int)
+    args = parser.parse_args()
+    if any(n is not None and n < 1 for n in (args.purchase_inflight, args.payment_inflight)):
+        parser.error("在途槽位必须大于零")
+    asyncio.run(execute(args))
 
 
 if __name__ == "__main__":

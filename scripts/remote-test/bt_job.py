@@ -491,6 +491,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
                 EVAL / "bt_drive.py",
                 "--out",
                 raw,
+                *(["--purchase-inflight", "512", "--payment-inflight", "256"] if consumer_profile == "isolated32" else []),
                 env=env,
             )
             until(lambda: mask(driver.pid) == driver_mask, driver, 5)

@@ -28,6 +28,17 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 await client.slot["purchase"].acquire()
             self.assertTrue(client.slot["purchase"].locked())
 
+    async def test_trial_overrides_only_purchase_and_payment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = Client("http://127.0.0.1", Path(tmp), slots=256, follow_slots=512,
+                            purchase_slots=512, payment_slots=256)
+            self.addCleanup(client.close)
+            for lane, cap in (("purchase", 512), ("payment", 256), ("follow", 512), ("gate", 256)):
+                for _ in range(cap):
+                    self.assertFalse(client.slot[lane].locked())
+                    await client.slot[lane].acquire()
+                self.assertTrue(client.slot[lane].locked())
+
     async def test_slow_follow_does_not_block_new_post_or_overlap_same_original(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"BT_AUTH_SECRET": "offline"}):
             row = make_row(trial_config("bt-009", 1), "purchase", 0, 0, "formal")

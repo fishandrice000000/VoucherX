@@ -82,12 +82,16 @@ def log(f, d):
 
 
 class Client:
-    def __init__(self, url, out, suffix="", slots=256, *, follow_slots=None):
+    def __init__(self, url, out, suffix="", slots=256, *, follow_slots=None, purchase_slots=None, payment_slots=None):
         self.http = Http(url)
         self.events = (out / f"http{suffix}.jsonl").open("x", buffering=256 * 1024)
         self.plans = (out / f"actions{suffix}.jsonl").open("x", buffering=256 * 1024)
         self.slot = collections.defaultdict(lambda: asyncio.Semaphore(slots))
-        self.slot["payment"] = asyncio.Semaphore(128 if slots == 256 else slots)
+        if purchase_slots is not None:
+            self.slot["purchase"] = asyncio.Semaphore(purchase_slots)
+        if payment_slots is None:
+            payment_slots = 128 if slots == 256 else slots
+        self.slot["payment"] = asyncio.Semaphore(payment_slots)
         if follow_slots is not None:
             self.slot["follow"] = asyncio.Semaphore(follow_slots)
         self.get_locks = {}

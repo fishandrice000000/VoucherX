@@ -39,8 +39,16 @@ class ConsumerResources(unittest.TestCase):
 
     def test_shared_and_isolated_connection_budgets(self):
         from bt_consumer_resources import profile_settings, pool_budgets
-        for profile, budget in (("shared18", 44), ("shared32", 60), ("isolated", 84)):
+        for profile, budget in (("shared18", 44), ("shared32", 60), ("isolated", 84), ("isolated32", 132)):
             self.assertEqual(budget, sum(pool_budgets(profile_settings(profile)).values()))
+
+    def test_large_profile_threads_and_pools(self):
+        from bt_consumer_resources import profile_settings, pool_budgets, subscriptions
+        settings = profile_settings("isolated32")
+        self.assertEqual(dict(subscriptions(settings).values()),
+                         {"LOCK_ORDER": 32, "PAYMENT_NOTICE": 16, "ISSUE_TICKET": 16})
+        self.assertEqual(pool_budgets(settings),
+                         {"ordinary": 64, "checkin": 4, "lock-order": 32, "payment-notice": 16, "issue-ticket": 16})
 
 
 class RawFixture:

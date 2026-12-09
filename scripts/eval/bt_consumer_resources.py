@@ -3,21 +3,23 @@
 TAGS = ("LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET")
 BASE = "bethere.background."
 ORDINARY = "spring.datasource.hikari."
-PROFILES = ("shared18", "shared32", "isolated")
+ISOLATED_THREADS = {"isolated": (16, 8, 8), "isolated32": (32, 16, 16)}
+ORDINARY_MAX = {"shared18": 40, "shared32": 56, "isolated": 48, "isolated32": 64}
+PROFILES = tuple(ORDINARY_MAX)
 
 
 def profile_settings(profile):
-    isolated = profile == "isolated"
+    isolated = profile in ISOLATED_THREADS
     if profile not in PROFILES:
         raise ValueError("未知消费配置 " + profile)
     result = {
         BASE + "mode": "isolated" if isolated else "shared",
         BASE + "concurrency": 32 if profile == "shared32" else 18,
-        ORDINARY + "maximum-pool-size": 48 if isolated else 56 if profile == "shared32" else 40,
+        ORDINARY + "maximum-pool-size": ORDINARY_MAX[profile],
         ORDINARY + "minimum-idle": 12 if isolated else 32,
     }
     if isolated:
-        for tag, threads, minimum in zip(TAGS, (16, 8, 8), (10, 5, 5)):
+        for tag, threads, minimum in zip(TAGS, ISOLATED_THREADS[profile], (10, 5, 5)):
             prefix = BASE + tag.lower().replace("_", "-") + "."
             result.update({prefix + "concurrency": threads, prefix + "minimum-idle": minimum,
                            prefix + "maximum-pool-size": threads})

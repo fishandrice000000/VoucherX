@@ -243,7 +243,7 @@ def wait_topic(compose, raw):
     raise RuntimeError("Broker 在 180 秒内未确认业务主题的 8 读/8 写队列，详见 topic-admin.log")
 
 
-def trial(raw, state, env, t, classes):
+def trial(raw, state, env, t, classes, consumer_profile):
     state.mkdir(mode=0o700, parents=True, exist_ok=False)
     project = "bteval" + secrets.token_hex(8)
     compose = ["docker", "compose", "-p", project, "-f", str(COMPOSE), "--env-file", str(state / ".env")]
@@ -317,7 +317,7 @@ def trial(raw, state, env, t, classes):
     use_otel = bool(t["otelRatio"])
     profile = ["--profile", "otel"] if use_otel else []
     requested_app = {
-        **consumers.profile_settings(t.get("consumerProfile", "shared18")),
+        **consumers.profile_settings(consumer_profile),
         **t["app"],
     }
     props = dict(requested_app)
@@ -411,7 +411,7 @@ def trial(raw, state, env, t, classes):
             until(lambda: consumers.ready(api("lockdiagnostics?broker=false"), requested_app, broker=False), platform)
             containers = inspect_services(compose)
             runtime = dict(
-                consumerProfile=t.get("consumerProfile", "shared18"),
+                consumerProfile=consumer_profile,
                 rowLockIntervalMs=250,
                 matrixSize=MATRIX,
                 project=project,
@@ -563,7 +563,7 @@ def main():
     trials = range(1, COUNTS[BATCHES.index(args.batch)] + 1) if args.trial == "all" else [int(args.trial)]
     series = [trial_config(args.batch, n, args.kind, args.case) for n in trials]
     if args.consumer_profile:
-        series[0]["consumerProfile"] = args.consumer_profile
+        write(out / "consumer-profile.json", {"profile": args.consumer_profile})
     write(out / "selection.json", series)
     work = runner / "state" / "bt-experiments" / out.name
     work.mkdir(parents=True)
@@ -575,7 +575,7 @@ def main():
             key = f"{args.batch}-{args.kind}-{t['trial']:02}" + ("-" + args.case if args.case else "")
             raw = out / key
             try:
-                trial(raw, work / key, os.environ, t, classes)
+                trial(raw, work / key, os.environ, t, classes, args.consumer_profile or "shared18")
                 code = 0
             except Exception as exc:
                 import traceback

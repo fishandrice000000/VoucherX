@@ -8,6 +8,31 @@ from unittest.mock import patch
 from bt_job import wait_topic
 
 
+class ConsumerProfileSelection(unittest.TestCase):
+    def test_deployment_profile_preserves_exact_driver_input(self):
+        import json
+        import os
+        import sys
+        import bt_job
+        from bt_plan import trial_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            runner = home / "voucherx-runner"
+            out = runner / "results/example"
+            out.mkdir(parents=True)
+            args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "isolated"]
+            with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
+                  patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
+                  patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
+                  patch("bt_job.signal.signal")):
+                self.assertEqual(0, bt_job.main())
+            frozen = trial_config("bt-002", 1, "formal", None)
+            self.assertEqual([frozen], json.loads((out / "selection.json").read_text()))
+            self.assertEqual(frozen, trial.call_args.args[3])
+            self.assertEqual("isolated", trial.call_args.args[-1])
+
+
 class TopicReadiness(unittest.TestCase):
     def test_cold_admin_and_route_can_recover(self):
         def result(code, output=""):

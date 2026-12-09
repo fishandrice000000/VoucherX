@@ -15,7 +15,7 @@
 | --- | --- |
 | [pom.xml](pom.xml) | 独立构建、单元测试与 MySQL 组件验证。 |
 | [Dockerfile](Dockerfile) | 将已构建的渠道 JAR 放入独立容器。 |
-| [application.properties](src/main/resources/application.properties) | 渠道池、HTTP 时限、有限重试及模拟延时默认值。 |
+| [application.properties](src/main/resources/application.properties) | 渠道池最少空闲 2 个连接、最多 64 个连接，以及 HTTP 时限、有限重试和模拟延时默认值。 |
 | [渠道 V1](src/main/resources/db/channel/V1__channel_ledger.sql) | 渠道单、原尝试与持久通知，维护单独的 Flyway 历史。 |
 
 渠道默认关闭故障注入。功能夹具可设置 `bethere.mock.fault-injection.enabled=true`，通过 `mode` 选择 `DECLINE`（明确拒付）、`LOSE_REPLY`（提交后 HTTP 故障）、`DROP_CALLBACK`（模拟未送达回调）或 `UNAVAILABLE`（渠道调用故障），通过同前缀的 `targets` 指定尝试号、支付单号或通知号，星号命中全组。每笔通知最多发送四次，未收悉时等 1、3、10 秒再发送。重启后按渠道记录接续剩余机会，平台可继续按原支付单主动核实。

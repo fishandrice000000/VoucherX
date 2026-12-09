@@ -30,6 +30,7 @@ MOCK = ROOT / "mock-channel/target/bethere-mock-channel-0.1.0-SNAPSHOT.jar"
 COMPOSE = HERE / "bt-compose.yaml"
 TOPIC = "BeThere_TicketWork"
 JAVA = ["-Xms256m", "-Xmx768m", "-XX:ActiveProcessorCount=4"]
+MOCK_POOL_MAXIMUM = 64
 MASKS = {
     "mysql": "4-7",
     "redis": "4-7",
@@ -268,7 +269,7 @@ def trial(raw, state, env, t, classes):
         (ROOT / "docker/rocketmq/broker.conf").read_text().replace("listenPort=11911", "listenPort=32911")
     )
     (state / "broker.conf").chmod(0o644)
-    (state / "mock.env").touch()
+    (state / "mock.env").write_text(f"SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE={MOCK_POOL_MAXIMUM}\n")
     otel = raw / "otel"
     otel.mkdir()
     config = dict(
@@ -415,6 +416,7 @@ def trial(raw, state, env, t, classes):
                 queues=queues,
                 jvm=jvm,
                 requestedApp=t["app"],
+                requestedMockPoolMaximum=MOCK_POOL_MAXIMUM,
                 artifacts={p.name: digest(p) for p in (JAR, MOCK)},
                 containers=containers,
                 otelRatio=t["otelRatio"],

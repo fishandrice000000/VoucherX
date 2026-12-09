@@ -16,7 +16,7 @@ class ChannelPoolSettings {
      * @param max 最大连接数
      */
     ChannelPoolSettings(@Value("${spring.datasource.hikari.minimum-idle:2}") int min,
-            @Value("${spring.datasource.hikari.maximum-pool-size:16}") int max) {
+            @Value("${spring.datasource.hikari.maximum-pool-size:64}") int max) {
         if (min < 0 || max <= 0 || min > max) {
             throw new IllegalArgumentException(
                     "spring.datasource.hikari.minimum-idle 必须非负且不大于正的 spring.datasource.hikari.maximum-pool-size");

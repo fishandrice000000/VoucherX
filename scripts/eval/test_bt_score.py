@@ -183,6 +183,23 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual(1, report["business"]["ledger"]["bucketBalances"][0]["issued"])
             self.assertEqual("not-applicable", report["performance"]["verdict"])
 
+    def test_verified_mock_pool_uses_requested_budget(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            RawFixture(path)
+            runtime = path / "runtime.json"
+            write(runtime, dict(json.loads(runtime.read_text()), requestedMockPoolMaximum=64))
+            report = Round(path).build()
+            self.assertIn(
+                {"issue": "actual-mock-setting", "ids": ["spring.datasource.hikari.maximum-pool-size", 64, 16]},
+                report["measurement"]["issues"],
+            )
+            deployment = path / "snapshot/deployment.json"
+            data = json.loads(deployment.read_text())
+            data["settings"]["channel"]["settings"]["spring.datasource.hikari.maximum-pool-size"] = 64
+            write(deployment, data)
+            self.assertEqual([], Round(path).build()["measurement"]["issues"])
+
     def test_issue_commit_durations_without_client_ticket_get(self):
         with TemporaryDirectory() as tmp:
             p = Path(tmp)

@@ -67,7 +67,7 @@ def expected_settings(trial):
     return expected
 
 
-def params(s, deployment):
+def params(s, deployment, runtime):
     settings = deployment.get("settings", {})
     platform = settings.get("platform", {}).get("settings", {})
     channel = settings.get("channel", {}).get("settings", {})
@@ -78,7 +78,7 @@ def params(s, deployment):
         if str(platform.get(k)).lower() != want:
             s.problem("actual-platform-setting", k, v, platform.get(k))
     for k, v in (
-        ("spring.datasource.hikari.maximum-pool-size", 16),
+        ("spring.datasource.hikari.maximum-pool-size", runtime.get("requestedMockPoolMaximum", 16)),
         ("spring.datasource.hikari.minimum-idle", 2),
     ):
         if channel.get(k) != v:
@@ -121,7 +121,7 @@ def environment(s):
         or deploy.get("revision") != runtime.get("revision")
     ):
         s.problem("deployment-revision")
-    params(s, deploy)
+    params(s, deploy, runtime)
     s.extra["environment"] = {
         "masks": actual,
         "revision": runtime.get("revision"),

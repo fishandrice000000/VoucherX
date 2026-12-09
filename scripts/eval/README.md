@@ -186,6 +186,6 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 
 ## BeThere 十批性能复测
 
-[批次、执行与离线复算](bethere-experiments.md)列出 bt-001 至 bt-010 的 80 场矩阵、定向夹具、发生器并发预算、采集文件和 CLI。入口分别为[计划展开](bt_plan.py)、[逐场驱动](bt_drive.py)、[评分](bt_score.py)和[配对汇总](bt_score_compare.py)。
+[批次、执行与离线复算](bethere-experiments.md)列出 bt-001 至 bt-010 的 80 场矩阵、定向夹具、部署静置、发生器并发预算、采集文件和 CLI。入口分别为[计划展开](bt_plan.py)、[逐场驱动](bt_drive.py)、[评分](bt_score.py)和[配对汇总](bt_score_compare.py)。
 
 [离线统计](bt_statistics.py)从整套协调器的检查点或指定的本地原件生成 JSON 和 Markdown。bt-002、bt-003 按原单统计首次付款实发至出票提交的 P50/P99 和已收款未出票数。逐单回执、计时公式和分母见[付款实发至出票提交](bethere-experiments.md#付款实发至出票提交)。

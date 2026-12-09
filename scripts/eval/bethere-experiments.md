@@ -61,7 +61,7 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind rerun --trial 3')
 ```
 
-任务标识用启动命令的标准输出保存。SSH 断开时用 `ssh voucherx-runner 'tmux list-sessions'` 查看，重新连接同一个任务。状态命令读取 `task.log` 尾部和真实 `exit.status`。源码锁占用时新作业退出 75。WSL 停机后的恢复见[远程执行说明](../remote-test/README.md)。
+预跑、定向、正式和补跑均在部署完成后静置 60 秒，让 Broker 的消费者完成首次拉取的准备。任务标识用启动命令的标准输出保存。SSH 断开时用 `ssh voucherx-runner 'tmux list-sessions'` 查看，重新连接同一个任务。状态命令读取 `task.log` 尾部和真实 `exit.status`。源码锁占用时新作业退出 75。WSL 停机后的恢复见[远程执行说明](../remote-test/README.md)。
 
 ## 环境、故障与原件
 

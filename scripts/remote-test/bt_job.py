@@ -453,7 +453,8 @@ def trial(raw, state, env, t, classes):
             until(lambda: (raw / "observer.ready").exists(), observer)
             runtime["masks"]["collector-process"] = mask(observer.pid)
             phase("deployEnd")
-            if t["kind"] not in ("smoke", "directed"):
+            # 队列分配先于首次拉取。定向场同样要等消费者脱离冷启动。
+            if t["kind"] != "smoke":
                 time.sleep(60)
             phase("restEnd")
             driver_mask = "8,12,14,16,18" if t["batch"] == "bt-010" else "8-9"

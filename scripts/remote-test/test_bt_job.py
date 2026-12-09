@@ -9,6 +9,17 @@ from bt_job import wait_topic
 
 
 class ConsumerProfileSelection(unittest.TestCase):
+    def test_only_healthy_throughput_uses_direct_payment(self):
+        from bt_job import direct_payment
+        from bt_plan import trial_config
+        for batch, trial, kind, direct in (
+            ("bt-002", 1, "formal", True), ("bt-002", 2, "formal", True),
+            ("bt-002", 1, "smoke", True), ("bt-003", 1, "formal", True),
+            ("bt-002", 3, "formal", False), ("bt-009", 1, "formal", False),
+        ):
+            self.assertEqual(direct, direct_payment(trial_config(batch, trial, kind)))
+        self.assertFalse(direct_payment(trial_config("bt-009", 1, "directed", "payment-recovery")))
+
     def test_deployment_profile_preserves_exact_driver_input(self):
         import json
         import os

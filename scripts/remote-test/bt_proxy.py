@@ -261,22 +261,28 @@ class Links:
 
 
 async def serve(args):
-    workers = ThreadPoolExecutor(max_workers=args.forward_workers, thread_name_prefix="bt-http-forward")
-    asyncio.get_running_loop().set_default_executor(workers)
+    http_ports = [] if args.no_payment_proxy else [28091, 28092]
+    if http_ports:
+        workers = ThreadPoolExecutor(max_workers=args.forward_workers, thread_name_prefix="bt-http-forward")
+        asyncio.get_running_loop().set_default_executor(workers)
     with (args.out / "proxy.jsonl").open("x", buffering=1) as log:
         links = Links(args.out, log, fixture=args.fixture)
         servers = []
         try:
-            for port, host, handler in [
+            listeners = [
                 (32911, "127.0.0.1", lambda r, w: links.bridge(r, w, 32912, "mq")),
                 (26390, "127.0.0.1", lambda r, w: links.bridge(r, w, 26389, "reserve")),
                 (26391, "127.0.0.1", lambda r, w: links.bridge(r, w, 26389, "redis-all")),
-                (28091, "127.0.0.1", lambda r, w: links.http(r, w, 28090)),
-                (28092, args.callback_bind, lambda r, w: links.http(r, w, 28089, callback=True)),
-            ]:
+            ]
+            if http_ports:
+                listeners.extend([
+                    (28091, "127.0.0.1", lambda r, w: links.http(r, w, 28090)),
+                    (28092, args.callback_bind, lambda r, w: links.http(r, w, 28089, callback=True)),
+                ])
+            for port, host, handler in listeners:
                 servers.append(await asyncio.start_server(handler, host, port))
             ready = args.out / "proxy.ready.tmp"
-            ready.write_text(json.dumps({"forwardWorkers": args.forward_workers}) + "\n")
+            ready.write_text(json.dumps({"forwardWorkers": args.forward_workers if http_ports else 0, "paymentHttpListeners": http_ports}) + "\n")
             ready.replace(args.out / "proxy.ready")
             await links.watch()
             await asyncio.Event().wait()
@@ -290,5 +296,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--callback-bind", required=True)
     parser.add_argument("--forward-workers", type=int, default=os.environ.get("BT_PROXY_FORWARD_WORKERS", "96"))
+    parser.add_argument("--no-payment-proxy", action="store_true")
     parser.add_argument("--fixture", action="store_true")
     asyncio.run(serve(parser.parse_args()))

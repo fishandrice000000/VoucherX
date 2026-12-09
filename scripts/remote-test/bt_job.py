@@ -108,6 +108,10 @@ def inspect_services(compose):
         result[service] = dict(
             pid=pid, mask=mask(pid), image=row["Image"], configured=row["HostConfig"]["CpusetCpus"]
         )
+        if service == "mock-channel":
+            result[service]["networkMode"] = row["HostConfig"]["NetworkMode"]
+            result[service]["callbackUrl"] = next(v.split("=", 1)[1] for v in row["Config"]["Env"]
+                                                  if v.startswith("BETHERE_MOCK_CALLBACKURL="))
         if result[service]["mask"] != MASKS[service]:
             raise RuntimeError(f"CPU 掩码错误 {service} {result[service]}")
     return result
@@ -258,14 +262,25 @@ def wait_topic(compose, raw):
     raise RuntimeError("Broker 在 180 秒内未确认业务主题的 8 读/8 写队列，详见 topic-admin.log")
 
 
+def direct_payment(t):
+    """健康吞吐场和对应的冒烟直连渠道；故障和定向夹具沿用代理。"""
+    return t["batch"] in ("bt-002", "bt-003") and t["kind"] != "directed" and t["fault"]["kind"] == "none"
+
+
 def trial(raw, state, env, t, classes, consumer_profile):
     state.mkdir(mode=0o700, parents=True, exist_ok=False)
     project = "bteval" + secrets.token_hex(8)
-    compose = ["docker", "compose", "-p", project, "-f", str(COMPOSE), "--env-file", str(state / ".env")]
+    direct = direct_payment(t)
+    compose_files = [COMPOSE]
+    if direct:
+        compose_files.append(HERE / "bt-compose-direct.yaml")
+    compose = ["docker", "compose", "-p", project, "--env-file", str(state / ".env")]
+    for path in compose_files:
+        compose.extend(["-f", str(path)])
     env = dict(
         env,
         BT_PROJECT=project,
-        BT_COMPOSE_FILE=str(COMPOSE),
+        BT_COMPOSE_FILE=os.pathsep.join(map(str, compose_files)),
         BT_ENV_FILE=str(state / ".env"),
         BT_STATE_DIR=str(state),
         BT_BASE_URL="http://127.0.0.1:28089",
@@ -348,7 +363,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
             "spring.datasource.password": config["BETHERE_DB_PASSWORD"],
             "bethere.redis.uri": "redis://127.0.0.1:" + ("26391" if t["batch"] == "bt-010" else "26389"),
             "bethere.mq.nameserver": "127.0.0.1:29876",
-            "bethere.payment.channel-base-url": "http://127.0.0.1:28091",
+            "bethere.payment.channel-base-url": "http://127.0.0.1:28090" if direct else "http://127.0.0.1:28091",
             "server.port": "28089",
             "server.address": "127.0.0.1",
         }
@@ -403,6 +418,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
                 raw,
                 "--callback-bind",
                 gateway,
+                *(["--no-payment-proxy"] if direct else []),
                 *(["--fixture"] if t["kind"] == "directed" else []),
             )
             until(lambda: (raw / "proxy.ready").exists(), proxy)
@@ -425,9 +441,21 @@ def trial(raw, state, env, t, classes, consumer_profile):
             until(lambda: api("health").get("status") == "UP", platform)
             until(lambda: consumers.ready(api("lockdiagnostics?broker=false"), requested_app, broker=False), platform)
             containers = inspect_services(compose)
+            proxy_ready = json.loads((raw / "proxy.ready").read_text())
+            payment_url = props["bethere.payment.channel-base-url"]
+            callback_url = containers["mock-channel"]["callbackUrl"]
+            if direct:
+                if (containers["mock-channel"]["networkMode"] != "host"
+                        or callback_url != "http://127.0.0.1:28089/api/payment-notifications"
+                        or proxy_ready["paymentHttpListeners"]):
+                    raise RuntimeError("健康吞吐场双向直连接线与部署不符")
             runtime = dict(
+                paymentTransport="direct" if direct else "proxy",
+                paymentChannelUrl=payment_url,
+                callbackUrl=callback_url,
+                paymentHttpListeners=proxy_ready["paymentHttpListeners"],
                 consumerProfile=consumer_profile,
-                proxyForwardWorkers=json.loads((raw / "proxy.ready").read_text())["forwardWorkers"],
+                proxyForwardWorkers=proxy_ready["forwardWorkers"],
                 rowLockIntervalMs=250,
                 mockPoolSource="process",
                 matrixSize=MATRIX,
@@ -516,6 +544,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
                     state / ".env",
                     "--compose-file",
                     COMPOSE,
+                    *(["--compose-override", compose_files[1]] if direct else []),
                     "--project",
                     project,
                     "--platform-pid",

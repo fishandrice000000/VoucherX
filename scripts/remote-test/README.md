@@ -106,7 +106,7 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 
 [启动试次](run-bt-experiment.sh)在已有 tmux 源码锁下使用[独立 Compose 部署](bt-compose.yaml)。[状态、回收与复算](bt_archive.py)支持单场和整批，冒烟回收至本地 tmp。[十批复测操作手册](../eval/bethere-experiments.md)列出从干净检出展开计划、预跑、正式场、定向场和补跑的命令。
 
-[设施验收](verify-bt-facilities.sh)运行离线矩阵、评分和组件测试。[整套协调器](bt_campaign.py)管理 40 场正式矩阵的执行、暂停、旧检查点转换和编号回收。[整套启动脚本](launch-bt-campaign.sh)组合 [Windows 电源工具](bt_windows.py)和[本场电源请求](bt_windows_guard.ps1)。部署、线端和原件分别由[实验模板](bt-compose.yaml)、[协议代理](bt_proxy.py)、[运行采样](bt_observe.py)和[独立队列读取](BtTopicEvidence.java)提供。
+[设施验收](verify-bt-facilities.sh)运行离线矩阵、评分和组件测试。[整套协调器](bt_campaign.py)管理 40 场正式矩阵的执行、暂停、旧检查点转换和编号回收。[整套启动脚本](launch-bt-campaign.sh)组合 [Windows 电源工具](bt_windows.py)和[本场电源请求](bt_windows_guard.ps1)。部署、线端和原件分别由[实验模板](bt-compose.yaml)、[健康吞吐双向直连接线](bt-compose-direct.yaml)、[协议代理](bt_proxy.py)、[运行采样](bt_observe.py)和[独立队列读取](BtTopicEvidence.java)提供。
 
 电源工具的 `wait-hibernate` 读取已保存的任务回执，等待约定时刻过后连续观察 Windows SSH 端口离线。该回执供监控会话在本地统计前核对。
 

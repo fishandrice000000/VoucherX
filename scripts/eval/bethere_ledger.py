@@ -83,6 +83,8 @@ def capture(args):
     dest = args.output
     dest.mkdir(parents=True, exist_ok=False)
     cmd = ["docker", "compose", "-p", args.project, "-f", str(args.compose_file), "--env-file", str(args.compose_env)]
+    if args.compose_override:
+        cmd.extend(["-f", str(args.compose_override)])
     clocks = {}
     migrations = {}
     for role, service, tables in (("platform", "mysql", PLATFORM), ("channel", args.channel_service, CHANNEL)):
@@ -486,6 +488,7 @@ def main():
     cmd = cli.add_subparsers(dest="command", required=True)
     snap = cmd.add_parser("snapshot")
     snap.add_argument("--compose-env", type=Path, required=True)
+    snap.add_argument("--compose-override", type=Path, help="健康吞吐场的附加 Compose 文件")
     snap.add_argument("--compose-file", type=Path, default=Path("compose.yaml"))
     snap.add_argument("--project", default="bethere")
     snap.add_argument("--channel-service", default="channel-mysql")

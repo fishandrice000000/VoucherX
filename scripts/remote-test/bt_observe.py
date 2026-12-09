@@ -63,11 +63,12 @@ def main():
         "compose",
         "-p",
         os.environ["BT_PROJECT"],
-        "-f",
-        os.environ["BT_COMPOSE_FILE"],
         "--env-file",
         os.environ["BT_ENV_FILE"],
     ]
+
+    for path in os.environ["BT_COMPOSE_FILE"].split(os.pathsep):
+        compose.extend(["-f", path])
 
     # 使用一条长连接，客户端逐行即时刷新；只读取隔离库的 Performance Schema。
     def mysql_session(service):

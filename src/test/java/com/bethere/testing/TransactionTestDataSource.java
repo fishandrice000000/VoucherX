@@ -21,9 +21,6 @@ public final class TransactionTestDataSource extends DelegatingDataSource implem
     /** 由测试创建并关闭的普通连接池。 */
     private final HikariDataSource pool;
 
-    /** 按测试调用线程累计成功借用次数，隔离并行的巡检和夹具事务。 */
-    private final ThreadLocal<Long> borrows = ThreadLocal.withInitial(() -> 0L);
-
     /** 仅由下一次命中阶段的连接调用兑换的故障。 */
     private final AtomicReference<Fault> fault = new AtomicReference<>();
 
@@ -35,14 +32,6 @@ public final class TransactionTestDataSource extends DelegatingDataSource implem
     public TransactionTestDataSource(HikariDataSource pool) {
         super(pool);
         this.pool = pool;
-    }
-
-    /**
-     * 读取调用线程从本数据源成功取得连接的累计次数。
-     * @return 当前线程在本数据源的借用次数
-     */
-    public long currentThreadBorrows() {
-        return borrows.get();
     }
 
     /**
@@ -66,7 +55,6 @@ public final class TransactionTestDataSource extends DelegatingDataSource implem
             throw new SQLTransientConnectionException("test connection unavailable", "08001");
         }
         Connection connection = super.getConnection();
-        borrows.set(borrows.get() + 1);
         return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                 new Class<?>[] { Connection.class },
                 (proxy, method, arguments) -> invoke(connection, method, arguments));

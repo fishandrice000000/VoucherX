@@ -23,7 +23,7 @@ final class LockSqlProbe {
     }
 
     /**
-     * 识别申请准备点查、读取固定桶数的场次点查、建单和申请成功更新。
+     * 在准备阶段识别两次点查，在写入阶段识别建单和申请成功更新。
      * @param statement 原预编译语句
      * @param sql MyBatis 交给驱动的 SQL
      * @param preparation 当前连接是否用于锁票准备
@@ -41,7 +41,7 @@ final class LockSqlProbe {
         String operation;
         if (preparation && text.contains(" FROM purchase_request ")) {
             operation = "read_purchase";
-        } else if (text.contains(" FROM ticket_session ") && text.contains("bucket_count")) {
+        } else if (preparation && text.contains(" FROM ticket_session ")) {
             operation = "read_session";
         } else if (!preparation && text.startsWith("INSERT INTO ticket_order")) {
             operation = "insert_ticket";

@@ -6,10 +6,6 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.IntSupplier;
-import com.bethere.session.BucketPlan;
-import com.bethere.session.TicketSessionMapper;
 import java.util.function.BiFunction;
 import org.springframework.transaction.TransactionStatus;
 
@@ -66,12 +62,6 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     /** 负责申请行锁与待处理到终态的修改。 */
     private final PurchaseRequestMapper requests;
 
-    /** 从主库读取场次发布时固定的桶数。 */
-    private final TicketSessionMapper sessions;
-
-    /** 按账号与场次桶数选择首桶。 */
-    private final BucketPlan bucketPlan;
-
     /** 执行目标桶的正余额条件扣减。 */
     private final StockBucketMapper buckets;
 
@@ -98,8 +88,6 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
      *
      * @param requests 申请 Mapper
      * @param buckets 库存桶 Mapper
-     * @param sessions 场次配置 Mapper
-     * @param bucketPlan 稳定选桶规则
      * @param tickets 购票订单 Mapper
      * @param records 已有锁票结果核实组件
      * @param manager 管理普通池的事务管理器
@@ -107,49 +95,17 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
      * @param window 新订单的完整付款窗口
      */
     MySqlOrderLockTransaction(PurchaseRequestMapper requests, StockBucketMapper buckets,
-            TicketSessionMapper sessions, BucketPlan bucketPlan, TicketOrderMapper tickets, OrderLockRecords records,
-            PlatformTransactionManager manager,
+            TicketOrderMapper tickets, OrderLockRecords records, PlatformTransactionManager manager,
             PurchasePipelineMetrics metrics, OrderPaymentWindow window) {
         this.paymentWindow = window.seconds();
         this.requests = requests;
         this.buckets = buckets;
-        this.sessions = sessions;
-        this.bucketPlan = bucketPlan;
         this.tickets = tickets;
         this.records = records;
         this.metrics = metrics;
         this.writes = new TransactionTemplate(manager);
         this.writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.writes.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-    }
-
-    /**
-     * 使用已锁申请选首桶，首桶未扣到或须先选候选时把路由带出已结束的事务。
-     * @param requestId 原申请号
-     * @param selectCandidateFirst 是否仅准备路由，供一次尝试预算使用
-     * @return 原号结果或候选查询需要的场次及桶号
-     */
-    @Override
-    public FirstAttempt tryFirstBucket(UUID requestId, boolean selectCandidateFirst) {
-        var route = new AtomicReference<BucketRoute>();
-        var result = execute(requestId, (reservation, tx) -> {
-            var session = sessions.findById(reservation.sessionId()).orElse(null);
-            if (session == null) {
-                LOGGER.atError().addKeyValue("purchase_request_id", requestId).log("待处理申请的场次无法核实");
-                return Optional.of(Retry.PRIMARY_UNAVAILABLE);
-            }
-            int count = session.configuration().bucketCount();
-            int first = bucketPlan.firstBucket(reservation.userId(), count);
-            if (identityFixture != null) {
-                first = identityFixture.firstBucket(requestId, first);
-            }
-            route.set(new BucketRoute(reservation.sessionId(), count, first));
-            if (selectCandidateFirst) {
-                return Optional.empty();
-            }
-            return tryDebit(reservation, first, tx);
-        }, true, () -> route.get().firstBucket());
-        return new FirstAttempt(result, route.get());
     }
 
     /**
@@ -161,8 +117,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
      */
     @Override
     public Optional<OrderLockResult> tryBucket(UUID purchaseRequestId, int bucketNo) {
-        return execute(purchaseRequestId, (reservation, tx) -> tryDebit(reservation, bucketNo, tx), true,
-                () -> bucketNo);
+        return execute(purchaseRequestId, (reservation, tx) -> tryDebit(reservation, bucketNo, tx), true, bucketNo);
     }
 
     /**
@@ -175,7 +130,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     public OrderLockResult finishIfSoldOut(UUID purchaseRequestId) {
         return execute(purchaseRequestId,
                 (reservation, tx) -> Optional.of(fail(reservation, PurchaseFailureReason.SOLD_OUT, null)),
-                true, () -> -1).orElseThrow();
+                true, -1).orElseThrow();
     }
 
     /**
@@ -183,13 +138,13 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
      *
      * @param requestId 当前锁票申请号
      * @param onEligible 申请仍待处理且通过资格判断时执行的操作
-     * @param bucketNo 首次建单已提交时读取实际扣减的桶号，供实验回执使用
+     * @param bucketNo 成功建单所扣桶号，售罄裁决传负一
      * @param allowRecheck 本次发生状态或唯一键竞争时是否还可在新事务复查一次
      * @return 提交后才能返回的尝试结果
      */
     private Optional<OrderLockResult> execute(UUID requestId,
             BiFunction<PurchaseReservation, TransactionStatus, Optional<OrderLockResult>> onEligible,
-            boolean allowRecheck, IntSupplier bucketNo) {
+            boolean allowRecheck, int bucketNo) {
         AtomicBoolean readyToCommit = new AtomicBoolean();
         var begin = experiment == null ? null : new long[1];
         try {
@@ -208,7 +163,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
                         identityFixture.committed(requestId);
                     }
                     experiment.event("lock_committed", "requestId", requestId, "txn", begin[0], "startNs", begin[0],
-                            "bucket", bucketNo.getAsInt(), "orderId", locked.orderId());
+                            "bucket", bucketNo, "orderId", locked.orderId());
                 } else {
                     experiment.event("lock_failed", "requestId", requestId, "txn", begin[0], "startNs", begin[0]);
                 }

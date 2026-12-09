@@ -167,6 +167,23 @@ final class OrderLockIT {
                 "INSERT INTO audience_account (id, nickname) VALUES (100, '小李'), (101, '小周'), (102, '小吴'), (103, '小郑')");
     }
 
+    /** 验证首桶有票时仅借一次真实普通池连接，同号重放也能用一次借用查回原单。 */
+    @Test
+    void locksFirstBucketAndReplaysWithOneBorrowEach() {
+        long sessionId = publishOpen(10, 3, WINDOW_END);
+        var reservation = pending(sessionId, 100);
+        long before = dataSource.currentThreadBorrows();
+        var locked = (Locked) locks.lockTicket(reservation.requestId());
+        assertThat(dataSource.currentThreadBorrows() - before).isEqualTo(1);
+
+        long beforeReplay = dataSource.currentThreadBorrows();
+        assertThat(locks.lockTicket(reservation.requestId()))
+                .isEqualTo(new Locked(reservation, locked.orderId(), false));
+        assertThat(dataSource.currentThreadBorrows() - beforeReplay).isEqualTo(1);
+        assertThat(bucketBalances(sessionId)).containsExactly(4L, 2L, 3L);
+        assertConservation(sessionId, 1);
+    }
+
     /**
      * 竞争同号的锁票调用只提交一次。重放及本人查询均返回同一张来源券。
      *

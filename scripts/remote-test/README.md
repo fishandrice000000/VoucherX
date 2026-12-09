@@ -54,7 +54,9 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && python3 -B eval/007-scenario-ba
 
 批次内部不再次调用 `start-job.sh` 或 `run-capacity.sh`，以免嵌套争抢源码锁或重新构建。CPU 目标未命中、业务门槛未通过及计量无效分别写入回执，任务退出码不能代替业务结论。时钟或发生器计量异常需要排查时，查看报告目录的 `attention.json` 和任务日志，再按使用说明处理。
 
-容量任务在构建完成后临时停止 WSL 的 `systemd-timesyncd`，评测结束后恢复任务开始时的服务运行状态。评测仍以普通用户运行。任务日志记录暂停和恢复结果，无法暂停时任务退出。若校时服务原本已停，评测沿用该状态。[校时服务管理脚本](with-clock-sync-paused.sh)
+专用 WSL 主机采用常驻关闭校时。为两个发行版分别执行 `systemctl mask --now systemd-timesyncd.service`，安装[TimeSync 设备规则](90-voucherx-wsl-timesync.rules)到 `/etc/udev/rules.d/`，执行 `udevadm control --reload` 后，对该规则所列 class_id 的 VMBus 设备执行 `udevadm trigger --action=add --settle /sys/bus/vmbus/devices/<设备号>`。脚本以普通用户验证和执行评测。已停用的 NTP 在任务结束后继续停用。两个发行版共享内核，规则在启动和设备重新出现时解绑专用 TimeSync 通道；网络、存储和普通时钟源各用原驱动。以服务 `inactive/masked`、该设备无 `driver` 链接且 `driver_override` 为 `voucherx-no-timesync` 验证。系统启动时仍需初始化时间，评测继续核对实时时钟与单调时钟的差值。[任务包装器](with-clock-sync-paused.sh)
+
+恢复时先在两个发行版移除上述规则并重载 udev，在共享设备的 `driver_override` 写入空行，将设备号写入 `/sys/bus/vmbus/drivers_probe`。对需要 NTP 的发行版执行 `systemctl unmask systemd-timesyncd.service` 和 `systemctl enable --now systemd-timesyncd.service`。
 
 脚本经 `wsl.exe` 在当前发行版创建一个临时 systemd 服务，只负责校时的停止和恢复。临时服务跟随评测进程的寿命，评测失败或被强制终止时也会触发恢复。优先使用 `VOUCHERX_WSL_DISTRO` 或 `WSL_DISTRO_NAME` 指定发行版，SSH 会话缺少两项时使用 `Ubuntu-thinkpad-server-backup`。服务的开机启用设置沿用原值。
 

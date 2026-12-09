@@ -36,7 +36,7 @@ python3 scripts/eval/bethere_ledger.py verify results/ledger --client results/cl
 | --- | --- |
 | [使用说明](usage.md) | 环境准备、参数与默认值（含原号过滤器重建）、配置预览、重复与交错顺序、CPU 均值与采样峰值、结果判读和回收 |
 | [统一入口](run.py) | 解析 TOML 与命令行、预览计划、执行压测；主库快照按号输出原始到达、受理和完成时间，供 [A2 原号复核](../../eval/017-idempotency/README.md#a2-无人重试时按原号发券) 使用 |
-| [WSL 容量任务](../remote-test/run-capacity.sh) | 一次构建、tmux、源码锁及校时管理 |
+| [WSL 容量任务](../remote-test/run-capacity.sh) | 一次构建、tmux、源码锁及校时策略 |
 | [006 CPU 区间探索](../../eval/006-cpu-operating-range/README.md) | 50%–70% CPU 目标、本轮配置与结果入口 |
 | [007 场景基线](../../eval/007-scenario-baselines/README.md) | 五类场景目录、175 既有基线与四个待探索候选 |
 | [009-1 目标窗提交诊断](../../eval/009-commit-latency/009-1.md) | 逐对配对 JDBC 与 MySQL 提交，证据充足即止，最多三对 |

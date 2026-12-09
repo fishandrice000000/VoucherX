@@ -1,0 +1,4 @@
+# WSL 的各发行版共用时钟。只匹配 Hyper-V Time Synchronization 设备。
+# 内核可在 udev 启动前绑定驱动。接管设备后，同时阻止后续自动重新绑定。
+SUBSYSTEM=="vmbus", ACTION=="add|bind", ATTR{class_id}=="{9527e630-d0ae-497b-adce-e80ab0175caf}", ATTR{driver_override}="voucherx-no-timesync"
+SUBSYSTEM=="vmbus", ACTION=="add|bind", ATTR{class_id}=="{9527e630-d0ae-497b-adce-e80ab0175caf}", DRIVER=="hv_utils", RUN+="/bin/sh -c 'echo %k > /sys/bus/vmbus/drivers/hv_utils/unbind'"

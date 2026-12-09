@@ -1,6 +1,6 @@
 # 通用稳态压测使用说明
 
-`scripts/eval/run.py` 读取 TOML，生成最终请求计划，按配置完成预热、稳态采集和结果判定。WSL 的 `scripts/remote-test/run-capacity.sh` 负责构建、tmux、源码锁及校时管理。通用能力放在 `scripts/eval/`，具体实验的配置和报告放在编号 `eval/` 目录。
+`scripts/eval/run.py` 读取 TOML，生成最终请求计划，按配置完成预热、稳态采集和结果判定。WSL 的 `scripts/remote-test/run-capacity.sh` 负责构建、tmux、源码锁及校时策略。通用能力放在 `scripts/eval/`，具体实验的配置和报告放在编号 `eval/` 目录。
 
 本说明适用于 `mode = "capacity"` 且包含 `[measurement]` 的配置。没有 `[measurement]` 的容量配置、SPEC 06 场景和历史入口保留原有行为，见[目录说明](README.md)。指标含义见[容量压测指标手册](../../eval/metrics.md)。
 
@@ -490,7 +490,7 @@ SSH 断开后先检查 `tmux list-sessions` 和原结果目录。确认仍在运
 scripts/remote-test/collect.sh "$JOB" 006-cpu-operating-range
 ```
 
-回收入口要求目标编号目录尚无 `raw/`，避免覆盖既有归档。运行中的结果留在 WSL 的 `results/`，回收后原始数据位于编号目录的 `raw/`。最后核对校时恢复、实际退出码、临时资源清理和报告完整性。[远程操作说明](../remote-test/README.md)
+回收入口要求目标编号目录尚无 `raw/`，避免覆盖既有归档。运行中的结果留在 WSL 的 `results/`，回收后原始数据位于编号目录的 `raw/`。最后核对运行器的持久校时策略、实际退出码、临时资源清理和报告完整性。[远程操作说明](../remote-test/README.md)
 
 ## 结果判读与复算
 

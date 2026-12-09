@@ -23,8 +23,8 @@ public class CallbackDelivery {
     private final HttpClient client;
     /** 网络操作在调度线程外运行。 */
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-    /** 同一进程最多持有的发送任务。 */
-    private final Semaphore slots = new Semaphore(16);
+    /** 同一进程最多持有 128 个任务，从领取发送权保留至回调结果写回。 */
+    private final Semaphore slots = new Semaphore(128);
 
     /** 连接渠道主库并配置 HTTP 建连时限。
      * @param db 渠道数据库客户端

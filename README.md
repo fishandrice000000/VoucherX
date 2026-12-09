@@ -29,14 +29,16 @@ bethere.dev-auth.credentials[1].user-id=102
 
 ## MQ 消费资源与切换
 
-平台默认启用 `bethere.background.mode=isolated`。购票、查询、付款 HTTP、渠道回调收悉和巡检借普通池，验票与验票号查询借验票池。其余三个池连接同一个平台 MySQL。
+平台默认启用 `bethere.background.mode=isolated`。购票与原号查询、付款与支付恢复、渠道回调 HTTP 收悉分别借各自的池。三个 MQ 消费组分别使用独立回调线程和连接池。加上验票池，单实例七池合计最多占用平台 MySQL 的 172 个连接。
 
 | 入口 | 线程 | 最小空闲 / 最大连接 | 配置前缀 |
 | --- | ---: | ---: | --- |
-| 普通 | — | 12 / 48 | `spring.datasource.hikari` |
-| 锁票 | 16 | 10 / 16 | `bethere.background.lock-order` |
-| 确认收款 | 8 | 5 / 8 | `bethere.background.payment-notice` |
-| 出票 | 8 | 5 / 8 | `bethere.background.issue-ticket` |
+| 购票与原号查询 | — | 6 / 24 | `spring.datasource.hikari` |
+| 付款与支付恢复 | — | 12 / 48 | `bethere.database.ordinary.payment` |
+| 渠道通知 HTTP 收悉 | — | 4 / 16 | `bethere.database.ordinary.callback` |
+| 锁票 | 32 | 10 / 32 | `bethere.background.lock-order` |
+| MQ 确认收款 | 32 | 5 / 32 | `bethere.background.payment-notice` |
+| 出票 | 16 | 5 / 16 | `bethere.background.issue-ticket` |
 | 验票 | — | 0 / 4 | `bethere.check-in.datasource.hikari` |
 | Mock 渠道 MySQL | — | 2 / 64 | Mock 进程的 `spring.datasource.hikari` |
 

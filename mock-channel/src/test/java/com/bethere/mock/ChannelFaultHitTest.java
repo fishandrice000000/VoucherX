@@ -35,7 +35,9 @@ class ChannelFaultHitTest {
         assertThatThrownBy(() -> unavailable.read(p)).isInstanceOf(ResponseStatusException.class);
         verify(ledger, never()).query(p);
         unavailable.read(UUID.randomUUID());
-        var callback = new CallbackDelivery(null, settings("DROP_CALLBACK", "n1"));
+        var callback = new CallbackDelivery(null,
+                mock(org.springframework.transaction.PlatformTransactionManager.class),
+                settings("DROP_CALLBACK", "n1"));
         try {
             callback.deliver(new CallbackDelivery.Due("n1", p.toString(), a, "{}", 0));
         } finally {

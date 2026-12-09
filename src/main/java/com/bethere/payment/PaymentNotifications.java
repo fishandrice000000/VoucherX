@@ -33,7 +33,7 @@ public class PaymentNotifications implements BusinessHandler {
      */
     @PostMapping("/api/payment-notifications")
     public ResponseEntity<Void> receive(@RequestBody ChannelProtocol.Notice n) {
-        String id = notices.receive(n);
+        String id = ConsumerDataSource.deliver(ConsumerDataSource.CALLBACK, () -> notices.receive(n));
         if (experiment != null) {
             experiment.event("notice_committed", "noticeId", id, "orderId", n.statement().orderId());
         }

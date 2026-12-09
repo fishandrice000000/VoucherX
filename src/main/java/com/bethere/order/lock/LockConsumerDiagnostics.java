@@ -29,9 +29,11 @@ final class LockConsumerDiagnostics {
      * @param meters 物理连接池指标
      * @param mq 主题和基础组名
      * @param settings 本次启动的消费模式
+     * @param split HTTP 付款与通知收悉是否使用独立物理池
      * @param ordinaryName 平台普通池实际使用的名称
      */
     LockConsumerDiagnostics(MeterRegistry meters, LockDeliveryProperties mq, ConsumerSettings settings,
+            @org.springframework.beans.factory.annotation.Value("${bethere.database.ordinary.split}") boolean split,
             @org.springframework.beans.factory.annotation.Value("${spring.datasource.hikari.pool-name}") String ordinaryName) {
         this.meters = meters;
         for (var subscription : settings.subscriptions(mq)) {
@@ -40,6 +42,10 @@ final class LockConsumerDiagnostics {
         names.put("ordinary", ordinaryName);
         names.put("checkin", "bethere-checkin");
         if (settings.mode() == ConsumerSettings.Mode.ISOLATED) {
+            if (split) {
+                names.put("payment", "bethere-payment");
+                names.put("callback", "bethere-callback");
+            }
             for (String tag : ConsumerSettings.TAGS) {
                 String name = ConsumerSettings.name(tag);
                 names.put(name, "bethere-" + name);

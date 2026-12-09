@@ -3,6 +3,7 @@ name: bethere
 services:
   mysql:
     image: mysql:8.0
+    command: ["--max-connections=${BETHERE_MYSQL_MAX_CONNECTIONS:-192}"]
     environment:
       MYSQL_DATABASE: "${BETHERE_DB_NAME:-bethere}"
       MYSQL_USER: "${BETHERE_DB_USER:-bethere}"

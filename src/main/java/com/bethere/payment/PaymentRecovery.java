@@ -1,5 +1,6 @@
 package com.bethere.payment;
 
+import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -89,6 +90,11 @@ public class PaymentRecovery {
     /** 从已落库的通知独立扫描，取得发送许可并成功延期才补投。 */
     @Scheduled(fixedDelayString = "${bethere.recovery.payment-notice.scan-delay}")
     public void notices() {
+        ConsumerDataSource.paymentRecovery(this::retryNotices);
+    }
+
+    /** 从付款池读取到期通知并按原号补投。 */
+    private void retryNotices() {
         var ids = db
                 .sql("""
                         SELECT notice_id FROM ticket_payment_notice WHERE status='PENDING' AND next_retry_at<=UNIX_TIMESTAMP(NOW(6))
@@ -106,6 +112,11 @@ public class PaymentRecovery {
     /** 到期仅触发原单关单裁决，曾经发出的付款仍须在渠道获得可信结论。 */
     @Scheduled(fixedDelayString = "${bethere.order.close.scan-delay}")
     public void closeExpired() {
+        ConsumerDataSource.paymentRecovery(this::closeOrders);
+    }
+
+    /** 在付款池按原订单逐笔处理已到期订单。 */
+    private void closeOrders() {
         var ids = db
                 .sql("""
                         SELECT id FROM ticket_order WHERE status IN ('AWAITING_PAYMENT','PAYMENT_VERIFYING') AND payment_deadline<=UNIX_TIMESTAMP(NOW(6))
@@ -120,6 +131,11 @@ public class PaymentRecovery {
     /** 批量选择原 P，条件延期避免多实例同时发出同一项核实。 */
     @Scheduled(fixedDelayString = "${bethere.order.close.scan-delay}")
     public void reconcile() {
+        ConsumerDataSource.paymentRecovery(this::claimVerifications);
+    }
+
+    /** 在付款池领取需主动核实的原单并提交给虚拟线程。 */
+    private void claimVerifications() {
         var ids = db.sql("""
                 SELECT order_id FROM ticket_payment WHERE next_verify_at<=UNIX_TIMESTAMP(NOW(6))
                 AND (verify_lease_until IS NULL OR verify_lease_until<=UNIX_TIMESTAMP(NOW(6)))
@@ -133,13 +149,13 @@ public class PaymentRecovery {
             try {
                 var original = ledger.snapshot(id);
                 if (original.nextVerifyAt() != null) {
-                    executor.execute(() -> {
+                    executor.execute(() -> ConsumerDataSource.paymentRecovery(() -> {
                         try {
                             verify(original);
                         } finally {
                             lookup.release(lease, true);
                         }
-                    });
+                    }));
                     continue;
                 }
             } catch (RuntimeException failure) {

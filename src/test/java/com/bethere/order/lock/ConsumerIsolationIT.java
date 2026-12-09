@@ -15,6 +15,7 @@ import com.bethere.messaging.ConsumerDataSource;
 import com.bethere.messaging.ConsumerSettings;
 import com.bethere.payment.ChannelProtocol;
 import com.bethere.payment.PaymentLedger;
+import com.bethere.payment.PaymentHttp;
 import com.bethere.payment.PaymentNotifications;
 import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus;
 import org.apache.rocketmq.common.message.MessageExt;
@@ -33,7 +34,10 @@ import org.testcontainers.mysql.MySQLContainer;
 @Testcontainers
 @SpringBootTest(properties = { "bethere.background.mode=isolated", "spring.datasource.hikari.connection-timeout=500",
         "spring.datasource.hikari.minimum-idle=2", "spring.datasource.hikari.maximum-pool-size=2",
-        "bethere.background.lock-order.maximum-pool-size=1", "bethere.background.lock-order.minimum-idle=0",
+        "bethere.database.ordinary.split=true", "bethere.database.ordinary.payment.minimum-idle=0",
+        "bethere.database.ordinary.payment.maximum-pool-size=1", "bethere.database.ordinary.callback.minimum-idle=0",
+        "bethere.database.ordinary.callback.maximum-pool-size=1", "bethere.background.lock-order.maximum-pool-size=1",
+        "bethere.background.lock-order.minimum-idle=0",
         "bethere.background.payment-notice.maximum-pool-size=1", "bethere.background.payment-notice.minimum-idle=0",
         "bethere.background.issue-ticket.maximum-pool-size=1", "bethere.background.issue-ticket.minimum-idle=0" })
 class ConsumerIsolationIT {
@@ -63,6 +67,9 @@ class ConsumerIsolationIT {
     /** 付款 HTTP 使用的账本及订单锁。 */
     @Autowired
     PaymentLedger payments;
+    /** 经过实际路由的用户付款入口。 */
+    @Autowired
+    PaymentHttp paymentHttp;
     /** 渠道回调 HTTP 入口。 */
     @Autowired
     PaymentNotifications notices;
@@ -79,17 +86,27 @@ class ConsumerIsolationIT {
     }
 
     /**
-     * 占满每个消费池，核对同组等待超时，另外三路均能执行真实 SQL。
+     * 逐一占满专池和购票池，同一路等待超时，其余业务仍可执行真实 SQL。
      * @throws Exception 测试库无法借连接
      */
     @Test
     void exhaustedPoolOnlyBlocksItsOwnGroup() throws Exception {
-        for (String blocked : ConsumerSettings.TAGS) {
+        var lanes = List.of("LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET", ConsumerDataSource.PAYMENT,
+                ConsumerDataSource.CALLBACK);
+        try (var one = ordinary.getConnection(); var two = ordinary.getConnection()) {
+            assertThatThrownBy(() -> jdbc.queryForObject("SELECT 1", Integer.class))
+                    .isInstanceOf(org.springframework.jdbc.CannotGetJdbcConnectionException.class);
+            for (String lane : lanes) {
+                assertThat(ConsumerDataSource.deliver(lane, () -> jdbc.queryForObject("SELECT 1", Integer.class)))
+                        .isOne();
+            }
+        }
+        for (String blocked : lanes) {
             try (var held = routing.getResolvedDataSources().get(blocked).getConnection()) {
                 assertThatThrownBy(
                         () -> ConsumerDataSource.deliver(blocked, () -> jdbc.queryForObject("SELECT 1", Integer.class)))
                         .isInstanceOf(org.springframework.jdbc.CannotGetJdbcConnectionException.class);
-                for (String tag : ConsumerSettings.TAGS) {
+                for (String tag : lanes) {
                     if (!tag.equals(blocked)) {
                         assertThat(
                                 ConsumerDataSource.deliver(tag, () -> jdbc.queryForObject("SELECT 1", Integer.class)))
@@ -111,6 +128,7 @@ class ConsumerIsolationIT {
         jdbc.execute("CREATE TABLE pool_audit(stage VARCHAR(32), cid BIGINT)");
         for (String[] trigger : List.of(new String[] { "locked", "INSERT", "ticket_order" },
                 new String[] { "received", "INSERT", "ticket_payment_notice" },
+                new String[] { "user_paid", "INSERT", "ticket_payment" },
                 new String[] { "confirmed", "UPDATE", "ticket_payment_notice" },
                 new String[] { "returned", "UPDATE", "inventory_bucket" },
                 new String[] { "refund", "INSERT", "ticket_refund" },
@@ -118,14 +136,8 @@ class ConsumerIsolationIT {
             jdbc.execute("CREATE TRIGGER audit_" + trigger[0] + " AFTER " + trigger[1] + " ON " + trigger[2]
                     + " FOR EACH ROW INSERT INTO pool_audit VALUES ('" + trigger[0] + "',CONNECTION_ID())");
         }
-        List<Long> ordinarySessions;
-        try (var one = ordinary.getConnection(); var two = ordinary.getConnection()) {
-            ordinarySessions = List.of(connectionId(one), connectionId(two));
-            for (String tag : ConsumerSettings.TAGS) {
-                assertThat(ConsumerDataSource.deliver(tag, () -> jdbc.queryForObject("SELECT 1", Integer.class)))
-                        .isOne();
-            }
-        }
+        long callback = session(ConsumerDataSource.CALLBACK);
+        long userPayment = session(ConsumerDataSource.PAYMENT);
         long lock = session("LOCK_ORDER");
         long notice = session("PAYMENT_NOTICE");
         long issue = session("ISSUE_TICKET");
@@ -152,7 +164,8 @@ class ConsumerIsolationIT {
             assertThat(send("LOCK_ORDER", "LOCK_ORDER", request)).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
             assertThat(sessions("locked")).containsOnly(lock);
             long id = jdbc.queryForObject("SELECT id FROM ticket_order WHERE session_id=?", Long.class, sessionId);
-            var start = payments.prepare(id, 1, "attempt");
+            var start = paymentHttp.pay(1, id, new PaymentHttp.Attempt("attempt")).getBody();
+            assertThat(sessions("user_paid")).containsOnly(userPayment);
             var sending = payments.markSending(id, "attempt");
             String noticeId = UUID.randomUUID().toString();
             var paid = new ChannelProtocol.Statement(start.paymentId(), id, 18000, sending.deadline(), "PAID",
@@ -160,8 +173,7 @@ class ConsumerIsolationIT {
                     "PAID", UUID.randomUUID().toString(), sending.deadline().subtract(BigDecimal.ONE), null, null,
                     18000L, null);
             notices.receive(new ChannelProtocol.Notice(noticeId, paid));
-            assertThat(ordinarySessions).containsAll(sessions("received"));
-            assertThat(sessions("received")).isNotEmpty();
+            assertThat(sessions("received")).containsOnly(callback);
             var gate = new CountDownLatch(1);
             var close = CompletableFuture.supplyAsync(() -> {
                 gate.countDown();

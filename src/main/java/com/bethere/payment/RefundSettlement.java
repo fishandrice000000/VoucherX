@@ -1,6 +1,7 @@
 package com.bethere.payment;
 
 import static com.bethere.payment.ChannelProtocol.*;
+import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -99,6 +100,11 @@ public class RefundSettlement {
     /** 首次直接发起原单退款，回复未知时下次先查 P，已退即在本地结清。 */
     @Scheduled(fixedDelayString = "${bethere.refund.scan-delay}")
     public void scan() {
+        ConsumerDataSource.paymentRecovery(this::scanRefunds);
+    }
+
+    /** 在付款池扫描待执行退款并按原交易结清。 */
+    private void scanRefunds() {
         var rows = db.sql("""
                 SELECT r.order_id,r.payment_id,r.transaction_id,r.amount_cents,r.attempts FROM ticket_refund r
                 JOIN ticket_payment p ON p.order_id=r.order_id

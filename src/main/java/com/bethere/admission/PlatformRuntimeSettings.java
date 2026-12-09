@@ -66,8 +66,19 @@ public class PlatformRuntimeSettings {
         var background = app.getBean(ConsumerSettings.class);
         out.put("bethere.background.mode", background.mode().name().toLowerCase(Locale.ROOT));
         out.put("bethere.background.subscriptions", background.subscriptions(mq));
+        boolean split = background.mode() == ConsumerSettings.Mode.ISOLATED
+                && app.getBean(com.bethere.messaging.OrdinaryPoolSettings.class).split();
+        out.put("bethere.database.ordinary.split", split);
         if (background.mode() == ConsumerSettings.Mode.ISOLATED) {
             var targets = app.getBean(ConsumerDataSource.class).getResolvedDataSources();
+            if (split) {
+                for (String name : java.util.List.of(ConsumerDataSource.PAYMENT, ConsumerDataSource.CALLBACK)) {
+                    var pool = targets.get(name).unwrap(HikariDataSource.class);
+                    String prefix = "bethere.database.ordinary." + name + ".";
+                    out.put(prefix + "maximum-pool-size", pool.getMaximumPoolSize());
+                    out.put(prefix + "minimum-idle", pool.getMinimumIdle());
+                }
+            }
             for (String tag : ConsumerSettings.TAGS) {
                 String prefix = "bethere.background." + ConsumerSettings.name(tag) + ".";
                 var pool = targets.get(tag).unwrap(HikariDataSource.class);

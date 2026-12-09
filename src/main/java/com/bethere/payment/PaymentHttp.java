@@ -1,5 +1,6 @@
 package com.bethere.payment;
 
+import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.util.Map;
 import com.bethere.admission.CircuitBreaker;
@@ -55,7 +56,18 @@ public class PaymentHttp implements AuthenticatedAudience {
     @PostMapping("/payments")
     public ResponseEntity<PaymentLedger.Progress> pay(@RequestAttribute(AuthenticatedAudience.USER_ID) long actor,
             @PathVariable long orderId, @RequestBody Attempt attempt) {
-        String a = attempt.attemptId();
+        return ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT,
+                () -> submit(actor, orderId, attempt.attemptId()));
+    }
+
+    /**
+     * 依次登记意图、记录发送并更新原尝试进展，渠道往返位于本地事务之间。
+     * @param actor 付款人
+     * @param orderId 原订单号
+     * @param a 付款尝试号
+     * @return 原尝试的已提交进展与 HTTP 状态
+     */
+    private ResponseEntity<PaymentLedger.Progress> submit(long actor, long orderId, String a) {
         var ready = ledger.prepare(orderId, actor, a);
         if (!a.equals(ready.attemptId())
                 || !("NOT_SENT".equals(ready.attemptStatus()) || "SENT_UNKNOWN".equals(ready.attemptStatus()))) {
@@ -100,6 +112,7 @@ public class PaymentHttp implements AuthenticatedAudience {
     @PostMapping("/cancel")
     public Map<String, Object> cancel(@RequestAttribute(AuthenticatedAudience.USER_ID) long actor,
             @PathVariable long orderId) {
-        return Map.of("orderId", orderId, "status", ledger.cancel(orderId, actor));
+        return Map.of("orderId", orderId, "status",
+                ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT, () -> ledger.cancel(orderId, actor)));
     }
 }

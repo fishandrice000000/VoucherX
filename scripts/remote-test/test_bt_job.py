@@ -33,6 +33,20 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual("isolated", trial.call_args.args[-1])
 
 
+class ChannelPoolArchive(unittest.TestCase):
+    def test_preserves_embedded_timestamps_and_errors(self):
+        import json
+        from bt_job import archive_mock_pool
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "services.log").write_text('mock | ordinary log\nmock | BETHERE_MOCK_POOL {"ns":100,"pool":{"max":64}}\n'
+                'mock | BETHERE_MOCK_POOL {"ns":200,"error":"sample-error"}\n')
+            archive_mock_pool(root)
+            rows = [json.loads(line) for line in (root / "mock-pool.jsonl").read_text().splitlines()]
+            self.assertEqual([100, 200], [r["ns"] for r in rows])
+            self.assertEqual("sample-error", rows[1]["error"])
+
+
 class TopicReadiness(unittest.TestCase):
     def test_cold_admin_and_route_can_recover(self):
         def result(code, output=""):

@@ -66,9 +66,15 @@ def audit(s, runtime):
             runtime.get("rowLockIntervalMs", 1000) * MS,
             lambda row: isinstance(row.get("waits"), list) and row.get("connections") is not None,
         ),
-        "channel-connections": (NS, lambda row: row.get("connections") is not None and (
-            consumers.BASE + "mode" not in settings or {"active", "pending", "acquireCount", "acquireNanos", "timeouts", "max"} <= row.get("pool", {}).keys())),
+        "channel-connections": (NS, lambda row: row.get("connections") is not None),
     }
+    def mock_pool(row):
+        return {"active", "pending", "acquireCount", "acquireNanos", "timeouts", "max"} <= row.get("pool", {}).keys()
+
+    if runtime.get("mockPoolSource") == "process":
+        checks["mock-pool"] = (NS, mock_pool)
+    elif consumers.BASE + "mode" in settings:
+        checks["channel-connections"] = (NS, lambda row: row.get("connections") is not None and mock_pool(row))
     reports = {}
     for name, (period, check) in checks.items():
         report = coverage(s.rows(name + ".jsonl"), s.begin, s.stop, period, check)

@@ -190,4 +190,4 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 
 [离线统计](bt_statistics.py)从整套协调器的检查点或指定的本地原件生成 JSON 和 Markdown。bt-002、bt-003 按原单统计首次付款实发至出票提交的 P50/P99 和已收款未出票数。逐单回执、计时公式和分母见[付款实发至出票提交](bethere-experiments.md#付款实发至出票提交)。
 
-[MQ 消费资源对照](bethere-experiments.md#消费资源专项)列出三档同制品启动参数、各组与物理池观测口径。[消费资源核对](bt_consumer_resources.py)供启动器和离线评分共用。
+[MQ 消费资源对照](bethere-experiments.md#消费资源专项)列出三档同制品启动参数、各组与物理池观测口径（含渠道进程内采样）。[消费资源核对](bt_consumer_resources.py)供启动器和离线评分共用。

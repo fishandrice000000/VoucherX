@@ -128,6 +128,21 @@ def drain_queues(raw, platform, settings):
         time.sleep(0.25)
 
 
+def archive_mock_pool(raw):
+    """提取渠道进程定时原件，样本时间取自渠道，采集失败行原样参与覆盖验证。"""
+    marker = "BETHERE_MOCK_POOL "
+    count = 0
+    with (raw / "services.log").open() as source, (raw / "mock-pool.jsonl").open("x") as output:
+        for line in source:
+            if marker in line:
+                payload = line.split(marker, 1)[1]
+                json.loads(payload)
+                output.write(payload)
+                count += 1
+    if not count:
+        raise ValueError("渠道未输出进程内连接池样本")
+
+
 def collector_counters(path):
     with urllib.request.urlopen("http://127.0.0.1:18888/metrics", timeout=3) as reply:
         path.write_bytes(reply.read())
@@ -265,7 +280,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
         (ROOT / "docker/rocketmq/broker.conf").read_text().replace("listenPort=11911", "listenPort=32911")
     )
     (state / "broker.conf").chmod(0o644)
-    (state / "mock.env").write_text(f"SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE={MOCK_POOL_MAXIMUM}\nMANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE=health,metrics\n")
+    (state / "mock.env").write_text(f"SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE={MOCK_POOL_MAXIMUM}\nBETHERE_MOCK_OBSERVATION_POOLSAMPLING=true\n")
     otel = raw / "otel"
     otel.mkdir()
     config = dict(
@@ -413,6 +428,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
             runtime = dict(
                 consumerProfile=consumer_profile,
                 rowLockIntervalMs=250,
+                mockPoolSource="process",
                 matrixSize=MATRIX,
                 project=project,
                 revision=output("git", "rev-parse", "HEAD"),
@@ -520,6 +536,7 @@ def trial(raw, state, env, t, classes, consumer_profile):
     finally:
         with (raw / "services.log").open("x") as log:
             attempt("serviceLogs", lambda: run(*compose, *profile, "logs", "--no-color", stdout=log))
+        attempt("mockPool", lambda: archive_mock_pool(raw))
         attempt("cleanup", lambda: run(*compose, *profile, "down", "--volumes", "--timeout", "15"))
         phase("cleanupEnd")
         write(raw / "execution-errors.json", errors)

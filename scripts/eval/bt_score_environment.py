@@ -191,12 +191,12 @@ def environment(s):
                 s.problem("undrained-broker-queue", name, row["queue"], row["maxOffset"],
                           q.get("localConsumedOffset"), business=True)
     if consumers.BASE + "mode" in settings:
-        consumer_windows(s, settings, final)
+        consumer_windows(s, settings, final, runtime.get("mockPoolSource"))
     errors = s.file("execution-errors.json", [])
     if errors:
         s.problem("execution-errors", errors)
 
-def consumer_windows(s, settings, final):
+def consumer_windows(s, settings, final, mock_source):
     """从同窗首末累计计数和分组八队列观测复算占用、借连接与停发排空。"""
     windows = defaultdict(list)
     pools = defaultdict(list)
@@ -220,7 +220,8 @@ def consumer_windows(s, settings, final):
         if in_window(row["ns"], s.begin, s.end) and consumers.pools_ready(sample, settings):
             for name, pool in sample["pools"].items():
                 pools[name].append(pool)
-    for row in s.rows("channel-connections.jsonl"):
+    mock_file = "mock-pool.jsonl" if mock_source == "process" else "channel-connections.jsonl"
+    for row in s.rows(mock_file):
         if in_window(row["ns"], s.begin, s.end) and "pool" in row:
             pools["mock"].append(row["pool"])
     s.extra["connectionPools"] = {k: consumers.pool_summary(v) for k, v in pools.items() if v}

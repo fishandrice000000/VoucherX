@@ -117,20 +117,8 @@ def main():
         return query(platform, sql)
 
     def channel_connections():
-        row = query(channel, """SELECT JSON_OBJECT('connections',VARIABLE_VALUE)
+        return query(channel, """SELECT JSON_OBJECT('connections',VARIABLE_VALUE)
                      FROM performance_schema.global_status WHERE VARIABLE_NAME='Threads_connected';""")
-        pool = {}
-        for key in ("active", "pending", "max", "acquire", "timeout"):
-            url = "http://127.0.0.1:28090/actuator/metrics/hikaricp.connections." + key
-            with urllib.request.urlopen(url, timeout=2) as response:
-                measurements = {m["statistic"]: m["value"] for m in json.load(response)["measurements"]}
-            if key == "acquire":
-                pool.update(acquireCount=measurements["COUNT"], acquireNanos=measurements["TOTAL_TIME"] * 1e9)
-            elif key == "timeout":
-                pool["timeouts"] = measurements["COUNT"]
-            else:
-                pool[key] = measurements["VALUE"]
-        return dict(row, pool=pool)
 
     def clock():
         return {"monoNs": time.monotonic_ns(), "realtimeNs": time.time_ns()}

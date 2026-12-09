@@ -320,7 +320,12 @@ def trial(raw, state, env, t, classes):
 
     use_otel = bool(t["otelRatio"])
     profile = ["--profile", "otel"] if use_otel else []
-    props = dict(t["app"])
+    requested_app = {
+        "bethere.background.concurrency": 24,
+        "spring.datasource.hikari.maximum-pool-size": 48,
+        **t["app"],
+    }
+    props = dict(requested_app)
     props.update(
         {
             "bethere.eval.credentials-file": str(state / "auth.tsv"),
@@ -416,7 +421,7 @@ def trial(raw, state, env, t, classes):
                 revision=output("git", "rev-parse", "HEAD"),
                 queues=queues,
                 jvm=jvm,
-                requestedApp=t["app"],
+                requestedApp=requested_app,
                 requestedMockPoolMaximum=MOCK_POOL_MAXIMUM,
                 artifacts={p.name: digest(p) for p in (JAR, MOCK)},
                 containers=containers,

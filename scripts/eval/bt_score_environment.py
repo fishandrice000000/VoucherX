@@ -4,9 +4,11 @@ from bt_plan import LEGACY_MATRIX
 from bt_score import delta_ms, in_window
 
 
-def expected_settings(trial):
+def expected_settings(trial, requested_app=None):
+    # 旧归档未单列平台资源预算，按当时的 18 个消费者、40 个普通连接复算。
+    requested_app = requested_app or {}
     expected = {
-        "spring.datasource.hikari.maximum-pool-size": 40,
+        "spring.datasource.hikari.maximum-pool-size": requested_app.get("spring.datasource.hikari.maximum-pool-size", 40),
         "spring.datasource.hikari.minimum-idle": 32,
         "bethere.check-in.datasource.hikari.maximum-pool-size": 4,
         "bethere.check-in.datasource.hikari.minimum-idle": 0,
@@ -30,7 +32,7 @@ def expected_settings(trial):
         "bethere.order.payment-window": "PT10M",
         "bethere.inventory.default-bucket-count": 128,
         "bethere.inventory.max-bucket-attempts": 16,
-        "bethere.background.concurrency": 18,
+        "bethere.background.concurrency": requested_app.get("bethere.background.concurrency", 18),
         "bethere.admission.protection-limit": 500,
         "bethere.admission.token-capacity": 100,
         "bethere.lookup.get-concurrency": 8,
@@ -72,7 +74,7 @@ def params(s, deployment, runtime):
     settings = deployment.get("settings", {})
     platform = settings.get("platform", {}).get("settings", {})
     channel = settings.get("channel", {}).get("settings", {})
-    for k, v in expected_settings(s.trial).items():
+    for k, v in expected_settings(s.trial, runtime.get("requestedApp")).items():
         want = str(v).lower()
         if k.endswith("delay") and want.endswith("s") and not want.startswith("pt"):
             want = "pt" + want

@@ -183,6 +183,24 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual(1, report["business"]["ledger"]["bucketBalances"][0]["issued"])
             self.assertEqual("not-applicable", report["performance"]["verdict"])
 
+    def test_platform_budgets_are_checked_against_the_request_for_each_run(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            RawFixture(path)
+            runtime = path / "runtime.json"
+            budget = {"bethere.background.concurrency": 24, "spring.datasource.hikari.maximum-pool-size": 48}
+            write(runtime, dict(json.loads(runtime.read_text()), requestedApp=budget))
+            issues = Round(path).build()["measurement"]["issues"]
+            self.assertCountEqual(issues, [
+                {"issue": "actual-platform-setting", "ids": ["bethere.background.concurrency", 24, 18]},
+                {"issue": "actual-platform-setting", "ids": ["spring.datasource.hikari.maximum-pool-size", 48, 40]},
+            ])
+            deployment = path / "snapshot/deployment.json"
+            data = json.loads(deployment.read_text())
+            data["settings"]["platform"]["settings"].update(budget)
+            write(deployment, data)
+            self.assertEqual([], Round(path).build()["measurement"]["issues"])
+
     def test_verified_mock_pool_uses_requested_budget(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)

@@ -9,6 +9,7 @@ x-mysql: &mysql
 services:
   mysql:
     <<: *mysql
+    command: ["--max-connections=${BT_PLATFORM_MYSQL_MAX_CONNECTIONS:-151}"]
     cpuset: "${BT_PLATFORM_CPU_MASK:-4-7}"
     environment:
       MYSQL_DATABASE: bethere

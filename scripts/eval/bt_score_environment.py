@@ -69,7 +69,7 @@ def expected_settings(trial, requested_app=None):
             ("half-open-probes", 2),
         ):
             expected[f"bethere.breaker.{dep}.{tag}"] = v
-    expected.update({k: v for k, v in requested_app.items() if k.startswith((consumers.BASE, consumers.ORDINARY))})
+    expected.update({k: v for k, v in requested_app.items() if k.startswith((consumers.BASE, consumers.ORDINARY, consumers.SPLIT))})
     expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
     return expected
 

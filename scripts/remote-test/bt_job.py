@@ -297,6 +297,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4):
     otel.mkdir()
     config = dict(
         BT_PLATFORM_CPU_MASK=platform_mask,
+        BT_PLATFORM_MYSQL_MAX_CONNECTIONS=192 if consumer_profile == "split32" else 151,
         BT_SOURCE_DIR=ROOT,
         BT_MOCK_TAG=digest(MOCK)[:24],
         BT_UID=os.getuid(),
@@ -403,6 +404,10 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4):
     try:
         with contextlib.ExitStack() as stack:
             run(*compose, *profile, "up", "--build", "-d", "--wait", "--wait-timeout", "180")
+            mysql_limit = int(output(*compose, "exec", "-T", "mysql", "sh", "-ec",
+                                    'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" -BN -e "SELECT @@GLOBAL.max_connections"'))
+            if mysql_limit != config["BT_PLATFORM_MYSQL_MAX_CONNECTIONS"]:
+                raise RuntimeError(f"平台 MySQL 实际连接上限与配置不符：{mysql_limit}")
             proxy = start(
                 stack,
                 raw / "proxy.log",
@@ -455,6 +460,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4):
                 callbackUrl=callback_url,
                 paymentHttpListeners=proxy_ready["paymentHttpListeners"],
                 platformCpuCount=platform_cpus,
+                platformMysqlMaxConnections=mysql_limit,
                 consumerProfile=consumer_profile,
                 proxyForwardWorkers=proxy_ready["forwardWorkers"],
                 rowLockIntervalMs=250,
@@ -520,7 +526,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4):
                 EVAL / "bt_drive.py",
                 "--out",
                 raw,
-                *(["--purchase-inflight", "512", "--payment-inflight", "256"] if consumer_profile == "isolated32" else []),
+                *(["--purchase-inflight", "512", "--payment-inflight", "256"] if consumer_profile in ("isolated32", "split32") else []),
                 env=env,
             )
             until(lambda: mask(driver.pid) == driver_mask, driver, 5)

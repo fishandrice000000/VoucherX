@@ -39,8 +39,18 @@ class ConsumerResources(unittest.TestCase):
 
     def test_shared_and_isolated_connection_budgets(self):
         from bt_consumer_resources import profile_settings, pool_budgets
-        for profile, budget in (("shared18", 44), ("shared32", 60), ("isolated", 84), ("isolated32", 132)):
+        for profile, budget in (("shared18", 44), ("shared32", 60), ("isolated", 84), ("isolated32", 132), ("split32", 156)):
             self.assertEqual(budget, sum(pool_budgets(profile_settings(profile)).values()))
+
+    def test_split_pool_samples_distinguish_full_and_waiting(self):
+        from bt_consumer_resources import profile_settings, pool_budgets, pool_summary
+        settings = profile_settings("split32")
+        self.assertEqual({"ordinary": 24, "payment": 48, "callback": 16, "checkin": 4,
+                          "lock-order": 32, "payment-notice": 16, "issue-ticket": 16}, pool_budgets(settings))
+        rows = [dict(active=a, pending=p, max=16, acquireCount=i, acquireNanos=i, timeouts=0)
+                for i, (a, p) in enumerate(((15, 0), (16, 0), (16, 3)))]
+        result = pool_summary(rows)
+        self.assertEqual((2, 1), (result["fullSamples"], result["fullWithWaitersSamples"]))
 
     def test_large_profile_threads_and_pools(self):
         from bt_consumer_resources import profile_settings, pool_budgets, subscriptions

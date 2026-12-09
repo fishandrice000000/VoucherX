@@ -113,3 +113,5 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 单笔冒烟可设 `BETHERE_SMOKE_FRESH=1` 将新原号留在该作业目录，`BETHERE_SMOKE_PROJECT` 指向本次创建的独立票务 Compose 项目。代理的 HTTP 转发线程上限默认 96，生效配置写入 `proxy.ready` 和 `runtime.json`。消费资源与平台 CPU 专项的单场启动参数及采集口径见[消费资源专项](../eval/bethere-experiments.md#消费资源专项)。
 
 专项启用渠道进程内连接池采样，作业从容器日志提取 `mock-pool.jsonl`，与渠道 MySQL 的连接总数分别核验采样覆盖。
+
+普通池分流专项使用 `--batch bt-002 --trial 1 --kind formal --consumer-profile split32 --platform-cpus 8`。隔离订阅沿用 32/16/16，购票及查询、付款与恢复、HTTP 通知分别使用 24/48/16 个连接，最小空闲 6/12/4。该档平台 MySQL 上限 192，启动时从数据库回读。旧档 isolated32 仍可按原普通池 64 对照。

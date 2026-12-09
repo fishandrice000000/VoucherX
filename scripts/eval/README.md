@@ -191,3 +191,5 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 [离线统计](bt_statistics.py)从整套协调器的检查点或指定的本地原件生成 JSON 和 Markdown。bt-002、bt-003 按原单统计首次付款实发至出票提交的 P50/P99 和已收款未出票数。逐单回执、计时公式和分母见[付款实发至出票提交](bethere-experiments.md#付款实发至出票提交)。
 
 [MQ 消费资源对照](bethere-experiments.md#消费资源专项)列出各消费档及平台组 4/8 逻辑 CPU 的启动参数、代理转发线程、各组与物理池观测口径（含渠道进程内采样）。[消费资源核对](bt_consumer_resources.py)供启动器和离线评分共用。
+
+普通池分流专项使用 `--batch bt-002 --trial 1 --kind formal --consumer-profile split32 --platform-cpus 8`。隔离订阅沿用 32/16/16，购票及查询、付款与恢复、HTTP 通知分别使用 24/48/16 个连接，最小空闲 6/12/4。该档平台 MySQL 上限 192，启动时从数据库回读。旧档 isolated32 仍可按原普通池 64 对照。

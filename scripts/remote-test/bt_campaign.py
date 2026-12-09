@@ -20,11 +20,11 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts/eval"))
-from bt_plan import BATCHES, COUNTS, DIRECTED, NAMES, trial_config
+from bt_plan import BATCHES, DIRECTED, LEGACY_MATRIX, MATRIX, MATRIX_COUNTS, NAMES, trial_config
 from bt_archive import collect
 from bt_job import digest
 
-DEFAULT_STATE = Path.home() / ".local/state/bethere-campaign/20261209"
+DEFAULT_STATE = Path.home() / ".local/state/bethere-campaign" / f"bt-{MATRIX}"
 RUNNER = Path.home() / "voucherx-runner"
 RETRY_SECONDS = 20
 
@@ -63,9 +63,9 @@ def locked(path, blocking=False):
         yield
 
 
-def plan():
+def plan(matrix=MATRIX):
     rows = []
-    for index, (batch, count) in enumerate(zip(BATCHES, COUNTS), 1):
+    for index, (batch, count) in enumerate(zip(BATCHES, MATRIX_COUNTS[matrix]), 1):
 
         def append(kind, trial, case=None):
             rows.append(
@@ -80,7 +80,12 @@ def plan():
 
         append("prerun", 1)
         if batch == "bt-008":
-            append("prerun", 5)
+            # 两种输入都以熔断启用、无故障的配置预跑。
+            random_enabled = next(
+                i for i in range(1, count + 1)
+                if (t := trial_config(batch, i, matrix=matrix))["random"] and t["arm"] == "enabled"
+            )
+            append("prerun", random_enabled)
         for case in DIRECTED.get(index, ()):
             append("directed", 1, case)
         for trial in range(1, count + 1):
@@ -266,6 +271,7 @@ def read_state(path):
         return read(path / "campaign.json")
     return dict(
         schema=1,
+        matrixSize=MATRIX,
         campaign=secrets.token_hex(6),
         created=now(),
         cursor=0,
@@ -393,15 +399,64 @@ def archive_orphan(row):
 
 
 def count_status(s):
+    matrix = s.get("matrixSize", LEGACY_MATRIX)
     return dict(
         campaign=s["campaign"],
         created=s["created"],
         completed=s["completed"],
         blocked=s["blocked"],
         cursor=s["cursor"],
-        counts=dict(collections.Counter(r["kind"] for r in plan()[: s["cursor"]])),
+        matrixSize=matrix,
+        counts=dict(collections.Counter(r["kind"] for r in plan(matrix)[: s["cursor"]])),
         current=s["attempts"][-1] if s["attempts"] else None,
     )
+
+
+def plan_document(steps):
+    return dict(counts=dict(collections.Counter(r["kind"] for r in steps)), steps=steps)
+
+
+def require_current(state):
+    if state.get("matrixSize", LEGACY_MATRIX) != MATRIX:
+        raise ValueError("此检查点属于旧矩阵；先在暂停处执行 replan，或使用新的状态目录")
+
+
+def replan(path):
+    """缩编已暂停的旧检查点，仅继承新计划中参数相同、连续完成的前缀。"""
+    old = read(path / "campaign.json")
+    if old.get("matrixSize") == MATRIX:
+        return count_status(old)
+    if old.get("matrixSize", LEGACY_MATRIX) != LEGACY_MATRIX or not old["blocked"] or old["completed"]:
+        raise ValueError("replan 需要尚未完成且已暂停的旧矩阵")
+    steps = plan()
+    by_key = {r["key"]: i for i, r in enumerate(steps)}
+    last = old["attempts"][-1]
+    if last["key"] not in by_key or not (last.get("archive") or last.get("partialArchive")):
+        raise ValueError("当前阻塞场须保留在新计划中并先完成原件回收")
+    attempts = []
+    for row in old["attempts"]:
+        if row["key"] not in by_key:
+            continue
+        args = row["batch"], row["trial"], row["actualKind"], row["case"]
+        expected = trial_config(*args)
+        if trial_config(*args, matrix=LEGACY_MATRIX) != expected:
+            raise ValueError("旧检查点已执行不同负载的同号场，请使用新的状态目录")
+        if row["status"] == "archived" and read(Path(row["archive"]) / "selection.json") != [expected]:
+            raise ValueError(f"归档选择与新计划不符 {row['key']}，请使用新的状态目录")
+        attempts.append(dict(row, index=by_key[row["key"]]))
+    cursor = by_key[last["key"]]
+    if sorted(r["index"] for r in attempts if r["status"] == "archived") != list(range(cursor)):
+        raise ValueError("可继承的归档不构成完整前缀，请使用新的状态目录")
+    backup = path / "campaign-80.json"
+    if backup.exists() and read(backup) != old:
+        raise ValueError("旧矩阵检查点备份已被占用")
+    if not backup.exists():
+        write(backup, old)
+    state = dict(old, matrixSize=MATRIX, cursor=cursor, attempts=attempts,
+                 previousCheckpoint=backup.name, tokenNamespace=secrets.token_hex(6))
+    write(path / "plan.json", plan_document(steps))
+    write(path / "campaign.json", state)
+    return count_status(state)
 
 
 def rewind_comparison(steps, state, new_revision):
@@ -442,6 +497,7 @@ def launch(args):
         raise ValueError("--not-before 需要显式时区")
     with locked(path / "coordinator.lock"):
         s = read_state(path)
+        require_current(s)
         checkpoint = lambda: write(path / "campaign.json", s)
         if "notBefore" not in s:
             s["notBefore"] = due.isoformat()
@@ -461,6 +517,8 @@ def launch(args):
                 )
                 continue
             ready = read(ready_file)
+            if ready.get("matrixSize") != MATRIX:
+                raise ValueError("请用 ready 登记新矩阵的已验收版本")
             if (
                 s["attempts"]
                 and s["attempts"][-1]["index"] == s["cursor"]
@@ -475,7 +533,7 @@ def launch(args):
                     step,
                     index=index,
                     attempt=attempt,
-                    token=f"btm-{s['campaign']}-{index:03d}-a{attempt}",
+                    token=f"btm-{s.get('tokenNamespace', s['campaign'])}-{index:03d}-a{attempt}",
                     actualKind="rerun" if attempt > 1 and step["kind"] == "formal" else step["kind"],
                     status="planned",
                     revision=ready["revision"],
@@ -570,7 +628,7 @@ def launch(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "action", nargs="?", default="plan", choices=["plan", "status", "ready", "launch", "retry", "worker"]
+        "action", nargs="?", default="plan", choices=["plan", "status", "ready", "launch", "retry", "replan", "worker"]
     )
     p.add_argument(
         "operation", nargs="?", choices=("revision", "execute", "ensure", "status", "orphan-manifest")
@@ -589,9 +647,7 @@ def main():
         print(json.dumps(worker(args), ensure_ascii=False))
     elif args.action == "plan":
         rows = plan()
-        print(
-            json.dumps(dict(counts=dict(collections.Counter(r["kind"] for r in rows)), steps=rows), indent=2)
-        )
+        print(json.dumps(plan_document(rows), indent=2))
     elif args.action == "status":
         print(
             json.dumps(
@@ -602,11 +658,15 @@ def main():
                 indent=2,
             )
         )
+    elif args.action == "replan":
+        with locked(args.state / "coordinator.lock"):
+            print(json.dumps(replan(args.state), ensure_ascii=False, indent=2))
     elif args.action == "launch":
         return launch(args)
     else:
         args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         if args.action == "ready":
+            require_current(read_state(args.state))
             head = revision(ROOT)
             if not clean_sources(ROOT) or rpc("revision") != {"revision": head, "clean": True}:
                 raise ValueError("本机与 WSL 设施源码未同时处在已提交的同一版本")
@@ -619,14 +679,15 @@ def main():
                     state = read_state(args.state)
                     if state["attempts"] and not state["blocked"]:
                         raise ValueError("仅在已暂停的诊断检查点更换设施版本")
-                    write(ready_path, dict(time=now(), revision=head, reason=args.reason))
+                    write(ready_path, dict(time=now(), revision=head, matrixSize=MATRIX, reason=args.reason))
             else:
-                write(ready_path, dict(time=now(), revision=head, reason=args.reason))
+                write(ready_path, dict(time=now(), revision=head, matrixSize=MATRIX, reason=args.reason))
             return
         if not args.reason:
             p.error("retry --reason 须说明诊断和补跑依据")
         with locked(args.state / "coordinator.lock"):
             s = read_state(args.state)
+            require_current(s)
             if not s["blocked"]:
                 raise ValueError("当前没有待诊断的失败或无效场")
             last = s["attempts"][-1]
@@ -635,7 +696,10 @@ def main():
                 last["status"] = "planned"
             else:
                 last["status"] = "retry-approved"
-                new_head = read(args.state / "facility-ready.json")["revision"]
+                ready = read(args.state / "facility-ready.json")
+                if ready.get("matrixSize") != MATRIX:
+                    raise ValueError("请用 ready 登记新矩阵的已验收版本")
+                new_head = ready["revision"]
                 rewind_comparison(plan(), s, new_head)
             last.setdefault("diagnosis", []).append(
                 dict(reason=args.reason, time=now(), previous=s["blocked"])

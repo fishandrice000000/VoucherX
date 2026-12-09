@@ -26,16 +26,16 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.s
 
 | 批次 | 正式场数 | 输入与对照 | 定向 case |
 | --- | ---: | --- | --- |
-| bt-001 | 4 | 175 次新购票/s、10 次异场验票/s、120 s。每秒 5 个不同目标，收到首次 202 后各补 8 路重提。独立查库后汇合，消费者事务外等待至多 2.5 s。 | last-device、dual-accepted、issue-replay、checkin-race |
-| bt-002 | 12 | 131701–131703。每种子健康、降级各一对，固定 210/s 对 AIMD 200 起步。180 s 随机段后接 60 s 波谷。降级窗依次为 55–111、61–122、43–94 s，统一限锁票交付 150/s。 | — |
-| bt-003 | 12 | 四份随机输入，种子依次 131701–131704。桶数顺序为 1/64/128、128/64/1、64/1/128、128/1/64。128 桶发布省略桶数，查主库核实。固定 500/s、容量 100、积压硬保护 500。 | — |
-| bt-004 | 8 | 4 对交替顺序。前置点查对热路由/布隆。正式 120 s 只发新购票 1,000/s。排空、按号查询和库存复核在窗后进行。 | read-calibration |
-| bt-005 | 4 | 27,751 张、128 桶。每场 600 个目标，真实 Lua 新预占后丢回执，只发一次，各自核对归属、到期和关单原桶返还。 | last-return |
-| bt-006 | 8 | 4 对正常/跳过首次入队，故障目标 600 个，首检 5 s、每批 64、轮后 500 ms、再次检查 10 s。按独立 Broker 队列历史复算。 | notice-recovery、issue-recovery |
-| bt-007 | 8 | 4 对，固定 175/s，固定入口 210/s，第 30–60 s 拦截专线的新预占命令。 | — |
-| bt-008 | 8 | 固定流 2 对，131702 冻结流 2 对。对应第 30、20 s 起拦截 30 s 锁票 SEND，补发每批 32、轮后 1 s。 | — |
-| bt-009 | 8 | 4 对。6,000 个待支付原订单，首次付款 50/s × 120 s、128 在途。第 30–60 s 拦截新付款。旧单检查单独调度。 | payment-recovery、mock-outage |
-| bt-010 | 8 | 4 对，60 s。新 POST 3,000/s、待支付/已出票本人 GET 各 75/s、异场有效验票 60/s。POST 与 GET 默认各 200/s、8 在查，对照只旁路这两项。 | — |
+| bt-001 | 2 | 175 次新购票/s、10 次异场验票/s、120 s。每秒 5 个不同目标，收到首次 202 后各补 8 路重提。独立查库后汇合，消费者事务外等待至多 2.5 s。 | last-device、dual-accepted、issue-replay、checkin-race |
+| bt-002 | 6 | 依次为 131701 健康（固定→AIMD）、131701 降级（AIMD→固定）、131702 健康（AIMD→固定），固定 210/s 对 AIMD 200 起步。180 s 随机段后接 60 s 波谷。降级窗为 55–111 s，限锁票交付 150/s。 | — |
+| bt-003 | 6 | 两份冻结输入，种子依次 131701、131702。桶数顺序为 1/64/128、128/64/1。128 桶发布省略桶数，查主库核实。固定 500/s、容量 100、积压硬保护 500。 | — |
+| bt-004 | 4 | 2 对交替顺序。前置点查对热路由/布隆。正式 120 s 只发新购票 1,000/s。排空、按号查询和库存复核在窗后进行。 | read-calibration |
+| bt-005 | 2 | 27,751 张、128 桶。每场 600 个目标，真实 Lua 新预占后丢回执，只发一次，各自核对归属、到期和关单原桶返还。 | last-return |
+| bt-006 | 4 | 2 对正常/跳过首次入队，故障目标 600 个，首检 5 s、每批 64、轮后 500 ms、再次检查 10 s。按独立 Broker 队列历史复算。 | notice-recovery、issue-recovery |
+| bt-007 | 4 | 2 对，固定 175/s，固定入口 210/s，第 30–60 s 拦截专线的新预占命令。 | — |
+| bt-008 | 4 | 固定流 1 对（启用→旁路），131702 冻结流 1 对（旁路→启用）。对应第 30、20 s 起拦截 30 s 锁票 SEND，补发每批 32、轮后 1 s。 | — |
+| bt-009 | 4 | 2 对。6,000 个待支付原订单，首次付款 50/s × 120 s、128 在途。第 30–60 s 拦截新付款。旧单检查单独调度。 | payment-recovery、mock-outage |
+| bt-010 | 4 | 2 对，60 s。新 POST 3,000/s、待支付/已出票本人 GET 各 75/s、异场有效验票 60/s。POST 与 GET 默认各 200/s、8 在查，对照只旁路这两项。 | — |
 
 bt-002、bt-003 两侧均使用 5% OTel，并在首次查见待支付时付款一次。预热、正式段和波谷都在付款后停止查票。单笔接线冒烟在排空后查回一次并验票。其余批次默认关闭 OTel。随机时间表直接读取[六号流量冻结文件](../../eval/013-admission-rate/scenario-6/README.md)。三类依赖熔断仅改变所选 breaker 的 enabled 设置。Mock 整体失联夹具另建至少 100 笔已收未确认和 100 笔待关原单，保留 30 秒内新付款及共享查关预算证据。
 
@@ -53,7 +53,7 @@ python3 -B scripts/remote-test/bt_archive.py status "$JOB"
 # 下阶段健康预跑
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind prerun --trial 1')
 
-# 全部12场正式试次，或把 all 换成一个从1开始的 trial
+# 本批全部 6 场正式试次，或把 all 换成一个从1开始的 trial
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind formal --trial all')
 
 # 单独的定向夹具与补跑
@@ -118,16 +118,18 @@ bt-002、bt-003 的新计划在 `trial.json` 记录 `load.pollAfterPayment=false
 
 ## 整套编排与恢复
 
-[整套协调器](../remote-test/bt_campaign.py)在 thinkpad-server 持久保存每次启动、失败、补跑和回收的检查点。80 场正式试次按上表顺序展开。每批先安排一次健康预跑，bt-008 的第二种到达曲线另作一次健康预跑，共 11 场。另有 10 场模块定向用例。三种类型分别编号。每个 WSL 任务只负责一场。只读查看计划和状态可随时执行。
+[整套协调器](../remote-test/bt_campaign.py)在 thinkpad-server 持久保存每次启动、失败、补跑和回收的检查点。40 场正式试次按上表顺序展开。每批先安排一次健康预跑，bt-008 以熔断启用配置分别预跑固定曲线（trial 1）与随机曲线（trial 4），共 11 场预跑。另有 10 场模块定向用例，整套共 61 场。三种类型分别编号。每个 WSL 任务只负责一场。只读查看计划和状态可随时执行。
 
 ```bash
-STATE="$HOME/.local/state/bethere-campaign/20261209"
+STATE="$HOME/.local/state/bethere-campaign/bt-40"
 python3 -B scripts/remote-test/bt_campaign.py plan
 python3 -B scripts/remote-test/bt_campaign.py status --state "$STATE"
 # 先预览并同步已提交的源码。验收作业成功后写入本次通过的修订和具体验证依据。
 python3 -B scripts/remote-test/bt_campaign.py ready --state "$STATE" --reason '在此填写通过验收的 WSL 任务名'
 python3 -u -B scripts/remote-test/bt_campaign.py launch --state "$STATE" --not-before '2026-12-09T07:05:00+08:00'
 ```
+
+旧 80 场协调器已暂停并回收当前失败场时，可对原状态目录执行 `python3 -B scripts/remote-test/bt_campaign.py replan --state "$STATE"`。它保存原检查点 `campaign-80.json`，按归档中的 `selection.json` 核对并继承已完成的前缀，保留阻塞场及其归档。随后用新版本执行 `ready`，诊断完成后再执行 `retry`。直接读取旧原件时按原矩阵配对。按转换后的检查点汇总时，已核对相符的原件计入 40 场计划。
 
 每次新实验使用自己的状态目录，重连、重启协调器和离线汇总时传入原目录。启动后可从另一个终端执行 `status`。本机先持久化本次尝试的唯一标识，远端以相同标识查找已有 tmux 作业。首次任务持有源码锁、建立批次选择与启动回执后，本机生成 `first-start.json`。同一时刻只有一个协调器可启动作业。
 
@@ -173,14 +175,14 @@ WSL 全套作业 `bt-facility-verification-20261208T215002Z-T0QsfJ` 退出 0，�
 
 | 批次 | 本次验收与证据 | 下一阶段实测 |
 | --- | --- | --- |
-| bt-001 | `bt-experiment-20261208T214113Z-35swM1` 一笔真实 202 加八次同号重提。`bt-experiment-20261208T213500Z-MqEFXw` 跨桶双号竞争。`bt-experiment-20261208T214620Z-oc3pPD` 同票验票并发、截止后查回原回执。 | 四场各 600 个目标及其余定向样本 |
-| bt-002 | 全部 12 场从原冻结流展开，按种子核对两臂、限速窗和顺序。OTel 采集与 bt-003 共用真实接线。 | 150/s 交付窗的实际执行时刻、跨窗结果、延迟 |
-| bt-003 | 四组顺序均通过离线校验。`bt-experiment-20261208T214441Z-m4q1OF` 独立主库实见 1 桶，单笔出票，5% 采样导入 49 个 span。 | 三档桶数的锁事务、锁等待与吞吐差异 |
+| bt-001 | `bt-experiment-20261208T214113Z-35swM1` 一笔真实 202 加八次同号重提。`bt-experiment-20261208T213500Z-MqEFXw` 跨桶双号竞争。`bt-experiment-20261208T214620Z-oc3pPD` 同票验票并发、截止后查回原回执。 | 两场各 600 个目标及其余定向样本 |
+| bt-002 | 全部 6 场从原冻结流展开，按种子核对两臂、限速窗和顺序。OTel 采集与 bt-003 共用真实接线。 | 150/s 交付窗的实际执行时刻、跨窗结果、延迟 |
+| bt-003 | 两组三档顺序均通过离线校验。`bt-experiment-20261208T214441Z-m4q1OF` 独立主库实见 1 桶，单笔出票，5% 采样导入 49 个 span。 | 三档桶数的锁事务、锁等待与吞吐差异 |
 | bt-004 | `bt-experiment-20261208T214805Z-Kw79nJ` 独立校准冷场次、已知原号和同账号换号的实际 SQL 原因。 | 1,000 新 POST/s 完整送达及两侧点查数 |
 | bt-005 | `bt-experiment-20261208T214248Z-U0QG4z` 一笔真实 Redis 预占丢回执，独立查见平台未受理并验证原号自然恢复，零付款。 | 600 个目标逐号恢复，以及最后一张票的默认关单、返还和再购 |
 | bt-006 | `bt-experiment-20261208T213916Z-NBLngL` 支付通知首次漏投，`bt-experiment-20261208T215811Z-X9gtWM` 收款后出票首次漏投。两场均采到自然补投、真实 Broker 记录和唯一票。 | 正常首投与 600 个锁票漏首投目标的配对 |
 | bt-007 | 真实单笔购票经 Redis 预占专线，完成付款、出票和首次验票。协议夹具验证拦截一条预占后，同连接后续 PING 仍获得正确回复。 | 故障窗实际调用、半开探测和恢复 |
-| bt-008 | 固定和随机两条曲线各两对。回环 TCP 夹具逐帧验证丢弃锁票 SEND 时出票 SEND 仍到达。 | 首投和补投的线端命中、Broker 存入与恢复 |
+| bt-008 | 固定和随机两条曲线各一对。回环 TCP 夹具逐帧验证丢弃锁票 SEND 时出票 SEND 仍到达。 | 首投和补投的线端命中、Broker 存入与恢复 |
 | bt-009 | 冻结输入核对 6,000 原订单的正式首次付款和独立旧单检查。离线反例覆盖错误尝试号、误判观察截止及自然关单。 | 真实 6,000 笔预置、两类渠道故障、查关共享预算 |
 | bt-010 | 按原号验证两类 GET 分母、成功子集 P99、验票及恢复核账。离线校准夹具检查各 CPU 进程及四路收件。 | 四路同时送达、整库失联期间的实际许可与查回分位数 |
 

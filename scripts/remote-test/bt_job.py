@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
-from bt_plan import BATCHES, COUNTS, trial_config
+from bt_plan import BATCHES, COUNTS, MATRIX, trial_config
 from bt_observe import api
 
 JAR = ROOT / "target/bethere-0.1.0-SNAPSHOT.jar"
@@ -411,6 +411,7 @@ def trial(raw, state, env, t, classes):
             until(lambda: len(api("lockdiagnostics?broker=false").get("queues", [])) == 8, platform)
             containers = inspect_services(compose)
             runtime = dict(
+                matrixSize=MATRIX,
                 project=project,
                 revision=output("git", "rev-parse", "HEAD"),
                 queues=queues,

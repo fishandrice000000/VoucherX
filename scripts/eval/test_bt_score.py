@@ -607,6 +607,30 @@ class ScoreTest(unittest.TestCase):
         group = compare(reports)["groups"][0]
         self.assertEqual(("different-ticket-polling", []), (group["status"], group["comparisons"]))
 
+    def test_healthy_aggregate_uses_each_matrix_and_requires_complete_pairs(self):
+        def reports(matrix, numbers):
+            return [
+                dict(trial=trial_config("bt-002", i, matrix=matrix), inputHash="same",
+                     measurement={"pass": True}, business={"pass": True}, performance={"verdict": "pass"},
+                     metrics={"environment": {"matrixSize": matrix} if matrix == 40 else {},
+                              "windows": {"formal": {"commitCount": i}}})
+                for i in numbers
+            ]
+
+        new = reports(40, [1, 2, 5, 6])
+        old = reports(80, [1, 2, 5, 6, 9, 10])
+        mixed = compare(old + new)
+        self.assertEqual(2, len(mixed["summary"]))
+        self.assertEqual(7, mixed["healthyAimdTotalLocks"]["comparison"])
+        self.assertEqual(17, mixed["healthyAimdThreePairTotalLocks"]["comparison"])
+        self.assertIsNone(compare(new[:-1])["healthyAimdTotalLocks"])
+        self.assertIsNone(compare(old[:-1])["healthyAimdThreePairTotalLocks"])
+        inherited = compare([dict(r, matrixSize=40) for r in old[:4]])
+        self.assertEqual(mixed["healthyAimdTotalLocks"], inherited["healthyAimdTotalLocks"])
+        self.assertIsNone(inherited["healthyAimdThreePairTotalLocks"])
+        partial = compare([old[0], new[1]])["groups"]
+        self.assertEqual(["incomplete-or-ambiguous"] * 2, [g["status"] for g in partial])
+
     def test_comparison_excludes_invalid_round_and_duplicate_rerun(self):
         def make(i, calls):
             return dict(

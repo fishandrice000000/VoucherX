@@ -4,7 +4,7 @@ from collections import defaultdict
 from itertools import combinations
 from statistics import median
 
-from bt_plan import BATCHES, COUNTS, trial_config
+from bt_plan import BATCHES, LEGACY_MATRIX, MATRIX, MATRIX_COUNTS, trial_config
 
 
 def value(obj, *path):
@@ -52,21 +52,24 @@ def compare(reports):
     groups = defaultdict(list)
     for r in reports:
         t = r["trial"]
-        groups[t["batch"], t["group"], t["condition"]].append(r)
+        environment = r["metrics"].get("environment") or {}
+        matrix = r.get("matrixSize", environment.get("matrixSize", LEGACY_MATRIX))
+        groups[matrix, t["batch"], t["group"], t["condition"]].append(r)
     out = []
     summaries = defaultdict(lambda: defaultdict(list))
-    healthy_count = []
-    for (batch, group, condition), rs in sorted(groups.items()):
+    healthy_count = defaultdict(list)
+    for (matrix, batch, group, condition), rs in sorted(groups.items()):
         expected = [
             t
-            for i in range(1, COUNTS[BATCHES.index(batch)] + 1)
-            if (t := trial_config(batch, i))["group"] == group and t["condition"] == condition
+            for i in range(1, MATRIX_COUNTS[matrix][BATCHES.index(batch)] + 1)
+            if (t := trial_config(batch, i, matrix=matrix))["group"] == group and t["condition"] == condition
         ]
         formal = [r for r in rs if r["trial"]["kind"] in ("formal", "rerun")]
         by_arm = defaultdict(list)
         for r in formal:
             by_arm[r["trial"]["arm"]].append(r)
         pair = {
+            "matrixSize": matrix,
             "batch": batch,
             "group": group,
             "condition": condition,
@@ -143,7 +146,7 @@ def compare(reports):
                     diff.update(difference=None, changePercent=None)
                 metrics[name] = diff
                 if diff["difference"] is not None:
-                    key = (batch, condition, ref, comp)
+                    key = (matrix, batch, condition, ref, comp)
                     summaries[key][name].append(diff["difference"])
             calls = metrics.get("wireCalls", {})
             if calls.get("changePercent") is not None:
@@ -151,14 +154,15 @@ def compare(reports):
             if eligible and batch == "bt-002" and condition == "healthy":
                 m = metrics.get("formalCommitCount")
                 if m and m["difference"] is not None:
-                    healthy_count.append((m["reference"], m["comparison"]))
+                    healthy_count[matrix].append((m["reference"], m["comparison"]))
             pair["comparisons"].append({"referenceArm": ref, "comparisonArm": comp, "metrics": metrics})
     aggregate = [
         {
-            "batch": key[0],
-            "condition": key[1],
-            "referenceArm": key[2],
-            "comparisonArm": key[3],
+            "matrixSize": key[0],
+            "batch": key[1],
+            "condition": key[2],
+            "referenceArm": key[3],
+            "comparisonArm": key[4],
             "metrics": {
                 k: {"pairs": len(v), "differences": v, "medianDifference": median(v)}
                 for k, v in items.items()
@@ -166,9 +170,19 @@ def compare(reports):
         }
         for key, items in sorted(summaries.items())
     ]
-    healthy = (
-        difference(sum(x for x, _ in healthy_count), sum(y for _, y in healthy_count))
-        if len(healthy_count) == 3
-        else None
-    )
-    return {"groups": out, "summary": aggregate, "healthyAimdThreePairTotalLocks": healthy}
+
+    def healthy_total(matrix):
+        expected = sum(
+            trial_config("bt-002", i, matrix=matrix)["condition"] == "healthy"
+            for i in range(1, MATRIX_COUNTS[matrix][1] + 1)
+        ) // 2
+        pairs = healthy_count[matrix]
+        if len(pairs) == expected:
+            return difference(sum(x for x, _ in pairs), sum(y for _, y in pairs))
+        return None
+
+    return {
+        "groups": out, "summary": aggregate,
+        "healthyAimdTotalLocks": healthy_total(MATRIX),
+        "healthyAimdThreePairTotalLocks": healthy_total(LEGACY_MATRIX),
+    }

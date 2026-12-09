@@ -1,5 +1,6 @@
 """从部署、计时与指标回执验证试次环境，分开保存请求值和实际值。"""
 
+from bt_plan import LEGACY_MATRIX
 from bt_score import delta_ms, in_window
 
 
@@ -123,6 +124,7 @@ def environment(s):
         s.problem("deployment-revision")
     params(s, deploy, runtime)
     s.extra["environment"] = {
+        "matrixSize": runtime.get("matrixSize", LEGACY_MATRIX),
         "masks": actual,
         "revision": runtime.get("revision"),
         "artifacts": runtime.get("artifacts"),

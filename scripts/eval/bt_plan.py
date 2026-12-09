@@ -26,7 +26,10 @@ NAMES = (
     "redis-fallback",
 )
 BATCHES = [f"bt-{n:03}" for n in range(1, 11)]
-COUNTS = (4, 12, 12, 8, 4, 8, 8, 8, 8, 8)
+COUNTS = (2, 6, 6, 4, 2, 4, 4, 4, 4, 4)
+MATRIX = sum(COUNTS)
+LEGACY_MATRIX = 80
+MATRIX_COUNTS = {MATRIX: COUNTS, LEGACY_MATRIX: (4, 12, 12, 8, 4, 8, 8, 8, 8, 8)}
 BUCKETS = [(1, 64, 128), (128, 64, 1), (64, 1, 128), (128, 1, 64)]
 WINDOWS = [(55, 111), (61, 122), (43, 94), (73, 127)]
 HASHES = (
@@ -62,9 +65,9 @@ def frozen(seed):
     return json.loads(raw)
 
 
-def trial_config(batch, trial, kind="formal", case=None):
+def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX):
     n = BATCHES.index(batch) + 1
-    if not 1 <= trial <= COUNTS[n - 1]:
+    if not 1 <= trial <= MATRIX_COUNTS[matrix][n - 1]:
         raise ValueError("场次越界")
     i = trial - 1
     group, pos = divmod(i, 2)
@@ -104,11 +107,12 @@ def trial_config(batch, trial, kind="formal", case=None):
     if n == 6:
         arm = ["normal", "skip"][pos]
         fault_kind = "skip-lock" if arm == "skip" else "none"
+    random_mq = n == 8 and i >= MATRIX_COUNTS[matrix][n - 1] // 2
     if n >= 7:
         arm = ["enabled", "bypass"][pos]
         fault_kind = ["redis-reserve", "mq-lock", "mock-pay", "redis-all"][n - 7]
         start, duration = (0, 60) if n == 10 else (30, 30)
-        if n == 8 and group >= 2:
+        if random_mq:
             seed, start, condition = 131702, 20, "random"
         if n != 10:
             key = ["redis-reserve", "mq-send", "new-payment"][n - 7]
@@ -129,7 +133,7 @@ def trial_config(batch, trial, kind="formal", case=None):
         app["bethere.breaker.new-payment.enabled"] = "true"
     if kind == "prerun":
         fault_kind = "none"
-    random = n in (2, 3) or (n == 8 and group >= 2)
+    random = n in (2, 3) or random_mq
     warmup, formal, valley = 90, (180 if random else 60 if n == 10 else 120), (60 if random else 0)
     if kind in ("smoke", "directed"):
         warmup, formal, valley = 0, 1, 0

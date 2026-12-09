@@ -2,7 +2,7 @@
 
 import collections
 import unittest
-from bt_plan import arrivals, BATCHES, BUCKETS, COUNTS, frozen, trial_config, validate
+from bt_plan import arrivals, BATCHES, COUNTS, frozen, trial_config, validate
 
 
 class MatrixTests(unittest.TestCase):
@@ -10,9 +10,10 @@ class MatrixTests(unittest.TestCase):
     def setUpClass(cls):
         cls.trials = [trial_config(b, i) for b, count in zip(BATCHES, COUNTS) for i in range(1, count + 1)]
 
-    def test_all_80_exact_arrivals(self):
+    def test_all_40_exact_arrivals(self):
         report = validate(self.trials)
-        self.assertEqual(report["trials"], 80)
+        self.assertEqual(report["trials"], 40)
+        self.assertEqual(COUNTS, (2, 6, 6, 4, 2, 4, 4, 4, 4, 4))
         self.assertEqual(tuple(report["batches"].values()), COUNTS)
         for b in BATCHES:
             rounds = [v for v in report["inputs"] if v["batch"] == b]
@@ -30,32 +31,26 @@ class MatrixTests(unittest.TestCase):
             grouped[t["batch"]].append(t)
         self.assertEqual(
             [t["arm"] for t in grouped["bt-002"]],
-            [
-                "fixed",
-                "aimd",
-                "aimd",
-                "fixed",
-                "aimd",
-                "fixed",
-                "fixed",
-                "aimd",
-                "fixed",
-                "aimd",
-                "aimd",
-                "fixed",
-            ],
+            ["fixed", "aimd", "aimd", "fixed", "aimd", "fixed"],
         )
-        self.assertEqual([int(t["arm"]) for t in grouped["bt-003"]], [v for block in BUCKETS for v in block])
+        self.assertEqual(
+            [(t["condition"], t["seed"], t["fault"]["kind"]) for t in grouped["bt-002"][::2]],
+            [("healthy", 131701, "none"), ("degraded", 131701, "lock-pacing"), ("healthy", 131702, "none")],
+        )
+        self.assertEqual([int(t["arm"]) for t in grouped["bt-003"]], [1, 64, 128, 128, 64, 1])
         self.assertTrue(all(t["fixtures"]["omitBuckets"] == (t["arm"] == "128") for t in grouped["bt-003"]))
         for b in BATCHES[6:]:
-            self.assertEqual([t["arm"] for t in grouped[b]], ["enabled", "bypass", "bypass", "enabled"] * 2)
-        self.assertEqual([t["condition"] for t in grouped["bt-008"]], ["fixed"] * 4 + ["random"] * 4)
-        self.assertEqual([t["fault"]["start"] for t in grouped["bt-008"]], [30] * 4 + [20] * 4)
+            self.assertEqual([t["arm"] for t in grouped[b]], ["enabled", "bypass", "bypass", "enabled"])
+        self.assertEqual([t["condition"] for t in grouped["bt-008"]], ["fixed"] * 2 + ["random"] * 2)
+        self.assertEqual([t["fault"]["start"] for t in grouped["bt-008"]], [30] * 2 + [20] * 2)
+        for batch, count in zip(BATCHES, COUNTS):
+            with self.assertRaises(ValueError):
+                trial_config(batch, count + 1)
         for t in self.trials:
             self.assertEqual(t["otelRatio"], 0.05 if t["batch"] in ("bt-002", "bt-003") else 0)
 
     def test_entire_random_arrivals_match_archived_microseconds(self):
-        for group, seed in enumerate(range(131701, 131705)):
+        for group, seed in enumerate((131701, 131702)):
             t = trial_config("bt-003", 1 + 3 * group)
             f = frozen(seed)
             rows = [r for r in arrivals(t) if r["action"] == "purchase"]

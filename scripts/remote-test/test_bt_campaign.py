@@ -35,7 +35,7 @@ class CampaignTest(unittest.TestCase):
         return self.mocks.enter_context(patch("bt_campaign." + symbol, **kwargs))
 
     def ready(self):
-        c.write(self.state / "facility-ready.json", {"revision": self.revision})
+        c.write(self.state / "facility-ready.json", {"revision": self.revision, "matrixSize": c.MATRIX})
 
     def single(self):
         self.mock("plan", return_value=[self.step])
@@ -48,10 +48,10 @@ class CampaignTest(unittest.TestCase):
 
     def test_batch_and_case_order(self):
         counts = collections.Counter(r["kind"] for r in self.rows)
-        self.assertEqual(dict(prerun=11, formal=80, directed=10), counts)
+        self.assertEqual(dict(prerun=11, formal=40, directed=10), counts)
         self.assertEqual(len(self.rows), len({r["key"] for r in self.rows}))
         self.assertEqual(sorted(r["batch"] for r in self.rows), [r["batch"] for r in self.rows])
-        for index, (batch, count) in enumerate(zip(c.BATCHES, c.COUNTS), 1):
+        for index, (batch, count) in enumerate(zip(c.BATCHES, c.MATRIX_COUNTS[c.MATRIX]), 1):
             selection = [r for r in self.rows if r["batch"] == batch]
             self.assertEqual(
                 [r["trial"] for r in selection if r["kind"] == "formal"], list(range(1, count + 1))
@@ -60,8 +60,39 @@ class CampaignTest(unittest.TestCase):
                 [r["case"] for r in selection if r["kind"] == "directed"], list(c.DIRECTED.get(index, ()))
             )
             self.assertEqual(
-                [r["trial"] for r in selection if r["kind"] == "prerun"], [1, 5] if index == 8 else [1]
+                [r["trial"] for r in selection if r["kind"] == "prerun"], [1, 4] if index == 8 else [1]
             )
+
+        for row in self.rows:
+            if row["kind"] == "prerun" and row["batch"] == "bt-008":
+                t = c.trial_config(row["batch"], row["trial"], row["kind"])
+                self.assertEqual(("enabled", "none", row["trial"] == 4), (t["arm"], t["fault"]["kind"], t["random"]))
+
+    def test_adopt_paused_legacy_plan_keeps_archives_and_failed_prerun(self):
+        old_steps = c.plan(c.LEGACY_MATRIX)
+        rows = [dict(r, index=i, status="archived", archive=f"/raw/{i}", token=f"job-{i}",
+                     actualKind=r["kind"]) for i, r in enumerate(old_steps[:10])]
+        for row in rows:
+            folder = self.state / f"raw-{row['index']}"
+            folder.mkdir()
+            cfg = c.trial_config(row["batch"], row["trial"], row["kind"], row["case"], matrix=c.LEGACY_MATRIX)
+            c.write(folder / "selection.json", [cfg])
+            row["archive"] = str(folder)
+        rows[-1]["status"] = "blocked"
+        old = dict(campaign="a" * 12, created="start", completed=None, cursor=9, attempts=rows,
+                   blocked={"key": rows[-1]["key"], "reason": "failed"})
+        c.write(self.state / "campaign.json", old)
+        self.assertEqual(4, c.count_status(old)["counts"]["formal"])
+        with self.assertRaisesRegex(ValueError, "replan"):
+            c.launch(self.args)
+        result = c.replan(self.state)
+        self.assertEqual((7, 2, old["blocked"]), (result["cursor"], result["counts"]["formal"], result["blocked"]))
+        self.assertEqual(old, c.read(self.state / "campaign-80.json"))
+        self.assertEqual(self.rows, c.read(self.state / "plan.json")["steps"])
+        self.assertEqual(result, c.replan(self.state))
+        self.assertEqual(("job-9", rows[-1]["archive"], 7), tuple(result["current"][k] for k in ("token", "archive", "index")))
+        self.assertNotEqual(old["campaign"], c.read_state(self.state)["tokenNamespace"])
+        self.assertEqual(2, c.launch(self.args))
 
     def test_time_ready_and_concurrent_invocation(self):
         rpc = self.mock("rpc")

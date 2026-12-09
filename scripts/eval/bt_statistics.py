@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 
+from bt_plan import LEGACY_MATRIX
 from bt_score import Round
 from bt_score_compare import compare
 
@@ -57,6 +58,7 @@ def input_sources(roots, campaign):
                 k: entry.get(k) for k in ("key", "index", "attempt", "token", "status", "job", "actualKind")
             }
             observed["source"] = path
+            observed["matrixSize"] = state.get("matrixSize", LEGACY_MATRIX)
             attempts.append(observed)
             if path:
                 for source in discover(Path(path).resolve()):
@@ -216,7 +218,11 @@ def summarize(selected, attempts):
             row.update(verifiedFiles=checked, exitStatus=exit_status, attempt=attempt)
             rounds.append(row)
             if trial["kind"] in ("formal", "rerun") and (attempt is None or attempt["status"] == "archived"):
-                pairs.append(pairing_report(report))
+                pair = pairing_report(report)
+                if attempt:
+                    # replan 已逐项核过归档选择，按本次计划的完整对数汇总。
+                    pair["matrixSize"] = attempt["matrixSize"]
+                pairs.append(pair)
             del report
         except (OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError) as e:
             errors.append(
@@ -346,9 +352,10 @@ def markdown(stats):
     )
     section(
         "配对",
-        ["批次", "匹配组", "条件", "指定顺序", "状态", "实有试次"],
+        ["矩阵场数", "批次", "匹配组", "条件", "指定顺序", "状态", "实有试次"],
         [
             [
+                g["matrixSize"],
                 g["batch"],
                 g["group"],
                 g["condition"],
@@ -361,9 +368,10 @@ def markdown(stats):
     )
     section(
         "同组差值",
-        ["批次", "匹配组", "指标", "基准档", "对照档", "基准值", "对照值", "差", "变化率 %"],
+        ["矩阵场数", "批次", "匹配组", "指标", "基准档", "对照档", "基准值", "对照值", "差", "变化率 %"],
         [
             [
+                g["matrixSize"],
                 g["batch"],
                 g["group"],
                 k,
@@ -390,9 +398,10 @@ def markdown(stats):
     )
     section(
         "匹配组差值中位数",
-        ["批次", "条件", "基准档", "对照档", "指标", "有效匹配组数", "差值中位数"],
+        ["矩阵场数", "批次", "条件", "基准档", "对照档", "指标", "有效匹配组数", "差值中位数"],
         [
             [
+                s["matrixSize"],
                 s["batch"],
                 s["condition"],
                 s["referenceArm"],

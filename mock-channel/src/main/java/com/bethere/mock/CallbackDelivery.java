@@ -23,8 +23,8 @@ public class CallbackDelivery {
     private final HttpClient client;
     /** 网络操作在调度线程外运行。 */
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-    /** 同一进程最多持有 128 个任务，从领取发送权保留至回调结果写回。 */
-    private final Semaphore slots = new Semaphore(128);
+    /** 同一进程最多持有 256 个任务，从领取发送权保留至回调结果写回。 */
+    private final Semaphore slots = new Semaphore(256);
 
     /** 连接渠道主库并配置 HTTP 建连时限。
      * @param db 渠道数据库客户端
@@ -48,7 +48,7 @@ public class CallbackDelivery {
     public record Due(String noticeId, String paymentId, String attemptId, String payload, int sentCount) {
     }
 
-    /** 只有成功更新尝试计数的进程才能发送，当次发送前崩溃仍受总次数约束。 */
+    /** 每轮最多选取 128 条到期通知，领取时先计入尝试次数，发送前崩溃也受总次数约束。 */
     @Scheduled(fixedDelay = 100)
     public void scan() {
         var cb = settings.callback();
@@ -56,7 +56,7 @@ public class CallbackDelivery {
                 .sql("""
                         SELECT notice_id,payment_id,CONVERT(attempt_id USING utf8mb4) AS attempt_id,CAST(payload AS CHAR) AS payload,sent_count FROM channel_notification
                          WHERE acknowledged=FALSE AND sent_count<? AND next_send_at<=UTC_TIMESTAMP(6)
-                         ORDER BY next_send_at LIMIT 32
+                         ORDER BY next_send_at LIMIT 128
                         """)
                 .param(cb.maxAttempts()).query(Due.class).list()) {
             if (!slots.tryAcquire()) {

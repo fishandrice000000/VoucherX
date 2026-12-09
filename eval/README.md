@@ -4,6 +4,8 @@ VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 
 
 [BeThere 独立 Mock 回调容量专项](bt-011-mock-callback-capacity/README.md)记录渠道新付款、首次通知和停发排空的实测。
 
+[BeThere 锁票首桶事务合并重复试验](bt-002-admission-rate/bt-002-10.md)对比原事务路径与两次合并版本的锁票可见延迟、排队和履约量。
+
 [压测场景手册](scenarios.md)登记一号至六号场景的固定简称、流量阶段和运行配置。
 [容量压测指标手册](metrics.md)说明计量有效性、正确性与用户延迟门槛、按申请号统计的降流恢复、最终排空、场景交付量和诊断观测指标。
 

@@ -5,7 +5,7 @@ from bisect import bisect_right
 import bt_mock
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
-from bt_plan import LEGACY_MATRIX
+from bt_plan import LEGACY_MATRIX, accounts, credential_identity
 from bt_score import delta_ms, in_window, distribution
 
 
@@ -137,6 +137,9 @@ def params(s, deployment, runtime):
         if obsolete:
             s.problem("obsolete-payment-platform-setting", *obsolete)
         if s.trial["load"].get("purchaseSampling") == "three-of-four-by-phase":
+            required_roster = credential_identity(accounts(s.trial))
+            if runtime.get("credentialRoster") != required_roster:
+                s.problem("frozen-credential-roster", required_roster, runtime.get("credentialRoster"))
             if runtime.get("platformMysqlMaxConnections") != 312 or sum(consumers.pool_budgets(platform).values()) != 244:
                 s.problem("spec20-platform-pool-budget", runtime.get("platformMysqlMaxConnections"))
     if getattr(s, "mock_memory", False):

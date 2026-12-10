@@ -65,6 +65,25 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
             self.assertEqual(312, trial.call_args.kwargs["platform_mysql_max"])
 
+    def test_credentials_cover_the_actual_three_quarter_plan(self):
+        import json
+        import os
+        import sys
+        from bt_job import EVAL
+        from bt_plan import accounts, trial_config
+
+        plan = trial_config("bt-002", 1, three_quarter_purchase=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw, auth = Path(tmp) / "trial.json", Path(tmp) / "auth.tsv"
+            raw.write_text(json.dumps(plan))
+            subprocess.run([sys.executable, "-B", str(EVAL / "bt_plan.py"), "credentials",
+                            "--trial-config", str(raw), "--output", str(auth)], check=True,
+                           env=dict(os.environ, BT_AUTH_SECRET="test-only-secret"))
+            registered = sorted(int(account) for _, role, account in (
+                line.split("\t") for line in auth.read_text().splitlines()) if role == "USER")
+            self.assertEqual(accounts(plan), registered)
+            self.assertGreater(len(registered), len(accounts(trial_config("bt-002", 1))))
+
     def test_retired_registration_and_handoff_flags_are_rejected(self):
         import sys
         import bt_job

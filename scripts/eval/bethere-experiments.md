@@ -87,7 +87,7 @@ scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal 
   --platform-mysql-max-connections 312 --mock-pay-delay 100 120
 ```
 
-评分从实际文件交叉核实 `PAYMENT_CONFIRMED` 是否使用稳定 ID、版本化资金事实与同步刷盘属性，逐笔关联原支付、发件箱、Broker、消费或直接恢复、票或退款。发布状态按 Broker 确认后合批写回，`payment-drain.json` 记录最终发布、待出票、异步发送和状态写回积压。定向 `outbox-recovery` 分别注入首次漏投、Broker 确认未写回和已发布事件的出票消费受阻。
+部署用同一份冻结试次生成凭据，发压前核对账号名册，并在 `runtime.json` 留存账号数量和摘要。评分从实际文件交叉核实 `PAYMENT_CONFIRMED` 是否使用稳定 ID、版本化资金事实与同步刷盘属性，逐笔关联原支付、发件箱、Broker、消费或直接恢复、票或退款。发布状态按 Broker 确认后合批写回，`payment-drain.json` 记录最终发布、待出票、异步发送和状态写回积压。定向 `outbox-recovery` 分别注入首次漏投、Broker 确认未写回和已发布事件的出票消费受阻。
 
 ## 环境、故障与原件
 

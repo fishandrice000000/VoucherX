@@ -333,6 +333,13 @@ def accounts(t):
     return sorted(ids)
 
 
+def credential_identity(user_ids):
+    """对已配置的实验账号写入不含令牌的数量和身份摘要。"""
+    ordered = sorted(user_ids)
+    digest = hashlib.sha256("".join(f"{account}\n" for account in ordered).encode()).hexdigest()
+    return {"audienceAccounts": len(ordered), "accountIdsSha256": digest}
+
+
 def validate(trials):
     """实际展开各组冻结输入并校核身份、顺序、正式分母及组内摘要。"""
     cache = {}
@@ -421,8 +428,12 @@ def main():
         "--kind", default="formal", choices=("formal", "smoke", "prerun", "rerun", "directed")
     )
     parser.add_argument("--case")
+    parser.add_argument("--trial-config", type=Path,
+                        help="credentials 使用部署写出的完整冻结试次，覆盖按批次重建的默认负载")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.trial_config is not None and args.command != "credentials":
+        parser.error("--trial-config 仅用于 credentials")
     if args.command in ("list", "validate"):
         trials = [
             trial_config(b, i)
@@ -439,9 +450,14 @@ def main():
         else:
             print(json.dumps(trials, indent=2))
         return
-    if not args.batch:
-        parser.error("--batch 必填")
-    t = trial_config(args.batch, args.trial, args.kind, args.case)
+    if args.trial_config is not None:
+        if args.batch is not None or args.case is not None:
+            parser.error("credentials 只能选冻结试次文件或批次参数之一")
+        t = json.loads(args.trial_config.read_text())
+    else:
+        if not args.batch:
+            parser.error("--batch 或 --trial-config 必填")
+        t = trial_config(args.batch, args.trial, args.kind, args.case)
     if args.command == "show":
         if args.output:
             write_json(args.output, t)

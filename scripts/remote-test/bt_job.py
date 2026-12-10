@@ -26,7 +26,7 @@ ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
-from bt_plan import BATCHES, COUNTS, MATRIX, trial_config, outbox_trial
+from bt_plan import BATCHES, COUNTS, MATRIX, accounts, credential_identity, trial_config, outbox_trial
 from bt_observe import api
 import bt_consumer_resources as consumers
 import bt_mock
@@ -396,19 +396,16 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     ):
         config[key] = secrets.token_hex(24)
     (state / ".env").write_text("".join(f"{k}={v}\n" for k, v in config.items()))
-    opts = ["--batch", t["batch"], "--trial", str(t["trial"]), "--kind", t["kind"]]
-    if t["case"]:
-        opts.extend(["--case", t["case"]])
-    run(
-        sys.executable,
-        "-B",
-        EVAL / "bt_plan.py",
-        "credentials",
-        *opts,
-        "--output",
-        state / "auth.tsv",
-        env=env,
-    )
+    credentials = state / "auth.tsv"
+    # 鉴权与发生器使用同一份冻结试次，包括显式选择的分阶段抽样。
+    run(sys.executable, "-B", EVAL / "bt_plan.py", "credentials", "--trial-config", raw / "trial.json",
+        "--output", credentials, env=env)
+    with credentials.open() as roster:
+        actual_accounts = [int(account) for _, role, account in (line.strip().split("\t") for line in roster)
+                           if role == "USER"]
+    credential_roster = credential_identity(actual_accounts)
+    if credential_roster != credential_identity(accounts(t)):
+        raise RuntimeError("已写入的观众凭据与冻结计划账号不符，停止部署")
     phases = {}
     errors = []
 
@@ -583,6 +580,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 queues=queues,
                 jvm=jvm,
                 requestedApp=requested_app,
+                credentialRoster=credential_roster,
                 artifacts={p.name: digest(p) for p in (platform_jar, MOCK)},
                 containers=containers,
                 otelRatio=t["otelRatio"],

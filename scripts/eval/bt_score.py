@@ -321,6 +321,11 @@ class Round:
                 "perSecond": defaultdict(Counter),
             }
         )
+        if getattr(self, "payment_outbox", False):
+            bad_auth = Counter((r["phase"], lane(r)) for r in sent.values()
+                               if r["phase"] in ("warmup", "formal", "valley") and r["status"] in (401, 403))
+            for (phase, action), count in sorted(bad_auth.items()):
+                self.problem("planned-authentication-rejected", phase, action, count)
         for aid in sorted(plan.keys() | sent.keys()):
             row = plan.get(aid) or sent[aid]
             if not self.poll_after_payment and lane(row) == "ticket-poll":

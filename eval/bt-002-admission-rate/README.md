@@ -69,3 +69,4 @@
 - [bt-002-33](raw/bt-002-33/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T132446Z-Eo4nhj`。[RocketMQ 同步受理与订单终态裁决](bt-002-33.md)
 
 - [bt-002-34](raw/bt-002-34/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T164511Z-xWoO12`。[付款事务精简与 Mock 内存账本](bt-002-34.md)
+- [bt-002-35](raw/bt-002-35/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T182937Z-q8t9PM`。 [冻结购票凭据错配](bt-002-35.md)，计量无效。

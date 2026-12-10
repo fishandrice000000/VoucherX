@@ -24,6 +24,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.junit.jupiter.Container;
@@ -32,6 +33,7 @@ import org.testcontainers.mysql.MySQLContainer;
 
 /** 在真实平台库从消息交付到 SQL 记录物理会话，验证跨组件事务和故障恢复。 */
 @Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(properties = { "bethere.background.mode=isolated", "spring.datasource.hikari.connection-timeout=500",
         "spring.datasource.hikari.minimum-idle=2", "spring.datasource.hikari.maximum-pool-size=2",
         "bethere.database.ordinary.split=true", "bethere.database.ordinary.payment.minimum-idle=0",

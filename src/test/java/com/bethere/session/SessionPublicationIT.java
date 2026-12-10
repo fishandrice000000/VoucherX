@@ -35,6 +35,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -52,6 +53,8 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * 以真实 HTTP 和隔离 MySQL 验证第一批的发布契约及事务恢复语义。
  */
+@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(classes = { BeThereApplication.class,
         SessionPublicationIT.Fixtures.class }, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
                 "server.address=127.0.0.1",
@@ -65,7 +68,6 @@ import tools.jackson.databind.node.ObjectNode;
                 "bethere.dev-auth.credentials[2].role=user"
         })
 @ActiveProfiles("test")
-@Testcontainers
 final class SessionPublicationIT {
 
     /** 一个只为本套集成测试启动的真实 MySQL 主库，允许本库的账号创建故障触发器。 */

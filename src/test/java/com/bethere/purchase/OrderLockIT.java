@@ -36,6 +36,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestPropertySource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -65,13 +66,14 @@ import com.zaxxer.hikari.HikariDataSource;
 /**
  * 在隔离的真实 MySQL 上验证锁票事务、库存竞争和原号结果查回。
  */
+@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(classes = { BeThereApplication.class,
         OrderLockIT.Fixtures.class }, webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
                 "bethere.purchase.max-bucket-attempts=2",
                 "bethere.purchase.lock-wait-seconds=6",
                 "mybatis-plus.configuration.default-statement-timeout=8"
         })
-@Testcontainers
 final class OrderLockIT {
 
     /** 主库锁票夹具创建预占时对应的实例基线。 */

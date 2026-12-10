@@ -151,6 +151,9 @@ public class PlatformRuntimeSettings {
                 out.put(prefix + "first-check-delay", bind.bind(prefix + "first-check-delay", Duration.class).get());
             }
         }
+        out.put("bethere.payment.merge-prepare", payment.mergePrepare());
+        out.put("bethere.payment.direct-confirm", payment.directConfirm());
+        out.put("bethere.payment.callback.fast-ack", payment.callback().fastAck());
         out.put("bethere.payment.http.connect-timeout", payment.http().connectTimeout());
         out.put("bethere.payment.http.call-timeout", payment.http().callTimeout());
         key = "bethere.payment.reconcile.";

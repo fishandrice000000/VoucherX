@@ -20,6 +20,8 @@ public class PaymentLedger {
     private final JdbcClient db;
     /** 原桶单次归还事务。 */
     private final OrderInventoryReturn inventory;
+    /** 已验证的同步成功回执是否参与正式收款裁决。 */
+    private final boolean directConfirm;
     /** 可能发出命令后的首次查单间隔。 */
     private final BigDecimal verifyDelay;
     /** 已付待出票首检间隔。 */
@@ -43,6 +45,7 @@ public class PaymentLedger {
             @Value("${bethere.recovery.issue-ticket.first-check-delay}") Duration issueDelay) {
         this.db = db;
         this.inventory = inventory;
+        this.directConfirm = settings.directConfirm();
         this.verifyDelay = seconds(settings.reconcile().firstCheckDelay(),
                 "bethere.payment.reconcile.first-check-delay");
         this.issueDelay = seconds(issueDelay, "bethere.recovery.issue-ticket.first-check-delay");
@@ -106,6 +109,15 @@ public class PaymentLedger {
      */
     public record Progress(long orderId, String paymentId, String attemptId, String attemptStatus, String orderStatus,
             String transactionId) {
+        /**
+         * 只有同号未发出或结果未知的请求可以再次访问渠道。
+         * @param attempted 用户本次提交的尝试号
+         * @return 本次请求允许继续检查发送条件时为真
+         */
+        boolean sendable(String attempted) {
+            return Objects.equals(attempted, attemptId)
+                    && ("NOT_SENT".equals(attemptStatus) || "SENT_UNKNOWN".equals(attemptStatus));
+        }
     }
 
     /** 对单笔原单加锁，再读取该事务中最新的支付与尝试。
@@ -161,6 +173,49 @@ public class PaymentLedger {
         }
         Order o = lock(orderId);
         owner(o, actor);
+        return register(o, a);
+    }
+
+    /**
+     * 已登记的原尝试及本次能否发起扣款。
+     * @param progress 登记或重放的进度
+     * @param binding 允许发送时的订单绑定，不能发送时为空
+     */
+    public record Dispatch(Progress progress, Binding binding) {
+    }
+
+    /**
+     * 已取得渠道调用许可时，在同一个原单锁下完成登记和发送标记。返回后事务已提交，调用方才能访问渠道。
+     * @param orderId 原订单号
+     * @param actor 本人账号
+     * @param a 付款尝试号
+     * @return 允许发送的原单绑定或已登记的进度
+     */
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public Dispatch prepareAndMark(long orderId, long actor, String a) {
+        if (!ChannelProtocol.validAttempt(a)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        Order o = lock(orderId);
+        owner(o, actor);
+        Progress ready = register(o, a);
+        if (!ready.sendable(a) || !("AWAITING_PAYMENT".equals(o.status()) || "PAYMENT_VERIFYING".equals(o.status()))
+                || !beforeDeadline(o)) {
+            return new Dispatch(ready, null);
+        }
+        recordSending(orderId, ready.paymentId(), a);
+        return new Dispatch(new Progress(orderId, ready.paymentId(), a, "SENT_UNKNOWN", "PAYMENT_VERIFYING", null),
+                o.binding());
+    }
+
+    /**
+     * 按已锁定的订单检查原尝试，只有首次付款或前次明确拒付才建立新尝试。
+     * @param o 本人订单快照
+     * @param a 来访尝试号
+     * @return 当前应处理的原尝试进度
+     */
+    private Progress register(Order o, String a) {
+        long orderId = o.orderId();
         String p = o.paymentId();
         if (p != null) {
             String known = attemptStatus(p, a);
@@ -199,12 +254,22 @@ public class PaymentLedger {
                 || !beforeDeadline(o)) {
             return null;
         }
-        db.sql("UPDATE ticket_payment SET possibly_sent=TRUE,next_verify_at=COALESCE(next_verify_at,UNIX_TIMESTAMP(NOW(6))+?) WHERE payment_id=?")
-                .params(verifyDelay, o.paymentId()).update();
-        db.sql("UPDATE ticket_payment_attempt SET status='SENT_UNKNOWN' WHERE payment_id=? AND attempt_id=?")
-                .params(o.paymentId(), a).update();
-        db.sql("UPDATE ticket_order SET status='PAYMENT_VERIFYING' WHERE id=?").param(orderId).update();
+        recordSending(orderId, o.paymentId(), a);
         return o;
+    }
+
+    /**
+     * 在持有订单行锁的事务中写入查单起点和不可逆的可能发送标记。
+     * @param orderId 原订单
+     * @param paymentId 注册支付号
+     * @param a 本次尝试
+     */
+    private void recordSending(long orderId, String paymentId, String a) {
+        db.sql("UPDATE ticket_payment SET possibly_sent=TRUE,next_verify_at=COALESCE(next_verify_at,UNIX_TIMESTAMP(NOW(6))+?) WHERE payment_id=?")
+                .params(verifyDelay, paymentId).update();
+        db.sql("UPDATE ticket_payment_attempt SET status='SENT_UNKNOWN' WHERE payment_id=? AND attempt_id=?")
+                .params(paymentId, a).update();
+        db.sql("UPDATE ticket_order SET status='PAYMENT_VERIFYING' WHERE id=?").param(orderId).update();
     }
 
     /** 向观众返回指定原尝试的持久结果。
@@ -278,6 +343,18 @@ public class PaymentLedger {
      * @return 结果是否与平台可核实的事实匹配
      */
     boolean apply(Order o, Statement s, boolean whole) {
+        return apply(o, s, whole ? "RECONCILE" : "NOTICE");
+    }
+
+    /**
+     * 三条收款路径在原单锁下共用校验与状态推进，来源仅在首次实收时保存。
+     * @param o 已锁定原订单
+     * @param s 渠道资金事实
+     * @param source DIRECT、NOTICE 或 RECONCILE
+     * @return 资金事实可核实且与本地记录一致时为真
+     */
+    private boolean apply(Order o, Statement s, String source) {
+        boolean whole = "RECONCILE".equals(source);
         if (s == null || !Objects.equals(o.paymentId(), s.paymentId()) || !s.matches(o.binding())
                 || !o.possiblySent()) {
             return false;
@@ -311,7 +388,7 @@ public class PaymentLedger {
                     UPDATE ticket_payment SET transaction_id=?,paid_at=?,received_cents=?,confirmed_at=UNIX_TIMESTAMP(NOW(6)),next_verify_at=NULL
                      ,confirmation_source=? WHERE order_id=?
                     """)
-                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), whole ? "RECONCILE" : "NOTICE",
+                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), source,
                             o.orderId())
                     .update();
             db.sql("UPDATE ticket_payment_attempt SET status='PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=? WHERE payment_id=? AND attempt_id=?")
@@ -398,36 +475,51 @@ public class PaymentLedger {
                 .query(Integer.class).single() == 1;
     }
 
-    /** 记录本次尝试的直接付款答复；订单实收须由已落库通知或主动查单确认。
+    /**
+     * 按原尝试核实同步回执。仅首次确认的事务需要在提交后交接出票；矛盾结果保留原支付单查单义务。
      * @param id 原订单
-     * @param attempted 平台此前实际发出的尝试号
-     * @param s 付款 HTTP 回执
+     * @param attempted 发往渠道的尝试号
+     * @param s 渠道 HTTP 回执
+     * @return 本事务首次确认收款并需要出票时为真
      */
     @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
-    public void direct(long id, String attempted, Statement s) {
+    public boolean direct(long id, String attempted, Statement s) {
         Order o = lock(id);
         if (s != null && Objects.equals(o.paymentId(), s.paymentId()) && Objects.equals(attempted, s.attemptId())
                 && s.matches(o.binding())) {
             if ("PAID".equals(s.status()) && "PAID".equals(s.attemptResult()) && s.timelyPayment()
                     && s.paidAt().compareTo(o.lockedAt()) >= 0 && Objects.equals(attempted, o.attemptId())) {
-                // 先保存本次尝试的明确答复；原订单的收款确认及出票交接仍由通知或主动核实事务执行。
-                int recorded = db
-                        .sql("""
-                                UPDATE ticket_payment_attempt SET status='REPORTED_PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=?
-                                WHERE payment_id=? AND attempt_id=? AND status='SENT_UNKNOWN'
-                                """)
-                        .params(s.transactionId(), s.paidAt(), s.receivedCents(), o.paymentId(), attempted).update();
-                if (recorded == 1 || confirmedReceipt(o, s)) {
-                    return;
+                if (directConfirm) {
+                    if (apply(o, s, "DIRECT")) {
+                        return o.transactionId() == null;
+                    }
+                } else if (recordReport(o, s)) {
+                    return false;
                 }
-            } else if (!"PAID".equals(s.status()) && !"REFUNDED".equals(s.status()) && apply(o, s, false)) {
-                return;
+            } else if (!"PAID".equals(s.status()) && !"REFUNDED".equals(s.status()) && apply(o, s, "DIRECT")) {
+                return false;
             }
         }
-        // 内容或归属矛盾时，重新核实平台注册的 P，不跟随异常答复中的号。
         if (o.possiblySent()) {
             db.sql("UPDATE ticket_payment SET next_verify_at=COALESCE(next_verify_at,UNIX_TIMESTAMP(NOW(6))+?) WHERE payment_id=?")
                     .params(verifyDelay, o.paymentId()).update();
         }
+        return false;
+    }
+
+    /**
+     * 同步确认关闭时只记录原尝试的渠道报告，已确认的收款不可倒退。
+     * @param o 已锁定订单
+     * @param s 核实过归属、时间与金额的同步成功回执
+     * @return 已保存报告或原实收与报告相符
+     */
+    private boolean recordReport(Order o, Statement s) {
+        int recorded = db
+                .sql("""
+                        UPDATE ticket_payment_attempt SET status='REPORTED_PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=?
+                        WHERE payment_id=? AND attempt_id=? AND status='SENT_UNKNOWN'
+                        """)
+                .params(s.transactionId(), s.paidAt(), s.receivedCents(), o.paymentId(), s.attemptId()).update();
+        return recorded == 1 || confirmedReceipt(o, s);
     }
 }

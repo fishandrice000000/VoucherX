@@ -125,16 +125,24 @@ def exercise(tokens, platform_pid):
     assert progress["progress"] in ("PAID_PENDING_ISSUE","ISSUED","CHECKED_IN"), progress
     receipt = sql(f"SELECT transaction_id,received_cents FROM ticket_payment WHERE order_id={order['id']}")
     assert receipt.split()[-1] == "18000", receipt
-    notice = sql(f"SELECT status FROM ticket_payment_notice WHERE payment_id='{payment['paymentId']}'")
-    assert notice == "DONE", notice
     source = sql(f"SELECT confirmation_source FROM ticket_payment WHERE order_id={order['id']}")
-    assert source == "NOTICE", source
+    assert source in ("DIRECT", "NOTICE"), source
+    # 即使同步回执先确认，也要独立看到渠道收到 204。已入库通知须完成消费。
+    for _ in range(80):
+        acknowledged = sql(f"SELECT acknowledged FROM channel_notification WHERE payment_id='{payment['paymentId']}'",
+                           "channel-mysql")
+        notice = sql(f"SELECT status FROM ticket_payment_notice WHERE payment_id='{payment['paymentId']}'")
+        if acknowledged == "1" and (notice == "DONE" or (not notice and source == "DIRECT")):
+            break
+        time.sleep(.25)
+    else:
+        raise AssertionError((source, acknowledged, notice))
     channel = sql(f"SELECT transaction_id,received_cents FROM channel_payment WHERE order_id={order['id']}", "channel-mysql")
     assert channel == receipt, (channel, receipt)
     fixture["paymentId"] = payment["paymentId"]
     FIXTURE.write_text(json.dumps(fixture))
     print(json.dumps({"stage":"payment", "orderId":order["id"], "payment":payment, "receipt":receipt,
-                      "progress":progress["progress"], "notification":notice, "confirmedBy":source, "channelReceipt":channel}))
+                      "progress":progress["progress"], "notification":notice or "FAST_ACK", "channelAcknowledged":acknowledged, "confirmedBy":source, "channelReceipt":channel}))
 
     env = dict(os.environ, BETHERE_AUDIENCE_TOKEN=tokens[1], BETHERE_ORGANIZER_TOKEN=tokens[0])
     client, ledger = RESULT / "client", RESULT / "ledger"

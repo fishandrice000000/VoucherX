@@ -130,6 +130,10 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX):
         raise ValueError("此批不含该定向场")
     if kind != "directed" and case:
         raise ValueError("仅定向场可指定 case")
+    if kind == "directed" and case in ("notice-recovery", "issue-recovery"):
+        # 这两项以真实通知入库为注入前提，不能让同步确认抢先交接出票。
+        app["bethere.payment.direct-confirm"] = "false"
+        app["bethere.payment.callback.fast-ack"] = "false"
     if kind == "directed" and n == 9:
         app["bethere.breaker.new-payment.enabled"] = "true"
     if kind == "prerun":

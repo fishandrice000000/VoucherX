@@ -60,9 +60,10 @@ class PaymentLedgerIT {
         db = JdbcClient.create(jdbc);
         settings = new PaymentSettings(null,
                 new PaymentSettings.Http(Duration.ofMillis(300), Duration.ofSeconds(1)),
-                new PaymentSettings.Reconcile(20, 20, 4, Duration.ofSeconds(5), Duration.ofSeconds(5)));
+                new PaymentSettings.Reconcile(20, 20, 4, Duration.ofSeconds(5), Duration.ofSeconds(5)), true, false,
+                new PaymentSettings.Callback(true));
         ledger = new PaymentLedger(db, inventory, settings, Duration.ofSeconds(5));
-        notices = new NoticeLedger(db, ledger, JsonMapper.builder().build(), Duration.ofSeconds(5));
+        notices = new NoticeLedger(db, ledger, JsonMapper.builder().build(), Duration.ofSeconds(5), settings);
         channel = mock(ChannelClient.class);
         var budget = new ReconcileBudget(settings.reconcile(), System::nanoTime);
         refunds = new RefundSettlement(inventory, ledger, db, channel, new PaymentLookupGate(db, budget, settings),
@@ -91,6 +92,102 @@ class PaymentLedgerIT {
                 VALUES(1,1,2,?,UUID_TO_BIN(?),?,?,0,18000,1,2999999999,3000000000,'AWAITING_PAYMENT')
                 """)
                 .params(id, r, ACTOR, id).update();
+    }
+
+    /**
+     * 使用同步成功回执直接确认的平台账本，保留与旧路径相同的查单预算。
+     * @return 共享测试主库的收款服务
+     */
+    private PaymentLedger directLedger() {
+        var enabled = new PaymentSettings(null, settings.http(), settings.reconcile(), true, true, settings.callback());
+        return new PaymentLedger(db, new OrderInventoryReturn(jdbc), enabled, Duration.ofSeconds(5));
+    }
+
+    /** 合并登记回滚不遗留付款意图。确认回滚不影响查单，成功后不重复首投，匹配通知无需入库。 */
+    @Test
+    void confirmsDirectlyAndOnlySkipsAnExactPaidNotice() {
+        long id = 108;
+        fixture(id);
+        var direct = directLedger();
+        tx.executeWithoutResult(t -> {
+            assertThat(direct.prepareAndMark(id, ACTOR, "a").binding()).isNotNull();
+            t.setRollbackOnly();
+        });
+        assertThat(direct.snapshot(id).paymentId()).isNull();
+        assertThat(direct.snapshot(id).status()).isEqualTo("AWAITING_PAYMENT");
+        var start = tx.execute(t -> direct.prepareAndMark(id, ACTOR, "a"));
+        assertThat(start.progress().attemptStatus()).isEqualTo("SENT_UNKNOWN");
+        assertThat(direct.snapshot(id).nextVerifyAt()).isNotNull();
+        assertThat(tx.execute(t -> direct.prepareAndMark(id, ACTOR, "other")).binding()).isNull();
+        var paid = receipt(id, start.progress().paymentId(), "a", "PAID");
+        tx.executeWithoutResult(t -> {
+            assertThat(direct.direct(id, "a", paid)).isTrue();
+            t.setRollbackOnly();
+        });
+        assertThat(direct.snapshot(id).transactionId()).isNull();
+        assertThat(direct.snapshot(id).nextVerifyAt()).isNotNull();
+        assertThat((Boolean) tx.execute(t -> direct.direct(id, "different", paid))).isFalse();
+        assertThat((Boolean) tx.execute(t -> direct.direct(id, "a", paid))).isTrue();
+        assertThat((Boolean) tx.execute(t -> direct.direct(id, "a", paid))).isFalse();
+        assertThat(tx.execute(t -> direct.prepareAndMark(id, ACTOR, "a")).binding()).isNull();
+        assertThat(direct.snapshot(id).status()).isEqualTo("PAID_PENDING_ISSUE");
+        assertThat(direct.snapshot(id).nextVerifyAt()).isNull();
+        assertThat(db.sql(
+                "SELECT confirmation_source FROM ticket_payment WHERE order_id=? AND confirmation_notice_id IS NULL")
+                .param(id).query(String.class).single()).isEqualTo("DIRECT");
+
+        var n = new ChannelProtocol.Notice(UUID.randomUUID().toString(), paid);
+        var messages = mock(BusinessMessages.class);
+        var endpoint = new PaymentNotifications(notices, messages, new SimpleMeterRegistry());
+        assertThat(endpoint.receive(n).getStatusCode().value()).isEqualTo(204);
+        assertThat(endpoint.receive(n).getStatusCode().value()).isEqualTo(204);
+        verifyNoInteractions(messages);
+        assertThat(db.sql("SELECT COUNT(*) FROM ticket_payment_notice WHERE notice_id=?").param(n.noticeId())
+                .query(Integer.class).single()).isZero();
+
+        var other = new ChannelProtocol.Notice(n.noticeId(), receipt(id, paid.paymentId(), "a", "PAID"));
+        assertThat((String) tx.execute(t -> notices.receive(other))).isEqualTo(n.noticeId());
+        // 已存同号原文不能被匹配的后来回调绕过。
+        assertThat((String) tx.execute(t -> notices.receive(n))).isEqualTo(n.noticeId());
+        assertThat((Long) tx.execute(t -> notices.consume(n.noticeId()))).isNull();
+        assertThat(noticeStatus(n.noticeId())).isEqualTo("VERIFY");
+        assertThat(direct.snapshot(id).transactionId()).isEqualTo(paid.transactionId());
+        assertThat(direct.snapshot(id).nextVerifyAt()).isNotNull();
+    }
+
+    /** 同步结果与先到通知并发提交时恰有一个确认者获得出票交接，后到关单不能返还库存。
+     * @throws Exception 并发裁决失败或超过测试等待时限
+     */
+    @Test
+    void racesDirectWithNoticeAndCancellation() throws Exception {
+        long id = 109;
+        fixture(id);
+        var direct = directLedger();
+        var start = tx.execute(t -> direct.prepareAndMark(id, ACTOR, "a"));
+        var paid = receipt(id, start.progress().paymentId(), "a", "PAID");
+        var n = new ChannelProtocol.Notice(UUID.randomUUID().toString(), paid);
+        assertThat((String) tx.execute(t -> notices.receive(n))).isEqualTo(n.noticeId());
+        var gate = new java.util.concurrent.CyclicBarrier(3);
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var answer = executor.submit(() -> {
+                gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return tx.execute(t -> direct.direct(id, "a", paid));
+            });
+            var callback = executor.submit(() -> {
+                gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return tx.execute(t -> notices.consume(n.noticeId()));
+            });
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            tx.execute(t -> direct.cancel(id, ACTOR));
+            boolean won = answer.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(callback.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                    .isEqualTo(won ? null : Long.valueOf(id));
+            assertThat(db.sql("SELECT confirmation_source FROM ticket_payment WHERE order_id=?")
+                    .param(id).query(String.class).single()).isEqualTo(won ? "DIRECT" : "NOTICE");
+        }
+        assertThat(noticeStatus(n.noticeId())).isEqualTo("DONE");
+        assertThat(direct.snapshot(id).status()).isEqualTo("PAID_PENDING_ISSUE");
+        assertThat(balance(id)).isZero();
     }
 
     /** 实收通知消费事务可回滚，重建后同通知、同交易推进一次，迟到失败保留原结果。 */
@@ -260,7 +357,7 @@ class PaymentLedgerIT {
         var paid = receipt(id, payment.paymentId(), "lost-notice", "PAID");
         var n = new ChannelProtocol.Notice(UUID.randomUUID().toString(), paid);
         var messages = mock(BusinessMessages.class);
-        var endpoint = new PaymentNotifications(notices, messages);
+        var endpoint = new PaymentNotifications(notices, messages, new SimpleMeterRegistry());
         var delivered = new AtomicReference<String>();
         // 首次调用 first 未交付。第一次补投只执行生产代码给出的延期更新；第二次才把消息交给消费者。
         when(messages.retry(eq(endpoint.kind()), eq(n.noticeId()), any(BooleanSupplier.class)))

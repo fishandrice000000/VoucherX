@@ -1,6 +1,7 @@
 package com.bethere.payment;
 
 import com.bethere.messaging.*;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -18,26 +19,35 @@ public class PaymentNotifications implements BusinessHandler {
     /** 提交后投递通道。 */
     private final BusinessMessages messages;
 
+    /** 按快速收悉和持久收悉分别计数。 */
+    private final MeterRegistry meters;
+
     /** 组装通知接收和消费。
      * @param notices 平台通知表
      * @param messages 三类业务共享的发送通道
+     * @param meters 回调与确认计数器
      */
-    public PaymentNotifications(NoticeLedger notices, BusinessMessages messages) {
+    public PaymentNotifications(NoticeLedger notices, BusinessMessages messages, MeterRegistry meters) {
         this.notices = notices;
         this.messages = messages;
+        this.meters = meters;
     }
 
-    /** 持久收悉通知后按原号首投。
+    /** 核实已确认资金后快速收悉，其他通知持久收悉后按原号首投。
      * @param n 原号及渠道事实
      * @return 收悉结果
      */
     @PostMapping("/api/payment-notifications")
     public ResponseEntity<Void> receive(@RequestBody ChannelProtocol.Notice n) {
         String id = ConsumerDataSource.deliver(ConsumerDataSource.CALLBACK, () -> notices.receive(n));
+        meters.counter("bethere.payment.callback", "path", id == null ? "fast" : "durable").increment();
         if (experiment != null) {
-            experiment.event("notice_committed", "noticeId", id, "orderId", n.statement().orderId());
+            experiment.event(id == null ? "notice_fast_ack" : "notice_committed", "noticeId", n.noticeId(),
+                    "orderId", n.statement().orderId());
         }
-        messages.first(KIND, id);
+        if (id != null) {
+            messages.first(KIND, id);
+        }
         return ResponseEntity.noContent().build();
     }
 
@@ -57,6 +67,7 @@ public class PaymentNotifications implements BusinessHandler {
     public boolean handle(String id) {
         Long paid = notices.consume(id);
         if (paid != null) {
+            meters.counter("bethere.payment.confirmed", "source", "notice").increment();
             if (experiment != null) {
                 experiment.event("payment_confirmed", "orderId", paid, "noticeId", id);
             }

@@ -21,6 +21,8 @@ public class NoticeLedger {
     private final PaymentLedger ledger;
     /** 通知原文快照的编解码。 */
     private final ObjectMapper json;
+    /** 是否允许已核实收款直接收悉匹配的成功通知。 */
+    private final boolean fastAck;
     /** 首次通知补投延时。 */
     private final BigDecimal firstDelay;
 
@@ -29,24 +31,30 @@ public class NoticeLedger {
      * @param ledger 支付账本
      * @param json 回调编解码
      * @param firstDelay 首次检查等待
+     * @param settings 回调处理开关
      */
     public NoticeLedger(JdbcClient db, PaymentLedger ledger, ObjectMapper json,
-            @Value("${bethere.recovery.payment-notice.first-check-delay}") Duration firstDelay) {
+            @Value("${bethere.recovery.payment-notice.first-check-delay}") Duration firstDelay,
+            PaymentSettings settings) {
         this.db = db;
         this.ledger = ledger;
         this.json = json;
+        this.fastAck = settings.callback().fastAck();
         this.firstDelay = PaymentLedger.seconds(firstDelay, "bethere.recovery.payment-notice.first-check-delay");
     }
 
     /** 保存一条通知或核对同号重放，冲突内容另存供主动查单。
      * @param n 渠道原通知
-     * @return 可在事务提交后投递的原号
+     * @return 可在事务提交后投递的原号，已核实原实收且无需首投时为空
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public String receive(Notice n) {
         if (n.statement() == null || !uuid(n.noticeId()) || !uuid(n.statement().paymentId())
                 || n.statement().orderId() <= 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        if (fastAck && matchesConfirmed(n)) {
+            return null;
         }
         String payload = json.writeValueAsString(n);
         db.sql("""
@@ -64,6 +72,35 @@ public class NoticeLedger {
                     .params(payload, firstDelay, n.noticeId()).update();
         }
         return n.noticeId();
+    }
+
+    /**
+     * 在同一已提交快照内核对成功尝试、平台实收和订单归属。已存同号通知继续走原文冲突检查。
+     * @param n 格式合法的原通知
+     * @return 可安全跳过通知写入和投递时为真
+     */
+    private boolean matchesConfirmed(Notice n) {
+        Statement s = n.statement();
+        if (!"PAID".equals(s.status()) || !"PAID".equals(s.attemptResult()) || !s.timelyPayment()) {
+            return false;
+        }
+        return db
+                .sql("""
+                        SELECT EXISTS(
+                            SELECT 1 FROM ticket_payment p JOIN ticket_order o ON o.id=p.order_id
+                            JOIN ticket_payment_attempt a ON a.payment_id=p.payment_id AND a.attempt_id=p.current_attempt
+                            WHERE p.payment_id=? AND o.id=? AND p.current_attempt=? AND a.status='PAID'
+                            AND p.confirmed_at IS NOT NULL AND p.possibly_sent AND p.next_verify_at IS NULL
+                            AND p.amount_cents=? AND p.amount_cents=o.price_cents AND p.deadline=? AND p.deadline=o.payment_deadline
+                            AND p.paid_at=? AND p.paid_at>=o.locked_at AND p.received_cents=?
+                            AND BINARY p.transaction_id=BINARY ? AND BINARY a.reported_transaction=BINARY p.transaction_id
+                            AND a.reported_paid_at=p.paid_at AND a.reported_received_cents=p.received_cents
+                            AND NOT EXISTS (SELECT 1 FROM ticket_payment_notice WHERE notice_id=?)
+                        )
+                        """)
+                .params(s.paymentId(), s.orderId(), s.attemptId(), s.amountCents(), s.deadline(), s.paidAt(),
+                        s.receivedCents(), s.transactionId(), n.noticeId())
+                .query(Boolean.class).single();
     }
 
     /** 检查渠道生成的支付号和通知号是否合法。

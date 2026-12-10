@@ -29,13 +29,13 @@ bethere.dev-auth.credentials[1].user-id=102
 
 ## MQ 消费资源与切换
 
-平台默认启用 `bethere.background.mode=isolated`。购票与原号查询、付款与支付恢复、渠道回调 HTTP 收悉分别借各自的池。三个 MQ 消费组分别使用独立回调线程和连接池。加上验票池，单实例七池合计最多占用平台 MySQL 的 172 个连接。
+平台默认启用 `bethere.background.mode=isolated`。购票与原号查询、付款与支付恢复、渠道回调 HTTP 收悉分别借各自的池。三个 MQ 消费组分别使用独立回调线程和连接池。加上验票池，单实例七池合计最多占用平台 MySQL 的 236 个连接。新部署的 Compose 默认允许 256 个连接，已有部署请核实 `BETHERE_MYSQL_MAX_CONNECTIONS` 及数据库实际值。
 
 | 入口 | 线程 | 最小空闲 / 最大连接 | 配置前缀 |
 | --- | ---: | ---: | --- |
 | 购票与原号查询 | — | 6 / 24 | `spring.datasource.hikari` |
-| 付款与支付恢复 | — | 12 / 48 | `bethere.database.ordinary.payment` |
-| 渠道通知 HTTP 收悉 | — | 4 / 16 | `bethere.database.ordinary.callback` |
+| 付款与支付恢复 | — | 12 / 96 | `bethere.database.ordinary.payment` |
+| 渠道通知 HTTP 收悉 | — | 4 / 32 | `bethere.database.ordinary.callback` |
 | 锁票 | 32 | 10 / 32 | `bethere.background.lock-order` |
 | MQ 确认收款 | 32 | 5 / 32 | `bethere.background.payment-notice` |
 | 出票 | 16 | 5 / 16 | `bethere.background.issue-ticket` |
@@ -79,7 +79,9 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 观众点击付款时调用 `POST /api/orders/{orderId}/payments`，正文为 `{"attemptId":"<本次尝试号>"}`。观众取消同一订单可调用 `POST /api/orders/{orderId}/cancel`。付款结果未知时沿用尝试号，按购票原号查询已提交的进度。
 
-独立的 `mock-channel` 服务使用 `channel-mysql` 和渠道自己的 Flyway V1。默认回调平台的 `/api/payment-notifications`，通知收悉后按原号经 MQ 确认收款。变更平台端口时一并修改 `BETHERE_CALLBACK_URL`。渠道池默认为 2–16 个连接。可在票务部署的 `.env` 设置 `BETHERE_MOCK_ENV_FILE` 指向独立的渠道环境文件，覆盖 `BETHERE_MOCK_*`、连接池或回调重试参数。未付关单、已付待出票和全额退款进度均由原订单裁决。
+付款默认合并发送前登记和可能发送标记，事务提交后才调用渠道。同步成功回执、通知消费和主动核实共用原单裁决，首个确认者记录 DIRECT、NOTICE 或 RECONCILE，提交后才首投出票。结果未知时保留原支付单，等待回调或查单。设置 `bethere.payment.merge-prepare=false` 可拆回两次准备事务，`bethere.payment.direct-confirm=false` 可只登记同步报告，`bethere.payment.callback.fast-ack=false` 可让所有回调持久收悉。三个开关独立生效。
+
+独立的 `mock-channel` 服务使用 `channel-mysql` 和渠道自己的 Flyway V1。默认回调平台的 `/api/payment-notifications`，已确认且完全匹配的成功通知直接返回 204，其余通知持久收悉后按原号经 MQ 核实。变更平台端口时一并修改 `BETHERE_CALLBACK_URL`。渠道池默认为 2–16 个连接。可在票务部署的 `.env` 设置 `BETHERE_MOCK_ENV_FILE` 指向独立的渠道环境文件，覆盖 `BETHERE_MOCK_*`、连接池或回调重试参数。未付关单、已付待出票和全额退款进度均由原订单裁决。
 
 ## 取票与验票
 

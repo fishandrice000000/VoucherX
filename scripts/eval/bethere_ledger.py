@@ -342,7 +342,7 @@ def verify(platform, channel, permitted_refunds=(), *, order_outcomes=False):
                     notice.get("received_at") is None or notice["received_at"] > plat["confirmed_at"]
                     or callback.get("payment_id") != pid or channel_paid_attempts[(pid, callback.get("attempt_id"))] != 1):
                 fail("confirmation-notice-mismatch", oid, pid, nid)
-        elif source != "RECONCILE" or nid is not None:
+        elif source not in ("DIRECT", "RECONCILE") or nid is not None:
             fail("confirmation-source-mismatch", oid, pid, source, nid)
     for r in receipts.values():
         t = ticket_ids.get(r["ticket_id"])

@@ -186,6 +186,18 @@ class TicketEvidenceTest(unittest.TestCase):
         platform["payments"][0].update(confirmation_source="RECONCILE", confirmation_notice_id=None)
         self.assertEqual([], verify(platform, channel)["issues"])
 
+    def test_direct_confirmation_has_no_notice_and_still_checks_the_paid_attempt(self):
+        platform, channel = fixture()
+        payment = platform["payments"][0]
+        payment.update(confirmation_source="DIRECT", confirmation_notice_id=None)
+        platform["notices"].clear()
+        self.assertEqual([], verify(platform, channel)["issues"])
+        payment["confirmation_notice_id"] = "N"
+        self.assertEqual("confirmation-source-mismatch", verify(platform, channel)["issues"][0]["issue"])
+        payment["confirmation_notice_id"] = None
+        platform["attempts"][0]["attempt_id"] = "ANOTHER"
+        self.assertTrue(verify(platform, channel)["issues"])
+
     def test_many_failures_from_mock_side(self):
         platform, channel = fixture()
         channel["channel"].append(dict(channel["channel"][0], order_id=20, payment_id="ORPHAN", transaction_id="CC"))

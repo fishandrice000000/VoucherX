@@ -22,7 +22,8 @@ class NewPaymentBreakerTest {
         when(channel.configured()).thenReturn(true);
         var breaker = new DependencyCircuitBreaker(Duration.ofSeconds(10), Duration.ofSeconds(3), 2, 50, 2);
         var meters = new SimpleMeterRegistry();
-        var http = new PaymentHttp(ledger, channel, breaker, meters);
+        var http = new PaymentHttp(ledger, channel, breaker, meters, mock(com.bethere.messaging.BusinessMessages.class),
+                mock(PaymentSettings.class));
         var order = new PaymentLedger.Order(1, 2, 18000, BigDecimal.TEN, "AWAITING_PAYMENT", BigDecimal.ONE, "p", false,
                 "a", "NOT_SENT", null, null);
         var ready = new PaymentLedger.Progress(1, "p", "a", "NOT_SENT", "AWAITING_PAYMENT", null);

@@ -1,5 +1,6 @@
 package com.bethere.payment;
 
+import com.bethere.messaging.BusinessMessages;
 import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.util.Map;
@@ -24,6 +25,10 @@ public class PaymentHttp implements AuthenticatedAudience {
     private final ChannelClient channel;
     /** 只限制主动新付款的熔断器。 */
     private final CircuitBreaker breaker;
+    /** 收款事务提交后触发首次出票。 */
+    private final BusinessMessages messages;
+    /** 启动时确定付款准备事务边界。 */
+    private final boolean mergePrepare;
     /** 区分未发出与已经可能送达的调用。 */
     private final MeterRegistry meters;
 
@@ -32,13 +37,18 @@ public class PaymentHttp implements AuthenticatedAudience {
      * @param channel 渠道 HTTP 客户端
      * @param breaker 新付款独立熔断器
      * @param meters 入口计数
+     * @param messages 首投与巡检共用的业务消息入口
+     * @param settings 本实例付款开关
      */
     public PaymentHttp(PaymentLedger ledger, ChannelClient channel,
-            @Qualifier("newPaymentBreaker") CircuitBreaker breaker, MeterRegistry meters) {
+            @Qualifier("newPaymentBreaker") CircuitBreaker breaker, MeterRegistry meters, BusinessMessages messages,
+            PaymentSettings settings) {
         this.ledger = ledger;
         this.channel = channel;
         this.breaker = breaker;
         this.meters = meters;
+        this.messages = messages;
+        this.mergePrepare = settings.mergePrepare();
     }
 
     /** 客户端在发出前保存的付款尝试。
@@ -68,40 +78,69 @@ public class PaymentHttp implements AuthenticatedAudience {
      * @return 原尝试的已提交进展与 HTTP 状态
      */
     private ResponseEntity<PaymentLedger.Progress> submit(long actor, long orderId, String a) {
-        var ready = ledger.prepare(orderId, actor, a);
-        if (!a.equals(ready.attemptId())
-                || !("NOT_SENT".equals(ready.attemptStatus()) || "SENT_UNKNOWN".equals(ready.attemptStatus()))) {
-            return ResponseEntity.ok(ready);
+        // 合并模式先借许可，重放或登记失败时直接归还，不产生渠道调用样本。
+        var prepared = mergePrepare ? null : ledger.prepare(orderId, actor, a);
+        if (prepared != null && !prepared.sendable(a)) {
+            return ResponseEntity.ok(prepared);
         }
-        if (!channel.configured()) {
-            meters.counter("bethere.payment.calls", "outcome", "unconfigured").increment();
-            return ResponseEntity.status(503).body(ready);
-        }
-        var permission = breaker.tryAcquire();
-        if (experiment != null) {
-            experiment.event(permission.isEmpty() ? "breaker_rejected" : "breaker_permit", "dependency", "payment",
-                    "businessId", ready.paymentId(), "orderId", orderId, "attemptId", a,
-                    "phase", permission.map(CircuitBreaker.Permit::phaseAtAcquisition).orElse(breaker.state()));
-        }
-        if (permission.isEmpty()) {
-            meters.counter("bethere.payment.calls", "outcome", "local_rejection").increment();
-            return ResponseEntity.status(503).body(ready);
-        }
-        try (var permit = permission.get()) {
-            var order = ledger.markSending(orderId, a);
-            if (order != null) {
-                try {
-                    var result = channel.call(order.paymentId(), order.binding(), "attempts", a);
-                    permit.complete(true);
-                    meters.counter("bethere.payment.calls", "outcome", "reply").increment();
-                    ledger.direct(orderId, a, result);
-                } catch (IOException ex) {
-                    permit.complete(false);
-                    meters.counter("bethere.payment.calls", "outcome", "unknown").increment();
+        boolean configured = channel.configured();
+        try (var permit = configured ? breaker.tryAcquire().orElse(null) : null) {
+            if (permit == null) {
+                var ready = prepared == null ? ledger.prepare(orderId, actor, a) : prepared;
+                if (!ready.sendable(a)) {
+                    return ResponseEntity.ok(ready);
                 }
+                if (configured) {
+                    observePermit(ready, null);
+                }
+                meters.counter("bethere.payment.calls", "outcome", configured ? "local_rejection" : "unconfigured")
+                        .increment();
+                return ResponseEntity.status(503).body(ready);
+            }
+            PaymentLedger.Dispatch dispatch;
+            if (prepared == null) {
+                dispatch = ledger.prepareAndMark(orderId, actor, a);
+            } else {
+                var order = ledger.markSending(orderId, a);
+                if (order == null) {
+                    return ResponseEntity.ok(ledger.progress(orderId, a));
+                }
+                dispatch = new PaymentLedger.Dispatch(prepared, order.binding());
+            }
+            if (dispatch.binding() == null) {
+                return ResponseEntity.ok(dispatch.progress());
+            }
+            observePermit(dispatch.progress(), permit);
+            try {
+                var result = channel.call(dispatch.progress().paymentId(), dispatch.binding(), "attempts", a);
+                permit.complete(true);
+                meters.counter("bethere.payment.calls", "outcome", "reply").increment();
+                if (ledger.direct(orderId, a, result)) {
+                    meters.counter("bethere.payment.confirmed", "source", "direct").increment();
+                    if (experiment != null) {
+                        experiment.event("payment_confirmed", "orderId", orderId, "source", "direct");
+                    }
+                    messages.first("ISSUE_TICKET", Long.toString(orderId));
+                }
+            } catch (IOException ex) {
+                permit.complete(false);
+                meters.counter("bethere.payment.calls", "outcome", "unknown").increment();
             }
         }
         return ResponseEntity.ok(ledger.progress(orderId, a));
+    }
+
+    /**
+     * 按真正尝试付款的原号记录渠道放行或拒绝，已结算重放不生成此事件。
+     * @param ready 付款登记结果
+     * @param permit 取得的调用许可，熔断拒绝时为空
+     */
+    private void observePermit(PaymentLedger.Progress ready, CircuitBreaker.Permit permit) {
+        if (experiment != null) {
+            experiment.event(permit == null ? "breaker_rejected" : "breaker_permit", "dependency", "payment",
+                    "businessId", ready.paymentId(), "orderId", ready.orderId(), "attemptId", ready.attemptId(),
+                    "phase", permit == null ? breaker.state() : permit.phaseAtAcquisition());
+        }
     }
 
     /** 主动取消只能影响同一观众的订单。

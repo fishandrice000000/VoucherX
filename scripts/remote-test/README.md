@@ -122,18 +122,10 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 
 专项每秒从只读控制面采集 `mock-ledger.jsonl`，核验本场启动号、回调状态和堆用量。排空后导出 `channel-memory.json`、`channel-transport.json`、归一化 `channel.json` 及独立时钟边界，随后销毁容器。旧场继续核对 `mock-pool.jsonl` 与渠道 MySQL 的连接数。运行器 `--mock-pay-delay MIN_MS MAX_MS` 可显式设置本轮独立付款模拟延时。
 
-普通池分流专项使用 `--batch bt-002 --trial 1 --kind formal --consumer-profile split32 --platform-cpus 8`。隔离订阅沿用 32/16/16，购票及查询、付款与恢复、HTTP 通知分别使用 24/96/32 个连接，最小空闲 6/12/4。该档合计 220，平台 MySQL 上限 256，启动时从数据库回读。重现历史档用 `--foreground-pool-max 24 48 16`。旧档 isolated32 仍可按原普通池 64 对照。
+普通池分流使用 `--consumer-profile split32`，默认购票／付款／回调分别 24／96／32，最小空闲 6／12／4。锁票、出票线程和连接可分别由 `--lock-order-resources`、`--issue-ticket-resources` 覆盖。平台 MySQL 默认留出六池总上限之外的 36 个连接。需要与历史特定值对齐时使用 `--platform-mysql-max-connections`，运行器从数据库回读实际值。
 
-在 split32 单场命令后追加 `--foreground-pool-max 48 96 32` 可覆盖购票、付款、回调池的上限。该档平台池合计 244，平台 MySQL 设置 280，继续预留 36 个连接。
+统一收款专项选择 bt-002 健康固定侧正式第 1 场。使用 `--purchase-load-percent 75 --fixed-admission-rate 150` 展开原 VX 冻结购票的四取三并固定入口令牌补充速率。每阶段重新计数，保持原号、原账号和时间。完整复跑命令及证据见[统一收款专项](../eval/bethere-experiments.md#统一收款与支付事件专项)。旧的收款消费组预算与通知漏投侧由原制品和脚本重现。
 
-同场可用 `--payment-notice-resources 32 32` 指定 MQ 确认收款回调线程数和专用池上限，两项可独立覆盖。前台 48/96/32 时，平台池合计 260，数据库上限 296。
-
-搭配 `--payment-notice-resources 24 24 --issue-ticket-resources 24 24` 可把收款和出票各设为 24 个线程和 24 个连接，沿用两池最小空闲 5。相对收款 32、出票 16，总预算相同。跨应用版本复测时可用 `--platform-jar PATH` 指定已校验的平台制品，`runtime.json` 记录实际运行的两份 JAR 摘要。
-
-锁票组也可用 `--lock-order-resources 48 48` 覆盖线程数与连接上限。三个消费组均为 48/48、前台三池为 48/96/32 时，含验票池的总上限为 324，平台 MySQL 上限为 360。消费池最小空闲依次为 10/5/5。
-
-在 bt-002 正式第 1 场追加 `--fixed-admission-rate 150`，只把平台每秒补充的令牌数改为 150。省略时沿用 210。该参数不改变令牌桶容量、积压保护、冻结输入和试次矩阵。请求值写入 `runtime.json` 的 `requestedApp`，评分时与平台实际值核对。
-
-现行试次使用单 Broker 同步刷盘受理和 `ticket_order` 裁决。每场生成私有签名密钥和同步刷盘配置，发压前核对 Broker 实际值及应用启动回读。回收原件含刷盘回读、完整申请属性存在标记、凭证收发标记、终态裁决和死信恢复台账。[Broker 同步刷盘受理专项](../eval/bethere-experiments.md#broker-同步刷盘受理专项)
+现行试次使用单 Broker 同步刷盘受理和 `ticket_order` 裁决。每场生成私有签名密钥和同步刷盘配置，发压前核对 Broker 实际值及应用启动回读。回收原件含刷盘回读、完整申请属性存在标记、凭证收发标记、终态裁决、死信恢复台账、支付发件箱、事件正文和支付履约排空。[Broker 同步刷盘受理专项](../eval/bethere-experiments.md#broker-同步刷盘受理专项)
 
 历史购票合批对照按归档离线复算。历史锁票漏首投侧和依赖独立待锁申请的定向夹具需使用原版本复现。

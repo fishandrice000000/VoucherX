@@ -62,6 +62,29 @@ def expected_settings(trial, requested_app=None, *, order_outcomes=False):
             ("scan-delay", "PT0.5S"),
         ):
             expected[f"bethere.recovery.{kind}.{tag}"] = v
+    if requested_app.get(consumers.PAYMENT_CONTRACT) == consumers.OUTBOX:
+        expected = {key: value for key, value in expected.items()
+                    if not key.startswith("bethere.recovery.payment-notice.")}
+        expected.update({
+            consumers.PAYMENT_CONTRACT: consumers.OUTBOX,
+            "bethere.payment.confirmation-wait": "PT0.25S",
+            "bethere.payment.callback.threads": 32,
+            "bethere.payment.callback.queue-capacity": 256,
+            "bethere.payment.outbox.send-threads": 8,
+            "bethere.payment.outbox.send-queue-capacity": 256,
+            "bethere.payment.outbox.ack-writers": 1,
+            "bethere.payment.outbox.ack-queue-capacity": 4096,
+            "bethere.payment.outbox.ack-batch-size": 32,
+            "bethere.payment.outbox.ack-max-wait": "PT0.1S",
+            "bethere.payment.outbox.first-check-delay": "PT5S",
+            "bethere.payment.outbox.scan-delay": "PT0.5S",
+            "bethere.payment.outbox.batch-size": 64,
+            "bethere.payment.outbox.retry-interval": "PT10S",
+            "bethere.recovery.issue-ticket.first-check-delay": "PT30S",
+            "bethere.recovery.issue-ticket.scan-delay": "PT5S",
+            "bethere.recovery.issue-ticket.retry-interval": "PT30S",
+            "bethere.recovery.issue-ticket.deadline-lead": "PT10S",
+        })
     for dep in ("redis-reserve", "mq-send", "new-payment"):
         for tag, v in (
             ("enabled", True),
@@ -107,6 +130,15 @@ def params(s, deployment, runtime):
         obsolete = sorted(k for k in platform if k.startswith(("bethere.purchase.registration.", "bethere.recovery.lock-order.")))
         if obsolete:
             s.problem("obsolete-platform-setting", *obsolete)
+    if getattr(s, "payment_outbox", False):
+        obsolete = sorted(k for k in platform if k.startswith(("bethere.background.payment-notice.",
+                          "bethere.recovery.payment-notice.", "bethere.payment.direct-confirm",
+                          "bethere.payment.callback.fast-ack")))
+        if obsolete:
+            s.problem("obsolete-payment-platform-setting", *obsolete)
+        if s.trial["load"].get("purchaseSampling") == "three-of-four-by-phase":
+            if runtime.get("platformMysqlMaxConnections") != 312 or sum(consumers.pool_budgets(platform).values()) != 244:
+                s.problem("spec20-platform-pool-budget", runtime.get("platformMysqlMaxConnections"))
     if getattr(s, "mock_memory", False):
         for key, expected in runtime.get("requestedApp", {}).items():
             if key.startswith(("bethere.payment.executor.", "bethere.payment.merge-prepare",

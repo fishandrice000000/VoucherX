@@ -200,17 +200,9 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 
 [MQ 消费资源对照](bethere-experiments.md#消费资源专项)列出各消费档及平台组 4/8 逻辑 CPU 的启动参数、代理转发线程、各组与物理池观测口径（含渠道进程内采样）。[消费资源核对](bt_consumer_resources.py)供启动器和离线评分共用。
 
-普通池分流专项使用 `--batch bt-002 --trial 1 --kind formal --consumer-profile split32 --platform-cpus 8`。隔离订阅沿用 32/16/16，购票及查询、付款与恢复、HTTP 通知分别使用 24/48/16 个连接，最小空闲 6/12/4。该档平台 MySQL 上限 192，启动时从数据库回读。旧档 isolated32 仍可按原普通池 64 对照。
+默认隔离模式按锁票和出票两组配置。消费资源覆盖与 MySQL 连接上限见[单场启动参数](../remote-test/README.md#票务性能实验设施)。现行场由 [支付发件箱评分](bt_score_outbox.py)逐号核对实收、事件、Broker 和业务履约。旧制品按原消息标签、异步发送属性和原池预算复算。
 
-在 split32 单场命令后追加 `--foreground-pool-max 48 96 32` 可覆盖购票、付款、回调池的上限。该档平台池合计 244，平台 MySQL 设置 280，继续预留 36 个连接。
-
-同场可用 `--payment-notice-resources 32 32` 指定 MQ 确认收款回调线程数和专用池上限，两项可独立覆盖。前台 48/96/32 时，平台池合计 260，数据库上限 296。
-
-搭配 `--payment-notice-resources 24 24 --issue-ticket-resources 24 24` 可把收款和出票各设为 24 个线程和 24 个连接，沿用两池最小空闲 5。相对收款 32、出票 16，总预算相同。跨应用版本复测时可用 `--platform-jar PATH` 指定已校验的平台制品，`runtime.json` 记录实际运行的两份 JAR 摘要。
-
-锁票可通过 `--lock-order-resources THREADS CONNECTIONS` 单独覆盖。`consumer-profile.json` 保存三组覆盖值，`runtime.json` 和 `queue-progress.jsonl` 用于核对生效池容量和 SDK 订阅线程数。[单场启动参数](../remote-test/README.md#票务性能实验设施)
-
-bt-002 正式第 1 场支持 `--fixed-admission-rate 150` 覆盖平台固定入口速率。发生器继续回放同一批逐笔到达，评分从部署请求核对实际速率。未覆盖的历史场沿用 210/s，其他试次仍按原计划评分。
+[统一收款专项](bethere-experiments.md#统一收款与支付事件专项)使用 bt-002 正式第 1 场，从原 VX 冻结购票按阶段取 75%，入口设为 150/s。预热、正式、低谷购票分别为 5,063、29,267、4,500，验票保持 900、1,800、600。
 
 [Broker 同步刷盘受理专项](bethere-experiments.md#broker-同步刷盘受理专项)使用现行单 Broker 同步刷盘及 `ticket_order` 裁决。驱动带回受理凭证，并继续观察发送结果未知的原号。[专项评分](bt_score_handoff.py)将发送结果、确认受理、锁票裁决与死信恢复记录按原号核对。受理时点来自确认事件，裁决提交来自锁票成功或失败探针，主库只读快照提供最终裁决和账实。失败及受理前关闭记录独立计数。
 

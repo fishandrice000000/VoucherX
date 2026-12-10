@@ -310,8 +310,13 @@ class IdentityCases:
         session = await self.session("issue-replay", 1, 1)
         r = row(e, 0)
         order = await prepare_order(e.d, r, session, True)
-        await self.replay("ISSUE_TICKET", order["id"])
-        await self.replay("ISSUE_TICKET", order["id"])
+        if e.t.get("paymentContract") == "outbox-v1":
+            key = await e.stores.sql(f"SELECT event_id FROM ticket_payment_outbox WHERE order_id={int(order['id'])}")
+            kind = "PAYMENT_CONFIRMED"
+        else:
+            key, kind = order["id"], "ISSUE_TICKET"
+        await self.replay(kind, key)
+        await self.replay(kind, key)
         found = await get(e, r, "final-ticket")
         check(found["body"]["order"]["ticketId"] == order["ticketId"], found)
         self.save("same-issued-ticket", ticketId=order["ticketId"], **await self.receipts(session, r, 1))

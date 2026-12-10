@@ -66,7 +66,7 @@ def frozen(seed):
     return json.loads(raw)
 
 
-def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX):
+def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three_quarter_purchase=False):
     n = BATCHES.index(batch) + 1
     if not 1 <= trial <= MATRIX_COUNTS[matrix][n - 1]:
         raise ValueError("场次越界")
@@ -126,7 +126,7 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX):
         )
     if kind not in ("formal", "rerun", "prerun", "smoke", "directed"):
         raise ValueError("未识别运行类型")
-    if kind == "directed" and case not in DIRECTED.get(n, []):
+    if kind == "directed" and case not in DIRECTED.get(n, ()) and (n, case) != (6, "outbox-recovery"):
         raise ValueError("此批不含该定向场")
     if kind != "directed" and case:
         raise ValueError("仅定向场可指定 case")
@@ -187,7 +187,22 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX):
         load["purchasePerSecond"] = None if random else load["purchasePerSecond"] / PURCHASE_STRIDE
         if n == 3 or (n == 2 and condition == "healthy"):
             config["score"] = dict(visibleLockP99Ms=5000, firstPaymentToIssueP99Ms=10000)
+    if three_quarter_purchase:
+        if (batch, trial, kind, condition, arm) != ("bt-002", 1, "formal", "healthy", "fixed"):
+            raise ValueError("购票负载 75% 只用于 bt-002 健康固定侧正式第 1 场")
+        config["load"].pop("purchaseStride")
+        config["load"]["purchaseSampling"] = "three-of-four-by-phase"
     return config
+
+
+def outbox_trial(t):
+    """应用现行契约标记，冻结计划的场次及到达参数仍由 trial_config 负责。"""
+    unsupported = ("last-device", "dual-accepted", "notice-recovery")
+    if t["fault"]["kind"] == "skip-lock" or t["case"] in unsupported:
+        raise ValueError("该历史试次依赖已退役的持久记录或补投协议，使用其原制品与脚本")
+    obsolete = ("bethere.recovery.lock-order.", "bethere.payment.direct-confirm", "bethere.payment.callback.fast-ack")
+    return dict(t, paymentContract="outbox-v1", app={key: value for key, value in t["app"].items()
+                                                   if not key.startswith(obsolete)})
 
 
 def identifier(seed, account, kind):
@@ -230,6 +245,9 @@ def arrivals(t):
         return
     # 历史 trial.json 未指定步长，必须按原始全量流复算。
     stride = t["load"].get("purchaseStride", 1)
+    three_quarters = t["load"].get("purchaseSampling") == "three-of-four-by-phase"
+    if t["load"].get("purchaseSampling") not in (None, "three-of-four-by-phase") or (three_quarters and stride != 1):
+        raise ValueError("未知的购票抽样或与历史抽样步长叠用")
     if stride not in (1, 2):
         raise ValueError("购票抽样步长只能是 1 或 2")
     streams = collections.defaultdict(list)
@@ -269,6 +287,14 @@ def arrivals(t):
             return (action == "purchase" and n in (1, 5, 6)
                     and offsets[index] >= 0 and (index - 6750) % 35 == 17)
 
+        if three_quarters and action == "purchase":
+            positions = collections.Counter()
+            for i, offset in enumerate(offsets):
+                phase = "warmup" if offset < 0 else "valley" if offset >= formal * 1000000 else "formal"
+                if positions[phase] % 4 < 3:
+                    yield make_row(t, action, i, offset, phase, is_target(i))
+                positions[phase] += 1
+            return
         step = stride if action == "purchase" else 1
         for i in range(0, len(offsets), step):
             # 每两笔取一笔。故障名册优先，保留源序号、原始微秒和原账号。

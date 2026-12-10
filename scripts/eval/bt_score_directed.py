@@ -159,6 +159,31 @@ def directed(s, rows):
         from bt_score_identity import audit_case
 
         audit_case(s, rows)
+    elif case in ("issue-recovery", "outbox-recovery") and getattr(s, "payment_outbox", False):
+        broker = read_broker(s)
+        actions = {r["action"] for r in receipt.get("samples", [])}
+        expected = {"block-issue"} if case == "issue-recovery" else {"skip-outbox", "lose-outbox-ack", "block-issue"}
+        if actions != expected:
+            s.problem("outbox-directed-missing-faults", sorted(actions))
+        for sample in receipt.get("samples", []):
+            action = sample["action"]
+            eid = sample["proof"]["eventId"]
+            sources = Counter(m["origin"] for m in broker.get(eid, ()) if m["kind"] == "PAYMENT_CONFIRMED")
+            stage = rows.get(sample["requestId"], {})
+            if stage.get("ticketId") != sample["ticketId"] or sample["final"].get("eventId") != eid:
+                s.problem("outbox-directed-identity", eid, business=True)
+            misses_enqueue = action == "skip-outbox" and not (
+                sources["first"] == 0 and sources["retry"] >= 1
+                and any(e.get("businessId") == eid for e in s.event["first_skipped"]))
+            misses_ack_loss = action == "lose-outbox-ack" and not (
+                sources["first"] == 1 and sources["retry"] >= 1
+                and any(e.get("eventId") == eid and e.get("action") == action for e in s.event["payment_fault"]))
+            misses_issue_repair = action == "block-issue" and not (
+                sources["first"] == 1 and sources["retry"] == 0
+                and any(e.get("eventId") == eid and e.get("action") == action for e in s.event["payment_fault"])
+                and any(e.get("orderId") == sample["orderId"] and e.get("settled") for e in s.event["issue_recovered"]))
+            if misses_enqueue or misses_ack_loss or misses_issue_repair:
+                s.problem("outbox-directed-fault-unproven", action, eid)
     elif case in ("notice-recovery", "issue-recovery"):
         broker = read_broker(s)
         kind = "PAYMENT_NOTICE" if case == "notice-recovery" else "ISSUE_TICKET"

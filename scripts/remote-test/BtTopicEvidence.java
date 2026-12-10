@@ -36,7 +36,7 @@ final class BtTopicEvidence {
 
     /**
      * 读取零位点至本次终点，核实业务号、关联标签、投递来源及队列位点。
-     * 完整购票申请只输出签名属性存在的标记，原号补投可无此属性。
+     * 完整购票申请只输出签名属性存在的标记。支付事件用 Broker 消息键标识，并保留原始正文。
      * @param reader 使用评测消费组的只读客户端
      * @param queue 当前隔离主题中的一条队列
      * @param recordWaitStore 是否输出 Broker 实际留存的刷盘等待属性
@@ -57,10 +57,12 @@ final class BtTopicEvidence {
                 throw new IllegalStateException("未能读取队列位点 " + id + "/" + cursor);
             }
             for (var message : result.getMsgFoundList()) {
-                String key = new String(message.getBody(), StandardCharsets.UTF_8);
+                boolean event = "PAYMENT_CONFIRMED".equals(message.getTags());
+                String key = event ? message.getKeys() : new String(message.getBody(), StandardCharsets.UTF_8);
                 String origin = message.getUserProperty("BT_DELIVERY");
                 String application = message.getUserProperty("BT_APPLICATION");
-                if (cursor != message.getQueueOffset() || !key.equals(message.getKeys())
+                if (cursor != message.getQueueOffset() || key == null || !key.equals(message.getKeys())
+                        || (event && !key.startsWith("payment-confirmed:"))
                         || !("first".equals(origin) || "retry".equals(origin))) {
                     throw new IllegalStateException("队列位点、业务号或投递来源不符");
                 }
@@ -73,6 +75,9 @@ final class BtTopicEvidence {
                     String waitStore = message.getProperty(MessageConst.PROPERTY_WAIT_STORE_MSG_OK);
                     String waitFlag = "true".equals(waitStore) || "false".equals(waitStore) ? waitStore : "missing";
                     details = (application == null ? "\treference\t" : "\tapplication\t") + waitFlag;
+                    if (event) {
+                        details += "\t" + java.util.Base64.getEncoder().encodeToString(message.getBody());
+                    }
                 }
                 System.out.printf("MESSAGE\t%d\t%d\t%d\t%s\t%s\t%s%s%n", id, cursor++, message.getStoreTimestamp(),
                         key, message.getTags(), origin, details);

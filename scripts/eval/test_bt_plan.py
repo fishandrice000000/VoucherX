@@ -49,6 +49,24 @@ class MatrixTests(unittest.TestCase):
         for t in self.trials:
             self.assertEqual(t["otelRatio"], 0.05 if t["batch"] in ("bt-002", "bt-003") else 0)
 
+    def test_three_quarters_preserves_source_rows_and_selects_each_phase(self):
+        t = trial_config("bt-002", 1, three_quarter_purchase=True)
+        full = trial_config("bt-002", 1)
+        del full["load"]["purchaseStride"]
+        source = list(arrivals(full))
+        picked = list(arrivals(t))
+        self.assertEqual(collections.Counter((r["action"], r["phase"]) for r in picked), {
+            ("purchase", "warmup"): 5063, ("purchase", "formal"): 29267, ("purchase", "valley"): 4500,
+            ("gate", "warmup"): 900, ("gate", "formal"): 1800, ("gate", "valley"): 600,
+        })
+        for phase in ("warmup", "formal", "valley"):
+            originals = [r for r in source if r["action"] == "purchase" and r["phase"] == phase]
+            self.assertEqual([r for i, r in enumerate(originals) if i % 4 < 3],
+                             [r for r in picked if r["action"] == "purchase" and r["phase"] == phase])
+        self.assertEqual([r for r in source if r["action"] == "gate"], [r for r in picked if r["action"] == "gate"])
+        with self.assertRaises(ValueError):
+            trial_config("bt-002", 2, three_quarter_purchase=True)
+
     def test_half_random_arrivals_keep_original_ids_offsets_and_all_gates(self):
         for group, seed in enumerate((131701, 131702)):
             t = trial_config("bt-003", 1 + 3 * group)

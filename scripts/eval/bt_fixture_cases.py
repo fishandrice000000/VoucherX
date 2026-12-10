@@ -234,6 +234,51 @@ async def message_recovery(exp, case):
     ]
 
 
+async def event_recovery(exp):
+    """分别证明首投丢失、Broker 已存储但状态未写回、已发布而 MQ 履约受阻。"""
+    from bt_drive import configure_target, checked
+
+    names = ("block-issue",) if exp.t["case"] == "issue-recovery" else ("skip-outbox", "lose-outbox-ack", "block-issue")
+    samples = []
+    for i, action in enumerate(names):
+        r = row(exp, i)
+        original = await prepare_order(exp.d, r, exp.session, False)
+        oid = int(original["id"])
+        await configure_target(exp.d, action, [r["requestId"]])
+        pay = await exp.pay(r, oid)
+        check(pay["status"] == 200 and pay["body"].get("paymentId"), pay)
+        statement = f"""SELECT JSON_OBJECT('eventId',x.event_id,'publishedAt',x.published_at,
+          'nextAt',x.next_publish_at,'paidAt',x.paid_at,'status',o.status,'ticketId',o.ticket_id)
+          FROM ticket_payment_outbox x JOIN ticket_order o ON o.id=x.order_id WHERE o.id={oid}"""
+        proof = None
+        deadline = time.monotonic() + (10 if action == "block-issue" else 4)
+        while time.monotonic() < deadline:
+            raw = await exp.stores.sql(statement)
+            seen = json.loads(raw) if raw else {}
+            if seen.get("eventId") and ((action == "block-issue") == (seen["publishedAt"] is not None)):
+                proof = dict(seen, observedNs=time.time_ns())
+                break
+            await asyncio.sleep(0.05)
+        check(proof, ("未在自然恢复前取到原单和 Outbox", action, oid))
+        if action != "lose-outbox-ack":
+            check(proof["ticketId"] is None and proof["status"] == "PAID_PENDING_ISSUE", proof)
+        ticket = await state(exp, r, "ISSUED", seconds=60)
+        if action != "block-issue":
+            await natural_retry(exp.out.parent, "PAYMENT_CONFIRMED", proof["eventId"])
+        final = json.loads(await exp.stores.sql(statement))
+        deadline = time.monotonic() + 5
+        while final["publishedAt"] is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+            final = json.loads(await exp.stores.sql(statement))
+        check(final["publishedAt"] is not None and final["nextAt"] is None, final)
+        if action == "skip-outbox":
+            await checked(exp.d, "POST", "/internal/eval/replay",
+                          {"kind": "PAYMENT_CONFIRMED", "businessId": proof["eventId"]})
+        samples.append(dict(action=action, requestId=r["requestId"], paymentId=pay["body"]["paymentId"],
+                            orderId=oid, ticketId=ticket["ticketId"], proof=proof, final=final))
+    return samples
+
+
 def fixture_wire(raw, paid, close, hold, callback=(), lookup=()):
     tmp = raw / "fixture-wire.tmp"
     tmp.write_text(
@@ -464,6 +509,8 @@ async def run_case(exp, raw):
             samples = await read_calibration(exp)
         elif case == "last-return":
             samples = await last_return(exp)
+        elif case in ("issue-recovery", "outbox-recovery") and exp.t.get("paymentContract") == "outbox-v1":
+            samples = await event_recovery(exp)
         elif case in ("notice-recovery", "issue-recovery"):
             samples = await message_recovery(exp, case)
         elif case in ("mock-outage", "payment-recovery"):

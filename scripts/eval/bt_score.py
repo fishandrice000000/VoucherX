@@ -120,6 +120,10 @@ class Round:
                             or deployment.get("settings", {}).get("channel", {}).get("settings", {})
                             .get("bethere.mock.ledger-format") == bt_mock.FORMAT)
         self.mock_snapshot_ok = not self.mock_memory
+        import bt_consumer_resources as consumers
+        self.payment_outbox = (self.trial.get("paymentContract") == consumers.OUTBOX
+                               or platform_settings.get(consumers.PAYMENT_CONTRACT) == consumers.OUTBOX
+                               or runtime_data.get("requestedApp", {}).get(consumers.PAYMENT_CONTRACT) == consumers.OUTBOX)
         self.order_outcomes = (runtime_data.get("outcomeStore") == OUTCOME_STORE
                                or platform_settings.get(OUTCOME_SETTING) == OUTCOME_STORE)
         self.broker_handoff = (self.order_outcomes
@@ -160,7 +164,8 @@ class Round:
             elif name != "http_finished":
                 self.event[name].append(e)
                 self.event_by_request[str(e.get("requestId", e.get("businessId")))][name].append(e)
-        platform_schema = OUTCOME_PLATFORM if self.order_outcomes else PLATFORM
+        from bethere_ledger import OUTBOX_PLATFORM
+        platform_schema = OUTBOX_PLATFORM if self.payment_outbox else OUTCOME_PLATFORM if self.order_outcomes else PLATFORM
         self.platform = self.file("snapshot/platform.json", {k: [] for k in platform_schema})
         self.channel = self.file("snapshot/channel.json", {k: [] for k in CHANNEL})
         self.missing_tables = []
@@ -762,6 +767,9 @@ class Round:
             score_handoff(self, rows)
             if self.order_outcomes:
                 ledger["accepted"] = self.extra["mqAcceptance"]["confirmedOriginals"]
+        if self.payment_outbox:
+            from bt_score_outbox import audit
+            audit(self, rows)
         batch_metrics(self, rows)
         if (
             self.batch == "bt-009"

@@ -326,7 +326,10 @@ class IdentityEvidence:
         rid = self.row(0)["requestId"]
         row = self.rows.get(rid, {})
         self.unique_paid_ticket(rid)
-        self.replay("ISSUE_TICKET", row.get("orderId"), 2)
+        if getattr(self.s, "payment_outbox", False):
+            self.replay("PAYMENT_CONFIRMED", "payment-confirmed:" + row["paymentId"], 2)
+        else:
+            self.replay("ISSUE_TICKET", row.get("orderId"), 2)
         seen = self.call(rid, "final-ticket")
         self.require(
             "stable-ticket-after-replays",

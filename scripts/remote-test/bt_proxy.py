@@ -32,11 +32,14 @@ def mq_identity(frame):
     )
     if fields.get("b", fields.get("topic")) != "BeThere_TicketWork":
         return None
-    business = frame[4 + size :].decode()
-    if props.get("KEYS") != business or props.get("BT_DELIVERY") not in ("first", "retry"):
+    raw = frame[4 + size :].decode()
+    tag = props.get("TAGS")
+    business = json.loads(raw).get("eventId") if tag == "PAYMENT_CONFIRMED" else raw
+    if not business or props.get("KEYS") != business or props.get("BT_DELIVERY") not in ("first", "retry"):
         raise ValueError("实验消息缺少业务号或投递来源")
     return (
-        {"LOCK_ORDER": "mq-lock", "ISSUE_TICKET": "mq-issue", "PAYMENT_NOTICE": "mq-notice"}[props["TAGS"]],
+        {"LOCK_ORDER": "mq-lock", "ISSUE_TICKET": "mq-issue", "PAYMENT_NOTICE": "mq-notice",
+         "PAYMENT_CONFIRMED": "mq-payment-confirmed"}[tag],
         business,
         props["BT_DELIVERY"],
     )

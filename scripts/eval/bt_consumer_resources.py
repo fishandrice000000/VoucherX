@@ -3,6 +3,9 @@
 PLATFORM_CPU_MASKS = {4: "4-7", 8: "4-7,12-15"}
 PLATFORM_CPU_ROLES = ("platform", "mysql", "redis", "rocketmq-broker", "rocketmq-namesrv")
 TAGS = ("LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET")
+PAYMENT_CONTRACT = "bethere.payment.confirmation-contract"
+OUTBOX = "outbox-v1"
+EVENT_TAG = "PAYMENT_CONFIRMED"
 BASE = "bethere.background."
 ORDINARY = "spring.datasource.hikari."
 SPLIT = "bethere.database.ordinary."
@@ -52,14 +55,26 @@ def profile_settings(profile, foreground_maxima=None, notice_resources=None, iss
     return result
 
 
+def lane_tag(name, settings):
+    return EVENT_TAG if name == "issue-ticket" and settings.get(PAYMENT_CONTRACT) == OUTBOX else name.upper().replace("-", "_")
+
+
+def resource_lanes(settings):
+    return ("lock-order", "issue-ticket") if settings.get(PAYMENT_CONTRACT) == OUTBOX else (
+        "lock-order", "payment-notice", "issue-ticket"
+    )
+
+
 def subscriptions(settings):
     base = settings.get("bethere.purchase.delivery.consumer-group", "bethere-lock-consumer")
     if settings.get(BASE + "mode") == "isolated":
         return {
-            base + "-" + tag.lower().replace("_", "-"):
-                (tag, settings[BASE + tag.lower().replace("_", "-") + ".concurrency"]) for tag in TAGS
+            base + "-" + name: (lane_tag(name, settings), settings[BASE + name + ".concurrency"])
+            for name in resource_lanes(settings)
         }
-    return {base: ("*", settings.get(BASE + "concurrency", 18))}
+    tag = "LOCK_ORDER || " + EVENT_TAG if settings.get(PAYMENT_CONTRACT) == OUTBOX else "*"
+    return {base: (tag, settings.get(BASE + "concurrency", 18))}
+
 
 
 def groups(sample):
@@ -104,8 +119,7 @@ def pool_budgets(settings):
         for name in ("payment", "callback"):
             expected[name] = settings[SPLIT + name + ".maximum-pool-size"]
     if settings[BASE + "mode"] == "isolated":
-        for tag in TAGS:
-            name = tag.lower().replace("_", "-")
+        for name in resource_lanes(settings):
             expected[name] = settings[BASE + name + ".maximum-pool-size"]
     return expected
 

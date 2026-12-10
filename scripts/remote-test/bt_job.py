@@ -2,6 +2,7 @@
 """在持有源码锁的 WSL 作业中部署、运行、回收一场或整批票务实验。"""
 
 import argparse
+import base64
 import contextlib
 import gzip
 import hashlib
@@ -25,7 +26,7 @@ ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
-from bt_plan import BATCHES, COUNTS, MATRIX, trial_config
+from bt_plan import BATCHES, COUNTS, MATRIX, trial_config, outbox_trial
 from bt_observe import api
 import bt_consumer_resources as consumers
 import bt_mock
@@ -36,8 +37,6 @@ COMPOSE = HERE / "bt-compose.yaml"
 TOPIC = "BeThere_TicketWork"
 PAYMENT = {
     "bethere.payment.merge-prepare": True,
-    "bethere.payment.direct-confirm": True,
-    "bethere.payment.callback.fast-ack": True,
     "bethere.payment.executor.enabled": True,
     "bethere.payment.executor.concurrency": 128,
     "bethere.payment.executor.queue-capacity": 64,
@@ -130,7 +129,7 @@ def inspect_services(compose, platform_mask):
     return result
 
 
-def drain_queues(raw, platform, settings):
+def drain_queues(raw, platform, settings, compose):
     """等待异步回调退出并观察所有有效队列，包括快照时 SDK 尚未持久提交位点的尾部。"""
     deadline = time.monotonic() + 10
     while True:
@@ -139,7 +138,20 @@ def drain_queues(raw, platform, settings):
         if consumers.ready(sample, settings) and all(
             not list(consumers.pending(g)) for g in consumers.groups(sample).values()
         ):
-            return
+            gauges = {row["name"]: row["value"] for row in api("evalsample")
+                      if row["name"].startswith("bethere.payment.outbox.") and row["statistic"] == "VALUE"}
+            query = """SELECT
+              (SELECT COUNT(*) FROM ticket_payment_outbox WHERE published_at IS NULL),
+              (SELECT COUNT(*) FROM ticket_order WHERE status='PAID_PENDING_ISSUE'),
+              (SELECT COUNT(*) FROM ticket_payment_notice WHERE status IN ('VERIFY','PENDING','RECEIVED'))"""
+            counts = output(*compose, "exec", "-T", "mysql", "sh", "-ec",
+                            'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" -BN "$MYSQL_DATABASE"',
+                            input=query)
+            pending_events, pending_issues, pending_notices = map(int, counts.split())
+            write(raw / "payment-drain.json", dict(pendingEvents=pending_events, pendingIssues=pending_issues,
+                                                  pendingNotices=pending_notices, gauges=gauges))
+            if not (pending_events or pending_issues or pending_notices or any(gauges.values())):
+                return
         if platform.poll() is not None or time.monotonic() >= deadline:
             return
         time.sleep(0.25)
@@ -180,11 +192,13 @@ def archive_broker(raw, classes, *, synchronous=False):
                 _, q, offset, store, key, kind, origin, *flags = row
                 details = {}
                 if synchronous:
-                    signed, waiting = flags
+                    signed, waiting, *payload = flags
                     if signed not in ("application", "reference") or waiting not in ("true", "false", "missing"):
                         raise ValueError("Broker 原件出现未知的消息属性标记")
                     details = dict(signedApplication=signed == "application",
                                    waitStoreMsgOK={"true": True, "false": False, "missing": None}[waiting])
+                    if kind == consumers.EVENT_TAG:
+                        details["payload"] = json.loads(base64.b64decode(payload[0], validate=True), parse_float=str)
                 elif flags:
                     raise ValueError("Broker 原件出现未知的消息属性标记")
                 queues[int(q)]["read"] += 1
@@ -305,24 +319,25 @@ def check_platform_outcome_store(log):
 
 
 def current_trial(t):
-    """沿用冻结输入和试次安排，清理现行应用不再绑定的历史预算。"""
-    if t["fault"]["kind"] == "skip-lock" or t["case"] in ("last-device", "dual-accepted"):
-        raise ValueError("该历史试次须在原版本运行，其取证依赖独立申请记录或 MySQL 待锁补投")
-    return dict(t, app={key: value for key, value in t["app"].items()
-                        if not key.startswith("bethere.recovery.lock-order.")})
+    return outbox_trial(t)
 
 
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
-          notice_resources=None, issue_resources=None, lock_resources=None, platform_jar=JAR,
-          fixed_admission_rate=None, mock_pay_delay=(0, 0)):
-    settings = consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources, issue_resources,
+          issue_resources=None, lock_resources=None, platform_jar=JAR,
+          fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0)):
+    settings = consumers.profile_settings(consumer_profile, foreground_maxima, None, issue_resources,
                                          lock_resources=lock_resources)
-    requested_app = {**settings, **PAYMENT, **t["app"]}
+    settings = {k: v for k, v in settings.items() if not k.startswith(consumers.BASE + "payment-notice.")}
+    requested_app = {**settings, **PAYMENT, **t["app"], consumers.PAYMENT_CONTRACT: consumers.OUTBOX}
     if fixed_admission_rate is not None:
         requested_app["bethere.admission.fixed-rate"] = fixed_admission_rate
     platform_mysql_limit = 151
     if requested_app[consumers.SPLIT + "split"]:
         platform_mysql_limit = sum(consumers.pool_budgets(requested_app).values()) + 36
+    if platform_mysql_max is not None:
+        if platform_mysql_max < sum(consumers.pool_budgets(requested_app).values()):
+            raise ValueError("显式 MySQL 上限低于平台物理池预算")
+        platform_mysql_limit = platform_mysql_max
     platform_mask = consumers.PLATFORM_CPU_MASKS[platform_cpus]
     state.mkdir(mode=0o700, parents=True, exist_ok=False)
     project = "bteval" + secrets.token_hex(8)
@@ -534,7 +549,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     raise RuntimeError(f"Mock 实际配置与本场请求不符 {key}")
             if channel_settings.get("bootId") != initial["bootId"] or channel_settings.get("runId") != project:
                 raise RuntimeError("Mock 启动回执与控制面的身份不符")
-            for key in PAYMENT:
+            for key in (*PAYMENT, consumers.PAYMENT_CONTRACT):
                 if str(platform_settings["settings"].get(key)).lower() != str(requested_app[key]).lower():
                     raise RuntimeError(f"平台付款实际配置与本场请求不符 {key}")
             if mask(platform.pid) != platform_mask:
@@ -636,7 +651,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 errors.append(["driver", exit_code])
             phase("driverEnd")
             attempt("pacing", lambda: write(raw / "pacing.json", api("lockpacing")))
-            attempt("queues", lambda: drain_queues(raw, platform, requested_app))
+            attempt("queues", lambda: drain_queues(raw, platform, requested_app, compose))
 
             def callbacks_drained():
                 return bt_mock.request("status", env=env)["outstanding"] == 0
@@ -659,6 +674,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     project,
                     "--platform-pid",
                     platform.pid,
+                    "--payment-outbox",
                     "--platform-log",
                     raw / "platform.log",
                     "--output",
@@ -719,8 +735,10 @@ def main():
                         help="split32 档的购票、付款恢复、通知收悉池上限，最小空闲沿用 6/12/4")
     parser.add_argument("--lock-order-resources", nargs=2, type=int, metavar=("THREADS", "CONNECTIONS"),
                         help="split32 档 MQ 锁票回调线程数与专池上限")
-    parser.add_argument("--payment-notice-resources", nargs=2, type=int, metavar=("THREADS", "CONNECTIONS"),
-                        help="split32 档 MQ 确认收款回调线程数与专池上限")
+    parser.add_argument("--purchase-load-percent", type=int, choices=(75,),
+                        help="试验专用，逐阶段取 VX 全量购票的 75%")
+    parser.add_argument("--platform-mysql-max-connections", type=int,
+                        help="专项显式固定平台 MySQL 的连接上限")
     parser.add_argument("--issue-ticket-resources", nargs=2, type=int, metavar=("THREADS", "CONNECTIONS"),
                         help="split32 档 MQ 出票回调线程数与专池上限")
     parser.add_argument("--mock-pay-delay", nargs=2, type=int, default=(0, 0), metavar=("MIN_MS", "MAX_MS"),
@@ -729,10 +747,10 @@ def main():
     parser.add_argument("--build-timestamp", type=int, help="使用基准制品的 Unix 构建时间戳以复现 JAR 哈希")
     args = parser.parse_args()
     if any(v is not None for v in (args.foreground_pool_max, args.lock_order_resources,
-                                   args.payment_notice_resources, args.issue_ticket_resources)):
+                                   args.issue_ticket_resources)):
         try:
             consumers.profile_settings(args.consumer_profile or "shared18", args.foreground_pool_max,
-                                       args.payment_notice_resources, args.issue_ticket_resources,
+                                       None, args.issue_ticket_resources,
                                        lock_resources=args.lock_order_resources)
         except ValueError as error:
             parser.error(str(error))
@@ -740,12 +758,14 @@ def main():
         parser.error("Mock 付款延时范围必须为非负且递增的 32 位整数")
     if args.fixed_admission_rate is not None and not 1 <= args.fixed_admission_rate <= 2**31 - 1:
         parser.error("固定入口速率必须是正的 32 位整数")
-    if (args.consumer_profile or args.platform_cpus != 4 or args.fixed_admission_rate is not None) and (
+    if (args.consumer_profile or args.platform_cpus != 4 or args.fixed_admission_rate is not None
+            or args.platform_mysql_max_connections is not None or args.purchase_load_percent is not None) and (
             args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
         parser.error("专项消费、CPU 和固定入口速率配置用于 bt-002 正式第 1 场")
     try:
         trials = range(1, COUNTS[BATCHES.index(args.batch)] + 1) if args.trial == "all" else [int(args.trial)]
-        series = [current_trial(trial_config(args.batch, n, args.kind, args.case)) for n in trials]
+        series = [current_trial(trial_config(args.batch, n, args.kind, args.case,
+                                             three_quarter_purchase=args.purchase_load_percent == 75)) for n in trials]
     except ValueError as error:
         parser.error(str(error))
     out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
@@ -764,8 +784,6 @@ def main():
             selection["foregroundPoolMax"] = args.foreground_pool_max
         if args.lock_order_resources is not None:
             selection["lockOrderResources"] = args.lock_order_resources
-        if args.payment_notice_resources is not None:
-            selection["paymentNoticeResources"] = args.payment_notice_resources
         if args.issue_ticket_resources is not None:
             selection["issueTicketResources"] = args.issue_ticket_resources
         write(out / "consumer-profile.json", selection)
@@ -783,10 +801,10 @@ def main():
             try:
                 trial(raw, work / key, os.environ, t, classes, args.consumer_profile or "shared18",
                       platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
-                      lock_resources=args.lock_order_resources, notice_resources=args.payment_notice_resources,
+                      lock_resources=args.lock_order_resources,
                       issue_resources=args.issue_ticket_resources,
                       platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
-                      mock_pay_delay=args.mock_pay_delay)
+                      platform_mysql_max=args.platform_mysql_max_connections, mock_pay_delay=args.mock_pay_delay)
                 code = 0
             except Exception as exc:
                 import traceback

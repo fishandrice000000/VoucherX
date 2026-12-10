@@ -135,11 +135,14 @@ def exercise(tokens, platform_pid):
         ids = [r for r in snapshot["callbacks"] if r["payment_id"] == payment["paymentId"]]
         acknowledged = any(r["acknowledged"] and r["acknowledged_at"] for r in ids)
         notice = sql(f"SELECT status FROM ticket_payment_notice WHERE payment_id='{payment['paymentId']}'")
-        if acknowledged and (notice == "DONE" or (not notice and source == "DIRECT")):
+        published = sql(f"""SELECT COUNT(*) FROM ticket_payment_outbox
+            WHERE payment_id='{payment['paymentId']}' AND event_type='PAYMENT_CONFIRMED'
+            AND published_at IS NOT NULL AND next_publish_at IS NULL""")
+        if acknowledged and published == "1" and (notice == "DONE" or (not notice and source in ("DIRECT", "RECONCILE"))):
             break
         time.sleep(.25)
     else:
-        raise AssertionError((source, acknowledged, notice))
+        raise AssertionError((source, acknowledged, notice, published))
     independent = channel_payments[payment["paymentId"]]
     assert independent["order_id"] == int(order["id"]), independent
     channel = f"{independent['transaction_id']}\t{independent['received_cents']}"
@@ -155,7 +158,7 @@ def exercise(tokens, platform_pid):
                     "--fixture", str(FIXTURE), "--output", str(client)], cwd=ROOT, env=env, check=True)
     subprocess.run(["python3", "-B", "scripts/eval/bethere_ledger.py", "snapshot", "--compose-env", str(STATE / ".env"),
                     "--project", PROJECT, "--platform-pid", str(platform_pid), "--platform-log", str(RESULT / "platform.log"),
-                    "--fault-since", now.isoformat(), "--output", str(ledger)], cwd=ROOT, check=True)
+                    "--fault-since", now.isoformat(), "--payment-outbox", "--output", str(ledger)], cwd=ROOT, check=True)
     verify = ["python3", "-B", "scripts/eval/bethere_ledger.py", "verify", str(ledger), "--client", str(client)]
     with (ledger / "verification.json").open("x") as report:
         subprocess.run(verify, cwd=ROOT, stdout=report, check=True)

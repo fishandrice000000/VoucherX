@@ -17,6 +17,21 @@ def send_frame(kind, origin):
     return struct.pack(">I", len(h)) + h + b"R1"
 
 
+class PaymentEventWireTest(unittest.TestCase):
+    def test_payment_event_body_uses_original_event_key(self):
+        import struct
+        from bt_proxy import mq_identity
+
+        key = "payment-confirmed:40f84049-7e79-4577-9547-87dfb237f121"
+        props = "\x02".join(("KEYS\x01" + key, "TAGS\x01PAYMENT_CONFIRMED", "BT_DELIVERY\x01retry"))
+        header = json.dumps({"code": 310, "extFields": {"b": "BeThere_TicketWork", "i": props}}).encode()
+        frame_header = struct.pack(">I", len(header)) + header
+        body = json.dumps({"eventId": key, "eventVersion": 1}).encode()
+        self.assertEqual(("mq-payment-confirmed", key, "retry"), mq_identity(frame_header + body))
+        with self.assertRaises(ValueError):
+            mq_identity(frame_header + b'{"eventId":"different"}')
+
+
 class ProxyTest(unittest.IsolatedAsyncioTestCase):
     async def test_redis_multibulk_and_resp3_handshake(self):
         r = asyncio.StreamReader()

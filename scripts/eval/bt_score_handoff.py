@@ -49,7 +49,8 @@ def score_handoff(s, stages):
     stored_messages = [message for messages in broker.values() for message in messages]
     missing_wait = [m for m in stored_messages if type(m.get("waitStoreMsgOK")) is not bool]
     wrong_wait = [m for m in stored_messages if type(m.get("waitStoreMsgOK")) is bool and (
-        m["waitStoreMsgOK"] != m.get("signedApplication", False)
+        m["waitStoreMsgOK"] != (m.get("signedApplication", False)
+                                  or (getattr(s, "payment_outbox", False) and m["kind"] == "PAYMENT_CONFIRMED"))
         or (orders_as_outcomes and m.get("signedApplication") and m["kind"] != "LOCK_ORDER"))]
     if missing_wait:
         s.problem("mq-missing-wait-store-evidence", *(f"{m['queue']}/{m['offset']}" for m in missing_wait))

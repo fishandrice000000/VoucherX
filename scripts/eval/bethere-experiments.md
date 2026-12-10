@@ -63,7 +63,7 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind formal --trial all')
 
 # 单独的定向夹具与补跑
-JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-006 --kind directed --case notice-recovery --trial 1')
+JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-006 --kind directed --case outbox-recovery --trial 1')
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind rerun --trial 3')
 ```
 
@@ -71,19 +71,23 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 
 ### Broker 同步刷盘受理专项
 
-使用现行同步 Broker 受理和订单终态裁决制品，沿用[第 32 场 C1](../../eval/bt-002-admission-rate/bt-002-32.md)的外部资源配置。健康固定侧只选 `bt-002` 正式第 1 场。种子 131701 的冻结购票时间表按步长 2 取样，正式段计划购票 19,511 笔、验票 1,800 次。
+[第 32 场 C1](../../eval/bt-002-admission-rate/bt-002-32.md)使用试验同步 Broker 受理和独立登记表，其后采用订单终态裁决。早期制品的三组订阅、消息属性、锁票恢复与平台字段以各自归档命令为准。
+
+作业为本场生成独立 Broker 同步刷盘配置，回读实际值写入 `broker-config.json` 和 `runtime.json`。平台签名密钥存于本场私有状态和进程环境。`broker.jsonl` 记录锁票申请签名属性存在及 Broker 留存的 `WAIT` 值。驱动按原号带回受理凭证，HTTP 原件记录凭证收发标记。`metrics.mqAcceptance` 统计 Broker 确认、未发送、结果未知和成功或失败裁决。消费者可能先于生产端收到确认完成裁决，确认至裁决提交的时间差允许为负。逐号核对主库裁决、Broker 签名原件和客户回执，LOCK_FAILED 与 REQUEST_CLOSED 单独保留。
+
+### 统一收款与支付事件专项
+
+在 WSL 运行单场 bt-002 健康固定侧正式第 1 场。购票输入以种子 131701 的原 VX 冻结时间表为准，预热、正式、低谷各自每 4 笔取前 3 笔，保留各笔原时间、账号和原号，验票仍按原计划。平台前台池 48／96／32，锁票和出票分别为 32 线程、32 连接，验票 4，合计 244。MySQL 上限 312。
 
 ```bash
-JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh \
-  --batch bt-002 --trial 1 --kind formal --platform-cpus 8 --consumer-profile split32 \
-  --foreground-pool-max 48 96 32 --lock-order-resources 32 32 \
-  --payment-notice-resources 32 32 --issue-ticket-resources 32 32 \
-  --fixed-admission-rate 120')
+scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal \
+  --platform-cpus 8 --consumer-profile split32 --foreground-pool-max 48 96 32 \
+  --lock-order-resources 32 32 --issue-ticket-resources 32 32 \
+  --purchase-load-percent 75 --fixed-admission-rate 150 \
+  --platform-mysql-max-connections 312 --mock-pay-delay 100 120
 ```
 
-作业为本场生成独立 Broker 同步刷盘配置。从 Broker 管理命令回读生效值，写入 `broker-config.json` 和 `runtime.json`。启动器核对应用回读 `bethere.purchase.handoff=broker` 和 `bethere.purchase.outcome-store=ticket_order` 后再发压。平台签名密钥只保存在本场私有状态和平台进程环境中。`broker.jsonl` 记录签名申请属性是否存在及 Broker 留存的 `WAIT` 值。评分检查完整购票申请等待刷盘、纯原号消息异步发送。驱动按账号和原号带回响应凭证，HTTP 原件记载是否收到和带回凭证。
-
-`metrics.mqAcceptance` 统计 Broker 确认、未发送、结果未知和成功或失败裁决。`originals.mqAcceptedNs` 为平台确认受理时刻，`lockCommitNs` 和 `failureCommitNs` 取裁决提交探针，`dbDecidedNs` 取订单表的 `lock_decided_at`。消费者可能先于生产端收到确认完成裁决，因此确认至裁决提交的时间差允许为负。逐号核对主库裁决、Broker 签名原件和客户回执，`LOCK_FAILED` 与 `REQUEST_CLOSED` 单独保留。结果未知的客户端继续按原号 GET，仍未裁决的原号和异常恢复台账状态保留在报告。第 32 场及更早原件沿用原有登记统计。
+评分从实际文件交叉核实 `PAYMENT_CONFIRMED` 是否使用稳定 ID、版本化资金事实与同步刷盘属性，逐笔关联原支付、发件箱、Broker、消费或直接恢复、票或退款。发布状态按 Broker 确认后合批写回，`payment-drain.json` 记录最终发布、待出票、异步发送和状态写回积压。定向 `outbox-recovery` 分别注入首次漏投、Broker 确认未写回和已发布事件的出票消费受阻。
 
 ## 环境、故障与原件
 
@@ -94,11 +98,11 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 | trial.json、runtime.json、deployment-phases.json | 运行类型、矩阵配置、制品摘要、CPU 拓扑及掩码、从部署结束计的静置时间 |
 | client/plan.jsonl、actions.jsonl、http.jsonl、run.json、drain.json | 独立到达与派生动作、服务端响应头、超时、排队、未获知结果、预置/预热/发流/排空边界 |
 | client/witness.jsonl、client/case.json 和相应定向名册 | 独立连接所见 Redis/主库事实、定向回执与异常原号 |
-| platform.log、services.log、proxy.jsonl、wire-window.json | 每个 HTTP 动作的服务器收件、事务完成、本地拒绝、三类首投及补投、代理实际起止和逐号线端命中 |
+| platform.log、services.log、proxy.jsonl、wire-window.json | 每个 HTTP 动作的服务器收件、事务完成、本地拒绝、锁票和支付事件首投与重试、代理实际起止和逐号线端命中 |
 | app-samples.jsonl、host.jsonl、clock.jsonl、queue-progress.jsonl、bucket-waits.jsonl | 250 ms 应用/时钟，1 s 资源、分组队列和渠道池计量，250 ms 平台 InnoDB 行锁等待（旧原件只含每秒库存桶样本） |
 | broker.tsv、broker.jsonl、broker-queues.json | 逐队列从零读到冻结末位点，保存业务键、标签、首投/补投和 Broker 存入时间 |
 | broker-config.json | 单 Broker 回读的实际刷盘类型 |
-| snapshot/、final-queues.json、otel/ | 两个独立库的只读一致性快照（含订单裁决与异常恢复状态）、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
+| snapshot/、final-queues.json、payment-drain.json、otel/ | 两个独立库的只读一致性快照（含订单裁决与异常恢复状态）、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
 | execution-errors.json、driver.exit、exit.status、sha256.json | 设施异常、真实退出状态和回收文件摘要 |
 
 代理逐帧检查 RocketMQ 标签和来源，付款和回调查原支付号，Redis 新预占使用独立连接。bt-010 在故障窗断开应用通向整库的连接。故障窗和解除时刻由代理记录。bt-005 的丢回执点位于真实 Lua 扣额后。当场的数据库写入和清场作用于运行器新建的专属资源，凭据只存于 WSL 的私有 state 目录。bt-001 的双号跨桶夹具显式结清第一笔仍待锁的 Redis 占用，使同账号第二个号也取得真实 202，随后同步两个锁票事务检验 MySQL 账号唯一约束。

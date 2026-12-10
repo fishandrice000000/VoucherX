@@ -12,7 +12,7 @@ import resource
 import time
 from bt_drive_http import Client, log, until
 from bt_fixture import Stores, prepare_order, publish, payment_window, finish_payment_drain
-from bt_plan import arrivals, make_row, trial_config, write_json
+from bt_plan import arrivals, make_row, outbox_trial, trial_config, write_json
 
 NS = 10**9
 FOLLOW_SLOTS = 512
@@ -436,7 +436,11 @@ class Experiment:
 async def execute(args):
     raw = args.out
     t = json.loads((raw / "trial.json").read_text())
-    if t != trial_config(t["batch"], t["trial"], t["kind"], t["case"]):
+    expected = trial_config(t["batch"], t["trial"], t["kind"], t["case"],
+                            three_quarter_purchase=t["load"].get("purchaseSampling") == "three-of-four-by-phase")
+    if t.get("paymentContract") == "outbox-v1":
+        expected = outbox_trial(expected)
+    if t != expected:
         raise ValueError("场次配置与受支持矩阵不符")
     rows = list(arrivals(t))
     out = raw / "client"

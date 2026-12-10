@@ -47,21 +47,23 @@ class ConsumerProfileSelection(unittest.TestCase):
             out = runner / "results/example"
             out.mkdir(parents=True)
             args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "split32",
-                    "--platform-cpus", "8", "--lock-order-resources", "48", "48", "--fixed-admission-rate", "150"]
+                    "--platform-cpus", "8", "--lock-order-resources", "32", "32", "--fixed-admission-rate", "150",
+                    "--purchase-load-percent", "75", "--platform-mysql-max-connections", "312"]
             with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
                   patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
                   patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
                   patch("bt_job.signal.signal")):
                 self.assertEqual(0, bt_job.main())
-            frozen = trial_config("bt-002", 1, "formal", None)
+            frozen = bt_job.current_trial(trial_config("bt-002", 1, "formal", None, three_quarter_purchase=True))
             self.assertEqual([frozen], json.loads((out / "selection.json").read_text()))
             self.assertEqual(frozen, trial.call_args.args[3])
             self.assertEqual("split32", trial.call_args.args[-1])
-            self.assertEqual([48, 48], trial.call_args.kwargs["lock_resources"])
+            self.assertEqual([32, 32], trial.call_args.kwargs["lock_resources"])
             profile = json.loads((out / "consumer-profile.json").read_text())
-            self.assertEqual([48, 48], profile["lockOrderResources"])
+            self.assertEqual([32, 32], profile["lockOrderResources"])
             self.assertEqual(8, trial.call_args.kwargs["platform_cpus"])
             self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
+            self.assertEqual(312, trial.call_args.kwargs["platform_mysql_max"])
 
     def test_retired_registration_and_handoff_flags_are_rejected(self):
         import sys
@@ -80,7 +82,9 @@ class ConsumerProfileSelection(unittest.TestCase):
             current_trial(trial_config("bt-006", 2))
         with self.assertRaises(ValueError):
             current_trial(trial_config("bt-001", 1, "directed", "dual-accepted"))
-        self.assertEqual("notice-recovery", current_trial(trial_config("bt-006", 1, "directed", "notice-recovery"))["case"])
+        with self.assertRaises(ValueError):
+            current_trial(trial_config("bt-006", 1, "directed", "notice-recovery"))
+        self.assertEqual("outbox-recovery", current_trial(trial_config("bt-006", 1, "directed", "outbox-recovery"))["case"])
         old = trial_config("bt-005", 1)
         current = current_trial(old)
         self.assertIn("bethere.recovery.lock-order.scan-delay", old["app"])

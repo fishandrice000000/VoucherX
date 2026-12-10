@@ -34,6 +34,12 @@ OUTCOME_PLATFORM["orders"] = (order_table, order_columns
                               + " reservation_version arrived_at lock_decided_at failure_reason winning_request_id qualification")
 OUTCOME_PLATFORM["dead_letters"] = ("lock_dead_letter", "dlq queue_offset message_id request_id source_round claimed_round state due_at")
 
+OUTBOX_PLATFORM = OUTCOME_PLATFORM | {
+    "payment_outbox": ("ticket_payment_outbox", "event_id event_type event_version payment_id order_id attempt_id "
+                       "transaction_id received_cents paid_at created_at next_publish_at published_at "
+                       "publish_failures last_failure"),
+}
+
 
 def payable_orders(rows):
     return [row for row in rows if row["status"] not in NON_ORDER_STATES]
@@ -111,7 +117,8 @@ def capture(args):
         cmd.extend(["-f", str(args.compose_override)])
     clocks = {}
     migrations = {}
-    sources = [("platform", "mysql", OUTCOME_PLATFORM)]
+    schema = OUTBOX_PLATFORM if getattr(args, "payment_outbox", False) else OUTCOME_PLATFORM
+    sources = [("platform", "mysql", schema)]
     if args.channel_service:
         sources.append(("channel", args.channel_service, CHANNEL))
     for role, service, tables in sources:
@@ -577,6 +584,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cmd = cli.add_subparsers(dest="command", required=True)
     snap = cmd.add_parser("snapshot")
+    snap.add_argument("--payment-outbox", action="store_true")
     snap.add_argument("--compose-env", type=Path, required=True)
     snap.add_argument("--compose-override", type=Path, help="健康吞吐场的附加 Compose 文件")
     snap.add_argument("--compose-file", type=Path, default=Path("compose.yaml"))

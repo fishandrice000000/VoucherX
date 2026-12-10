@@ -477,6 +477,7 @@ class Round:
             k: distribution((delta_ms(x.get("returnedNs"), x.get("sentNs")) for x in xs), 150)
             for k, xs in entries.items()
         }
+        lock_limit = self.trial.get("score", {}).get("visibleLockP99Ms", 1000)
         waits = {
             name: distribution(
                 (
@@ -484,7 +485,7 @@ class Round:
                     for r in accepted.values()
                     if r["requestStatus"] in states
                 ),
-                1000,
+                lock_limit,
             )
             for name, states in (("success", ("SUCCEEDED",)), ("failure", ("FAILED", "CLOSED")))
         }
@@ -517,7 +518,7 @@ class Round:
                 self.threshold("entry-" + k, dist["p99"], 150)
             if self.batch != "bt-004":
                 for k, dist in waits.items():
-                    self.threshold("visible-lock-" + k, dist["p99"], 1000)
+                    self.threshold("visible-lock-" + k, dist["p99"], lock_limit)
                 if unknown:
                     self.problem("accepted-result-not-observed", *unknown, business=True)
             self.threshold("lock-drain-ms", drain, 10000)
@@ -592,6 +593,8 @@ class Round:
     def payment_fulfillment(self, stages):
         """按首次购票所属阶段统计付款起发至出票提交，保留付款或履约不完整的原号。"""
 
+        pay_limit = self.trial.get("score", {}).get("firstPaymentToIssueP99Ms")
+
         def duration(ids, start):
             samples = []
             if self.clock_ok:
@@ -602,7 +605,7 @@ class Round:
                             self.problem("negative-issue-duration", rid, start)
                     else:
                         samples.append(ms)
-            return distribution(samples)
+            return distribution(samples, pay_limit if start == "firstPaymentSentNs" else None)
 
         ticket_counts = Counter(ticket["order_id"] for ticket in self.platform["tickets"])
         commits = Counter(event["orderId"] for event in self.event["ticket_issued"])
@@ -641,6 +644,8 @@ class Round:
                 paidToIssueMs=duration(complete, "paidNs"),
             )
         self.extra["paymentFulfillment"] = phases
+        if pay_limit is not None:
+            self.threshold("first-payment-to-issue-ms", phases["formal"]["firstPaymentToIssueMs"]["p99"], pay_limit)
         if self.poll_after_payment:
             return
         drain = self.file("client/drain.json", {})

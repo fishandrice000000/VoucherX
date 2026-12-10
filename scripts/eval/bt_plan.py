@@ -28,6 +28,7 @@ NAMES = (
 BATCHES = [f"bt-{n:03}" for n in range(1, 11)]
 COUNTS = (2, 6, 6, 4, 2, 4, 4, 4, 4, 4)
 MATRIX = sum(COUNTS)
+PURCHASE_STRIDE = 2
 LEGACY_MATRIX = 80
 MATRIX_COUNTS = {MATRIX: COUNTS, LEGACY_MATRIX: (4, 12, 12, 8, 4, 8, 8, 8, 8, 8)}
 BUCKETS = [(1, 64, 128), (128, 64, 1), (64, 1, 128), (128, 1, 64)]
@@ -143,7 +144,7 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX):
             start, duration = 0, formal
         if kind == "smoke" and n not in (1, 5):
             fault_kind = "none"
-    return dict(
+    config = dict(
         batch=batch,
         name=NAMES[n - 1],
         trial=trial,
@@ -176,6 +177,13 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX):
         ),
         otelRatio=0.05 if n in (2, 3) else 0,
     )
+    if kind not in ("smoke", "directed") and n != 9:
+        load = config["load"]
+        load["purchaseStride"] = PURCHASE_STRIDE
+        load["purchasePerSecond"] = None if random else load["purchasePerSecond"] / PURCHASE_STRIDE
+        if n == 3 or (n == 2 and condition == "healthy"):
+            config["score"] = dict(visibleLockP99Ms=5000, firstPaymentToIssueP99Ms=10000)
+    return config
 
 
 def identifier(seed, account, kind):
@@ -216,6 +224,10 @@ def arrivals(t):
         if t["kind"] == "smoke":
             yield make_row(t, "purchase", 0, 0, "formal", target=n in (1, 5))
         return
+    # 历史 trial.json 未指定步长，必须按原始全量流复算。
+    stride = t["load"].get("purchaseStride", 1)
+    if stride not in (1, 2):
+        raise ValueError("购票抽样步长只能是 1 或 2")
     streams = collections.defaultdict(list)
     if t["random"]:
         plan = frozen(t["seed"])
@@ -232,7 +244,8 @@ def arrivals(t):
     else:
         streams["purchase"].extend(regular(45, 50, -90))
         streams["purchase"].extend(regular(45, 100, -45))
-        streams["purchase"].extend(regular(formal, t["load"]["purchasePerSecond"]))
+        source_rate = int(t["load"]["purchasePerSecond"] * stride)
+        streams["purchase"].extend(regular(formal, source_rate))
         if n == 10:
             for act in ("pending-get", "issued-get"):
                 streams[act].extend(regular(formal, 75))
@@ -248,10 +261,18 @@ def arrivals(t):
     import heapq
 
     def stream(action, offsets):
-        for i, offset in enumerate(offsets):
+        def is_target(index):
+            return (action == "purchase" and n in (1, 5, 6)
+                    and offsets[index] >= 0 and (index - 6750) % 35 == 17)
+
+        step = stride if action == "purchase" else 1
+        for i in range(0, len(offsets), step):
+            # 每两笔取一笔。故障名册优先，保留源序号、原始微秒和原账号。
+            if step == 2 and i + 1 < len(offsets) and is_target(i + 1):
+                i += 1
+            offset = offsets[i]
             phase = "warmup" if offset < 0 else "valley" if offset >= formal * 1000000 else "formal"
-            target = n in (1, 5, 6) and action == "purchase" and phase == "formal" and (i - 6750) % 35 == 17
-            yield make_row(t, action, i, offset, phase, target)
+            yield make_row(t, action, i, offset, phase, is_target(i))
 
     sequence = [stream(action, offsets) for action, offsets in streams.items()]
     if n == 9:
@@ -318,15 +339,16 @@ def validate(trials):
                 raise ValueError(("故障名册不是每秒五号", b))
             if b == "bt-009":
                 expected = {"payment": 6000, "recovery": 1500}
-            elif b == "bt-010":
-                expected = {"purchase": 180000, "gate": 3600, "pending-get": 4500, "issued-get": 4500}
             else:
-                purchase = (
-                    (39022, 37955, 39745, 38366)[t["seed"] - 131701]
-                    if t["random"]
-                    else load["purchasePerSecond"] * load["formalSeconds"]
-                )
+                if t["random"]:
+                    full = (39022, 37955, 39745, 38366)[t["seed"] - 131701]
+                    stride = load.get("purchaseStride", 1)
+                    purchase = (full + stride - 1) // stride
+                else:
+                    purchase = int(load["purchasePerSecond"] * load["formalSeconds"])
                 expected = {"purchase": purchase}
+                if b == "bt-010":
+                    expected.update({"pending-get": 4500, "issued-get": 4500})
                 if load["gatePerSecond"]:
                     expected["gate"] = load["gatePerSecond"] * load["formalSeconds"]
                 if b in ("bt-007", "bt-008"):

@@ -20,7 +20,7 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts/eval"))
-from bt_plan import BATCHES, DIRECTED, LEGACY_MATRIX, MATRIX, MATRIX_COUNTS, NAMES, trial_config
+from bt_plan import BATCHES, DIRECTED, LEGACY_MATRIX, MATRIX, MATRIX_COUNTS, NAMES, PURCHASE_STRIDE, trial_config
 from bt_archive import collect
 from bt_job import digest
 
@@ -272,6 +272,7 @@ def read_state(path):
     return dict(
         schema=1,
         matrixSize=MATRIX,
+        purchaseStride=PURCHASE_STRIDE,
         campaign=secrets.token_hex(6),
         created=now(),
         cursor=0,
@@ -419,6 +420,8 @@ def plan_document(steps):
 def require_current(state):
     if state.get("matrixSize", LEGACY_MATRIX) != MATRIX:
         raise ValueError("此检查点属于旧矩阵；先在暂停处执行 replan，或使用新的状态目录")
+    if state.get("purchaseStride", 1) != PURCHASE_STRIDE and state["attempts"]:
+        raise ValueError("检查点购票负载与当前计划不同，请使用新的状态目录")
 
 
 def replan(path):
@@ -452,7 +455,7 @@ def replan(path):
         raise ValueError("旧矩阵检查点备份已被占用")
     if not backup.exists():
         write(backup, old)
-    state = dict(old, matrixSize=MATRIX, cursor=cursor, attempts=attempts,
+    state = dict(old, matrixSize=MATRIX, purchaseStride=PURCHASE_STRIDE, cursor=cursor, attempts=attempts,
                  previousCheckpoint=backup.name, tokenNamespace=secrets.token_hex(6))
     write(path / "plan.json", plan_document(steps))
     write(path / "campaign.json", state)
@@ -498,6 +501,7 @@ def launch(args):
     with locked(path / "coordinator.lock"):
         s = read_state(path)
         require_current(s)
+        s["purchaseStride"] = PURCHASE_STRIDE
         checkpoint = lambda: write(path / "campaign.json", s)
         if "notBefore" not in s:
             s["notBefore"] = due.isoformat()

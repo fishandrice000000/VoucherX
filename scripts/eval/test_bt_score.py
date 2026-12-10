@@ -277,6 +277,34 @@ class RawFixture:
 
 
 class ScoreTest(unittest.TestCase):
+    def test_healthy_p99_limits_include_boundary_and_keep_legacy_scoring(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            f = RawFixture(p)
+            for extra in (0, MS):
+                score = Round(p)
+                score.trial = trial_config("bt-003", 1)
+                stages = score.stages()
+                row = stages[f.rid]
+                row.update(seenLockNs=row["sentNs"] + 5 * NS + extra,
+                           firstPaymentSentNs=7 * NS, issueCommitNs=17 * NS + extra)
+                score.event["ticket_issued"].append(dict(orderId=13, atNs=row["issueCommitNs"]))
+                score.performance(stages)
+                score.payment_fulfillment(stages)
+                for name, limit in (("visible-lock-success", 5000), ("first-payment-to-issue-ms", 10000)):
+                    self.assertEqual(score.thresholds[name],
+                                     dict(actual=limit + extra / MS, maximum=limit, **{"pass": extra == 0}))
+                self.assertEqual(int(extra > 0), score.extra["latencyMs"]["firstVisibleLock"]["success"]["over"])
+                payment = score.extra["paymentFulfillment"]["formal"]
+                self.assertEqual(int(extra > 0), payment["firstPaymentToIssueMs"]["over"])
+                self.assertIsNone(payment["paidToIssueMs"]["over"])
+                del score.trial["score"]
+                score.thresholds.clear()
+                score.performance(stages)
+                score.payment_fulfillment(stages)
+                self.assertEqual(1000, score.thresholds["visible-lock-success"]["maximum"])
+                self.assertNotIn("first-payment-to-issue-ms", score.thresholds)
+
     def test_successful_original_and_exact_quantile(self):
         self.assertEqual(distribution(range(1, 101), 98), dict(n=100, p50=50, p99=99, max=100, over=2))
         self.assertIsNone(distribution([])["p99"])

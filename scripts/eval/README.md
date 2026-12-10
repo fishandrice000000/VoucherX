@@ -186,6 +186,8 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 
 ## BeThere 十批性能复测
 
+[新购票负载与分母](bethere-experiments.md#选批与选场)按券版输入折半，保留背景验票、独立旧单和故障名册。健康 bt-002、bt-003 锁票可见和首次付款至出票的 P99 分别以 5 s、10 s 计分。旧原件沿用各自试次配置。
+
 [批次、执行与离线复算](bethere-experiments.md)列出 bt-001 至 bt-010 的 40 场正式矩阵、11 场预跑、10 场定向用例、定向夹具、部署静置、发生器、共享与隔离消费配置、发生器各路在途上限、健康场双向支付直连、采集文件和 CLI。入口分别为[计划展开](bt_plan.py)、[逐场驱动](bt_drive.py)、[评分](bt_score.py)和[配对汇总](bt_score_compare.py)。
 
 [离线统计](bt_statistics.py)从整套协调器的检查点或指定的本地原件生成 JSON 和 Markdown。bt-002、bt-003 按原单统计首次付款实发至出票提交的 P50/P99 和已收款未出票数。逐单回执、计时公式和分母见[付款实发至出票提交](bethere-experiments.md#付款实发至出票提交)。

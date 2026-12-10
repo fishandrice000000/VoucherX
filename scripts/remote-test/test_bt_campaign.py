@@ -94,6 +94,15 @@ class CampaignTest(unittest.TestCase):
         self.assertNotEqual(old["campaign"], c.read_state(self.state)["tokenNamespace"])
         self.assertEqual(2, c.launch(self.args))
 
+    def test_full_load_checkpoint_cannot_continue_as_half_load(self):
+        old = c.read_state(self.state)
+        del old["purchaseStride"]
+        old["attempts"].append(dict(self.step, index=0, status="archived"))
+        c.write(self.state / "campaign.json", old)
+        with self.assertRaisesRegex(ValueError, "购票负载"):
+            c.launch(self.args)
+        self.assertEqual(old, c.read_state(self.state))
+
     def test_time_ready_and_concurrent_invocation(self):
         rpc = self.mock("rpc")
         self.sleep.side_effect = Interrupted()

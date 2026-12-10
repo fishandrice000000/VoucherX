@@ -22,7 +22,7 @@ class MatrixTests(unittest.TestCase):
             if b == "bt-010":
                 self.assertEqual(
                     rounds[0]["formal"],
-                    {"purchase": 180000, "gate": 3600, "pending-get": 4500, "issued-get": 4500},
+                    {"purchase": 90000, "gate": 3600, "pending-get": 4500, "issued-get": 4500},
                 )
 
     def test_order_and_default_omission(self):
@@ -49,7 +49,7 @@ class MatrixTests(unittest.TestCase):
         for t in self.trials:
             self.assertEqual(t["otelRatio"], 0.05 if t["batch"] in ("bt-002", "bt-003") else 0)
 
-    def test_entire_random_arrivals_match_archived_microseconds(self):
+    def test_half_random_arrivals_keep_original_ids_offsets_and_all_gates(self):
         for group, seed in enumerate((131701, 131702)):
             t = trial_config("bt-003", 1 + 3 * group)
             f = frozen(seed)
@@ -59,7 +59,36 @@ class MatrixTests(unittest.TestCase):
             for stage in f["stages"]:
                 times.extend(start + x for x in f["claim_offsets_us"][stage["name"]])
                 start += stage["seconds"] * 1_000_000
-            self.assertEqual([r["offsetUs"] for r in rows], times)
+            old = trial_config("bt-003", 1 + 3 * group)
+            del old["load"]["purchaseStride"]
+            old["load"]["purchasePerSecond"] = 175
+            legacy = list(arrivals(old))
+            full = [r for r in legacy if r["action"] == "purchase"]
+            self.assertEqual([r["offsetUs"] for r in full], times)
+            self.assertEqual(rows, full[::2])
+            self.assertEqual([r for r in arrivals(t) if r["action"] == "gate"],
+                             [r for r in legacy if r["action"] == "gate"])
+            self.assertEqual(collections.Counter(r["phase"] for r in rows),
+                             {"warmup": 3375, "formal": (19511, 18978)[group], "valley": 3000})
+
+    def test_half_fixed_load_keeps_fault_roster(self):
+        t = trial_config("bt-001", 1)
+        self.assertEqual(87.5, t["load"]["purchasePerSecond"])
+        old = trial_config("bt-001", 1)
+        del old["load"]["purchaseStride"]
+        old["load"]["purchasePerSecond"] = 175
+        self.assertEqual([r for r in arrivals(t) if r["target"]], [r for r in arrivals(old) if r["target"]])
+        self.assertEqual(10500, sum(r["phase"] == "formal" and r["action"] == "purchase" for r in arrivals(t)))
+        self.assertEqual(500, trial_config("bt-004", 1)["load"]["purchasePerSecond"])
+        self.assertNotIn("purchaseStride", trial_config("bt-009", 1)["load"])
+
+    def test_healthy_threshold_scope(self):
+        limits = {"visibleLockP99Ms": 5000, "firstPaymentToIssueP99Ms": 10000}
+        for kind in ("formal", "rerun", "prerun"):
+            self.assertEqual(limits, trial_config("bt-002", 1, kind)["score"])
+            self.assertEqual(limits, trial_config("bt-003", 1, kind)["score"])
+        self.assertNotIn("score", trial_config("bt-002", 3))
+        self.assertNotIn("score", trial_config("bt-002", 1, "smoke"))
 
     def test_single_target_wire_smokes(self):
         for batch, fault in (("bt-001", "pause-lock"), ("bt-005", "lose-reservation"), ("bt-007", "none")):

@@ -25,7 +25,7 @@ def profile_settings(profile, foreground_maxima=None, notice_resources=None, iss
     }
     result[SPLIT + "split"] = profile == "split32"
     if profile == "split32":
-        limits = (24, 48, 16) if foreground_maxima is None else foreground_maxima
+        limits = (24, 96, 32) if foreground_maxima is None else foreground_maxima
         for prefix, minimum, maximum in zip((ORDINARY, SPLIT + "payment.", SPLIT + "callback."),
                                              (6, 12, 4), limits, strict=True):
             if maximum < minimum:

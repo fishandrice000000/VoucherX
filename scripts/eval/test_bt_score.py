@@ -79,13 +79,13 @@ class ConsumerResources(unittest.TestCase):
 
     def test_shared_and_isolated_connection_budgets(self):
         from bt_consumer_resources import profile_settings, pool_budgets
-        for profile, budget in (("shared18", 44), ("shared32", 60), ("isolated", 84), ("isolated32", 132), ("split32", 156)):
+        for profile, budget in (("shared18", 44), ("shared32", 60), ("isolated", 84), ("isolated32", 132), ("split32", 220)):
             self.assertEqual(budget, sum(pool_budgets(profile_settings(profile)).values()))
 
     def test_split_pool_samples_distinguish_full_and_waiting(self):
         from bt_consumer_resources import profile_settings, pool_budgets, pool_summary
         settings = profile_settings("split32")
-        self.assertEqual({"ordinary": 24, "payment": 48, "callback": 16, "checkin": 4,
+        self.assertEqual({"ordinary": 24, "payment": 96, "callback": 32, "checkin": 4,
                           "lock-order": 32, "payment-notice": 16, "issue-ticket": 16}, pool_budgets(settings))
         rows = [dict(active=a, pending=p, max=16, acquireCount=i, acquireNanos=i, timeouts=0)
                 for i, (a, p) in enumerate(((15, 0), (16, 0), (16, 3)))]
@@ -94,7 +94,8 @@ class ConsumerResources(unittest.TestCase):
 
     def test_foreground_override_only_changes_three_maxima(self):
         from bt_consumer_resources import profile_settings, pool_budgets
-        base = profile_settings("split32")
+        base = profile_settings("split32", (24, 48, 16))
+        self.assertEqual(sum(pool_budgets(base).values()), 156)
         raised = profile_settings("split32", (48, 96, 32))
         self.assertEqual({k: v for k, v in raised.items() if base[k] != v}, {
             "spring.datasource.hikari.maximum-pool-size": 48,

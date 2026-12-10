@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.concurrent.*;
 import com.bethere.messaging.BusinessMessages;
 import jakarta.annotation.PreDestroy;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -35,6 +36,8 @@ public class PaymentRecovery {
     private final ChannelClient channel;
     /** 查与关共享调用许可。 */
     private final PaymentLookupGate lookup;
+    /** 主动核实首次确认实收后，按来源计数。 */
+    private final MeterRegistry meters;
     /** 仅覆盖本地业务读写的短事务。 */
     private final TransactionTemplate tx;
     /** 关单每轮处理量。 */
@@ -54,6 +57,7 @@ public class PaymentRecovery {
      * @param lookup 主动查关单持久租约和实例预算
      * @param manager 普通池事务管理器
      * @param settings 支付参数
+     * @param meters 首次确认实收指标表
      * @param closeBatch 每轮处理到期订单数
      * @param noticeBatch 每轮补投通知数
      * @param noticeRetry 通知重新检查延时
@@ -62,6 +66,7 @@ public class PaymentRecovery {
      */
     public PaymentRecovery(JdbcClient db, PaymentLedger ledger, BusinessMessages messages, ChannelClient channel,
             PaymentLookupGate lookup, PlatformTransactionManager manager, PaymentSettings settings,
+            MeterRegistry meters,
             @Value("${bethere.order.close.batch-size}") int closeBatch,
             @Value("${bethere.recovery.payment-notice.batch-size}") int noticeBatch,
             @Value("${bethere.recovery.payment-notice.retry-interval}") Duration noticeRetry,
@@ -72,6 +77,7 @@ public class PaymentRecovery {
         this.messages = messages;
         this.channel = channel;
         this.lookup = lookup;
+        this.meters = meters;
         this.tx = new TransactionTemplate(manager);
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         if (closeBatch <= 0 || noticeBatch <= 0) {
@@ -192,6 +198,7 @@ public class PaymentRecovery {
                 return o.transactionId() == null && receipt.timelyPayment();
             }));
             if (paid) {
+                meters.counter("bethere.payment.confirmed", "source", "reconcile").increment();
                 if (experiment != null) {
                     experiment.event("payment_confirmed", "orderId", original.orderId(), "source", "reconcile");
                 }

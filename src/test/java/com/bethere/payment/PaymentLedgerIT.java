@@ -190,6 +190,44 @@ class PaymentLedgerIT {
         assertThat(balance(id)).isZero();
     }
 
+    /**
+     * 先到的错误通知进入核实后，真实同步回执可以出票，但仍要查原支付单把冲突结清。
+     * @throws IOException 配置或验证主动查单替身失败
+     */
+    @Test
+    void directConfirmationPreservesVerificationOfEarlierConflict() throws IOException {
+        long id = 110;
+        fixture(id);
+        var direct = directLedger();
+        var start = tx.execute(t -> direct.prepareAndMark(id, ACTOR, "a"));
+        String p = start.progress().paymentId();
+        var paid = receipt(id, p, "a", "PAID");
+        var wrong = new ChannelProtocol.Notice(UUID.randomUUID().toString(), receipt(id, p, "foreign", "PAID"));
+        tx.execute(t -> notices.receive(wrong));
+        assertThat((Long) tx.execute(t -> notices.consume(wrong.noticeId()))).isNull();
+        assertThat(noticeStatus(wrong.noticeId())).isEqualTo("VERIFY");
+        assertThat((Boolean) tx.execute(t -> direct.direct(id, "a", paid))).isTrue();
+        assertThat(direct.snapshot(id).nextVerifyAt()).isNotNull();
+        db.sql("UPDATE ticket_payment SET next_verify_at=-1 WHERE order_id=?").param(id).update();
+        when(channel.call(p, null)).thenReturn(paid);
+        var messages = mock(BusinessMessages.class);
+        var recovery = new PaymentRecovery(db, direct, messages, channel,
+                new PaymentLookupGate(db, new ReconcileBudget(settings.reconcile(), System::nanoTime), settings),
+                tx.getTransactionManager(), settings, new SimpleMeterRegistry(), 1, 64,
+                Duration.ofMinutes(5), Duration.ofSeconds(1), Duration.ofSeconds(1));
+        try {
+            recovery.reconcile();
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> "DONE".equals(noticeStatus(wrong.noticeId())));
+            assertThat(direct.snapshot(id).nextVerifyAt()).isNull();
+            assertThat(direct.snapshot(id).transactionId()).isEqualTo(paid.transactionId());
+            verify(channel).call(p, null);
+            verifyNoInteractions(messages);
+        } finally {
+            recovery.shutdown();
+        }
+    }
+
     /** 实收通知消费事务可回滚，重建后同通知、同交易推进一次，迟到失败保留原结果。 */
     @Test
     void commitsPaidAndHandledNoticeTogether() {
@@ -373,7 +411,7 @@ class PaymentLedgerIT {
         verify(messages).first(endpoint.kind(), n.noticeId());
         var recovery = new PaymentRecovery(db, ledger, messages, channel,
                 new PaymentLookupGate(db, new ReconcileBudget(settings.reconcile(), System::nanoTime), settings),
-                tx.getTransactionManager(), settings,
+                tx.getTransactionManager(), settings, new SimpleMeterRegistry(),
                 1, 64, Duration.ofMinutes(5), Duration.ofSeconds(1), Duration.ofSeconds(1));
         try {
             String due = "UPDATE ticket_payment_notice SET next_retry_at=0 WHERE notice_id=?";

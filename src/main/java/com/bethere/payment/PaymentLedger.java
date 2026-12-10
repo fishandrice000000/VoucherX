@@ -384,12 +384,15 @@ public class PaymentLedger {
                     || !("REPORTED_PAID".equals(known) || "SENT_UNKNOWN".equals(known))) {
                 return false;
             }
+            // 先到的冲突通知仍须查原单。只有整单核实会在同一事务中结清 VERIFY，直接回执不能抹去其查单起点。
             db.sql("""
-                    UPDATE ticket_payment SET transaction_id=?,paid_at=?,received_cents=?,confirmed_at=UNIX_TIMESTAMP(NOW(6)),next_verify_at=NULL
-                     ,confirmation_source=? WHERE order_id=?
+                    UPDATE ticket_payment SET transaction_id=?,paid_at=?,received_cents=?,confirmed_at=UNIX_TIMESTAMP(NOW(6)),
+                        confirmation_source=?, next_verify_at=CASE WHEN ? OR NOT EXISTS (
+                            SELECT 1 FROM ticket_payment_notice WHERE payment_id=? AND status='VERIFY'
+                        ) THEN NULL ELSE COALESCE(next_verify_at, UNIX_TIMESTAMP(NOW(6))) END
+                    WHERE order_id=?
                     """)
-                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), source,
-                            o.orderId())
+                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), source, whole, o.paymentId(), o.orderId())
                     .update();
             db.sql("UPDATE ticket_payment_attempt SET status='PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=? WHERE payment_id=? AND attempt_id=?")
                     .params(s.transactionId(), s.paidAt(), s.receivedCents(), o.paymentId(), s.attemptId()).update();

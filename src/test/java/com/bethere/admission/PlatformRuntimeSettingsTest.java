@@ -8,6 +8,7 @@ import javax.sql.DataSource;
 import com.bethere.order.OrderPaymentWindow;
 import com.bethere.order.lock.LockDeliveryProperties;
 import com.bethere.payment.PaymentSettings;
+import com.bethere.payment.PaymentOutboxSettings;
 import com.bethere.payment.PaymentExecutionSettings;
 import com.bethere.purchase.PurchaseProcessingProperties;
 import com.bethere.order.lock.DeadLetterSettings;
@@ -46,6 +47,8 @@ class PlatformRuntimeSettingsTest {
         when(app.getBean(com.bethere.messaging.ConsumerSettings.class))
                 .thenReturn(bind.bindOrCreate("bethere.background", com.bethere.messaging.ConsumerSettings.class));
         when(app.getEnvironment()).thenReturn(env);
+        when(app.getBean(PaymentOutboxSettings.class))
+                .thenReturn(bind.bindOrCreate("bethere.payment.outbox", PaymentOutboxSettings.class));
         when(app.getBean(PaymentExecutionSettings.class))
                 .thenReturn(bind.bindOrCreate("bethere.payment.executor", PaymentExecutionSettings.class));
         when(app.getBean(PurchaseAdmissionProperties.class))
@@ -87,10 +90,10 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.background.concurrency").asInt()).isEqualTo(3);
             assertThat(values.get("bethere.purchase.dead-letter.batch-size").asInt()).isEqualTo(17);
             assertThat(values.get("bethere.breaker.new-payment.cooldown").asString()).isEqualTo("PT7S");
-            assertThat(values.get("bethere.recovery.issue-ticket.first-check-delay").asString()).isEqualTo("PT5S");
+            assertThat(values.get("bethere.recovery.issue-ticket.first-check-delay").asString()).isEqualTo("PT30S");
             assertThat(values.get("bethere.payment.merge-prepare").asBoolean()).isTrue();
-            assertThat(values.get("bethere.payment.direct-confirm").asBoolean()).isTrue();
-            assertThat(values.get("bethere.payment.callback.fast-ack").asBoolean()).isTrue();
+            assertThat(values.get("bethere.payment.confirmation-contract").asString()).isEqualTo("outbox-v1");
+            assertThat(values.get("bethere.payment.outbox.ack-batch-size").asInt()).isEqualTo(32);
             assertThat(values.get("bethere.payment.executor.enabled").asBoolean()).isTrue();
             assertThat(values.get("bethere.payment.executor.concurrency").asInt()).isEqualTo(128);
             assertThat(values.get("bethere.payment.executor.queue-capacity").asInt()).isEqualTo(64);

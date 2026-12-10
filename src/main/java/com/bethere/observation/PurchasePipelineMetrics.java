@@ -32,7 +32,7 @@ public final class PurchasePipelineMetrics implements TicketMetrics {
      */
     public void recordMessage(String kind, String action, String result) {
         String label = switch (kind == null ? "" : kind) {
-            case "LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET" -> kind;
+            case "LOCK_ORDER", "PAYMENT_CONFIRMED" -> kind;
             default -> "UNKNOWN";
         };
         registry.counter("bethere.mq.business", "kind", label, "action", action, "result", result).increment();

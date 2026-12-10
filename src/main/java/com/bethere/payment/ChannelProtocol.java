@@ -87,7 +87,7 @@ public interface ChannelProtocol {
                     || !("PAID".equals(attemptResult) || "ALREADY_PAID".equals(attemptResult))
                     || transactionId == null || transactionId.isBlank() || transactionId.length() > 36
                     || amountCents <= 0
-                    || receivedCents == null || receivedCents != amountCents || paidAt == null || paidAt.signum() <= 0
+                    || receivedCents == null || receivedCents != amountCents || !validTime(paidAt)
                     || deadline == null || paidAt.compareTo(deadline) >= 0) {
                 return false;
             }
@@ -95,7 +95,7 @@ public interface ChannelProtocol {
                 return refundId == null && refundedAt == null && refundedCents == null;
             }
             return "REFUNDED".equals(status) && refundId != null && !refundId.isBlank() && refundId.length() <= 36
-                    && !transactionId.equals(refundId) && refundedAt != null && refundedAt.compareTo(paidAt) >= 0
+                    && !transactionId.equals(refundId) && validTime(refundedAt) && refundedAt.compareTo(paidAt) >= 0
                     && receivedCents.equals(refundedCents);
         }
 
@@ -107,6 +107,16 @@ public interface ChannelProtocol {
      * @param statement 该尝试提交时的渠道事实
      */
     record Notice(String noticeId, Statement statement) {
+    }
+
+    /**
+     * 判断渠道时刻是否可以无损写入平台精确时间列。
+     * @param time 渠道返回的 Unix 秒
+     * @return 正数且符合十进制定点范围时为真
+     */
+    private static boolean validTime(BigDecimal time) {
+        return time != null && time.signum() > 0 && time.stripTrailingZeros().scale() <= 9
+                && (long) time.precision() - time.scale() <= 17;
     }
 
     /** 校验支付尝试号的 UTF-8 长度，保持精确重放。

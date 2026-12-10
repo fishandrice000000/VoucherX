@@ -1,6 +1,5 @@
 package com.bethere.payment;
 
-import com.bethere.messaging.BusinessMessages;
 import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.util.Map;
@@ -26,8 +25,8 @@ public class PaymentHttp implements AuthenticatedAudience {
     private final ChannelClient channel;
     /** 只限制主动新付款的熔断器。 */
     private final CircuitBreaker breaker;
-    /** 收款事务提交后触发首次出票。 */
-    private final BusinessMessages messages;
+    /** 同步回执和回调共用的收款协调器。 */
+    private final PaymentConfirmation confirmation;
     /** 在本实例内限制新付款请求的并发和等待。 */
     private final PaymentExecutor executor;
     /** 启动时确定付款准备事务边界。 */
@@ -40,18 +39,19 @@ public class PaymentHttp implements AuthenticatedAudience {
      * @param channel 渠道 HTTP 客户端
      * @param breaker 新付款独立熔断器
      * @param meters 入口计数
-     * @param messages 首投与巡检共用的业务消息入口
+     * @param confirmation 在主库确认本次同步实收
      * @param settings 本实例付款开关
      * @param executor 执行用户付款的有界线程与等待预算
      */
     public PaymentHttp(PaymentLedger ledger, ChannelClient channel,
-            @Qualifier("newPaymentBreaker") CircuitBreaker breaker, MeterRegistry meters, BusinessMessages messages,
+            @Qualifier("newPaymentBreaker") CircuitBreaker breaker, MeterRegistry meters,
+            PaymentConfirmation confirmation,
             PaymentSettings settings, PaymentExecutor executor) {
         this.ledger = ledger;
         this.channel = channel;
         this.breaker = breaker;
         this.meters = meters;
-        this.messages = messages;
+        this.confirmation = confirmation;
         this.executor = executor;
         this.mergePrepare = settings.mergePrepare();
     }
@@ -125,13 +125,7 @@ public class PaymentHttp implements AuthenticatedAudience {
                 var result = channel.call(dispatch.progress().paymentId(), dispatch.binding(), "attempts", a);
                 permit.complete(true);
                 meters.counter("bethere.payment.calls", "outcome", "reply").increment();
-                if (ledger.direct(orderId, a, result)) {
-                    meters.counter("bethere.payment.confirmed", "source", "direct").increment();
-                    if (experiment != null) {
-                        experiment.event("payment_confirmed", "orderId", orderId, "source", "direct");
-                    }
-                    messages.first("ISSUE_TICKET", Long.toString(orderId));
-                }
+                confirmation.direct(dispatch.progress(), result);
             } catch (IOException ex) {
                 permit.complete(false);
                 meters.counter("bethere.payment.calls", "outcome", "unknown").increment();

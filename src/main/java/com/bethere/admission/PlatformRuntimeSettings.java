@@ -52,6 +52,7 @@ public class PlatformRuntimeSettings {
         var mq = app.getBean(LockDeliveryProperties.class);
         var processing = app.getBean(PurchaseProcessingProperties.class);
         out.put("bethere.purchase.handoff", "broker");
+        out.put("bethere.payment.confirmation-contract", "outbox-v1");
         out.put("bethere.purchase.outcome-store", "ticket_order");
         var recovery = app.getBean(com.bethere.order.lock.DeadLetterSettings.class);
         out.put("bethere.purchase.dead-letter.scan-delay", recovery.scanDelay());
@@ -139,7 +140,7 @@ public class PlatformRuntimeSettings {
         out.put("bethere.reservation.scan-delay",
                 bind.bind("bethere.purchase.inspection-scan-delay", Duration.class).get());
         out.put("bethere.reservation.batch-size", bind.bind("bethere.purchase.inspection-batch", Integer.class).get());
-        for (String group : new String[] { "order.close", "refund", "recovery.payment-notice",
+        for (String group : new String[] { "order.close", "refund",
                 "recovery.issue-ticket" }) {
             String prefix = "bethere." + group + ".";
             out.put(prefix + "batch-size", bind.bind(prefix + "batch-size", Integer.class).get());
@@ -160,8 +161,25 @@ public class PlatformRuntimeSettings {
         out.put(key + "response-timeout", executor.responseTimeout());
         out.put(key + "shutdown-timeout", executor.shutdownTimeout());
         out.put("bethere.payment.merge-prepare", payment.mergePrepare());
-        out.put("bethere.payment.direct-confirm", payment.directConfirm());
-        out.put("bethere.payment.callback.fast-ack", payment.callback().fastAck());
+        out.put("bethere.payment.confirmation-wait", payment.confirmationWait());
+        out.put("bethere.payment.callback.threads",
+                bind.bind("bethere.payment.callback.threads", Integer.class).orElse(32));
+        out.put("bethere.payment.callback.queue-capacity",
+                bind.bind("bethere.payment.callback.queue-capacity", Integer.class).orElse(256));
+        out.put("bethere.recovery.issue-ticket.deadline-lead",
+                bind.bind("bethere.recovery.issue-ticket.deadline-lead", Duration.class).get());
+        var box = app.getBean(com.bethere.payment.PaymentOutboxSettings.class);
+        key = "bethere.payment.outbox.";
+        out.put(key + "send-threads", box.sendThreads());
+        out.put(key + "send-queue-capacity", box.sendQueueCapacity());
+        out.put(key + "ack-writers", 1);
+        out.put(key + "ack-queue-capacity", box.ackQueueCapacity());
+        out.put(key + "ack-batch-size", box.ackBatchSize());
+        out.put(key + "ack-max-wait", box.ackMaxWait());
+        out.put(key + "first-check-delay", box.firstCheckDelay());
+        out.put(key + "scan-delay", box.scanDelay());
+        out.put(key + "batch-size", box.batchSize());
+        out.put(key + "retry-interval", box.retryInterval());
         out.put("bethere.payment.http.connect-timeout", payment.http().connectTimeout());
         out.put("bethere.payment.http.call-timeout", payment.http().callTimeout());
         key = "bethere.payment.reconcile.";

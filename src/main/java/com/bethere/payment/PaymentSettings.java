@@ -12,29 +12,22 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param http 单次调用预算
  * @param reconcile 主动查单和关单的共享额度
  * @param mergePrepare 是否在一次事务登记付款并标记可能已发出
- * @param directConfirm 是否用已核实的同步成功回执确认收款
- * @param callback 已收款通知的快速应答策略
+ * @param confirmationWait 同笔实收跟随者最多等待首次提交的时间
  */
 @ConfigurationProperties("bethere.payment")
 public record PaymentSettings(URI channelBaseUrl, @DefaultValue Http http, @DefaultValue Reconcile reconcile,
-        @DefaultValue("true") boolean mergePrepare, @DefaultValue("true") boolean directConfirm,
-        @DefaultValue Callback callback) {
-    /**
-     * 渠道主动通知的收悉方式。
-     * @param fastAck 已确认且资金事实完全吻合时跳过通知写入和消息首投
-     */
-    public record Callback(@DefaultValue("true") boolean fastAck) {
-    }
-
+        @DefaultValue("true") boolean mergePrepare, @DefaultValue("250ms") Duration confirmationWait) {
     /** 验证部署提供的渠道地址。
      * @param channelBaseUrl 渠道根地址
      * @param http 调用预算
      * @param reconcile 查关单预算
      * @param mergePrepare 发送前事务合并开关
-     * @param directConfirm 同步实收确认开关
-     * @param callback 渠道回调快速应答策略
+     * @param confirmationWait 跟随者等待上限
      */
     public PaymentSettings {
+        if (!confirmationWait.isPositive()) {
+            throw new IllegalArgumentException("bethere.payment.confirmation-wait 必须为正");
+        }
         if (channelBaseUrl != null && (channelBaseUrl.getHost() == null
                 || !List.of("http", "https").contains(channelBaseUrl.getScheme()))) {
             throw new IllegalArgumentException("bethere.payment.channel-base-url 必须为 HTTP 绝对地址");

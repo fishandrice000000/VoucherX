@@ -10,8 +10,9 @@ public interface BusinessHandler {
 
     /**
      * 核实或提交业务裁决。
-     * @param id 消息携带的原业务号
+     * @param id Broker 消息键
+     * @param body 持久事件的原始正文
      * @return 已确认业务结果时为真，仍需恢复时为假
      */
-    boolean handle(String id);
+    boolean handle(String id, String body);
 }

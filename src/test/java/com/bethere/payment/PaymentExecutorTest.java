@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.*;
 import com.bethere.admission.CircuitBreaker;
-import com.bethere.messaging.BusinessMessages;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -98,7 +97,7 @@ class PaymentExecutorTest {
         var ledger = mock(PaymentLedger.class);
         var channel = mock(ChannelClient.class);
         var breaker = mock(CircuitBreaker.class);
-        var http = new PaymentHttp(ledger, channel, breaker, meters, mock(BusinessMessages.class),
+        var http = new PaymentHttp(ledger, channel, breaker, meters, mock(PaymentConfirmation.class),
                 mock(PaymentSettings.class), executor);
         var running = occupy();
         var queued = http.pay(1, 2, new PaymentHttp.Attempt("waiting"));
@@ -130,7 +129,7 @@ class PaymentExecutorTest {
         assertThat(sent.orTimeout(2, TimeUnit.SECONDS).join()).isFalse();
     }
 
-    /** 渠道已收到请求后 HTTP 超时仍需确认收款、提交后交接出票，旧的超时响应不能被覆盖。
+    /** 渠道已收到请求后 HTTP 超时仍须交给统一账本裁决，旧的超时响应不能被覆盖。
      * @throws Exception 渠道替身配置失败
      */
     @Test
@@ -142,7 +141,7 @@ class PaymentExecutorTest {
         var channel = mock(ChannelClient.class);
         var breaker = mock(CircuitBreaker.class);
         var permit = mock(CircuitBreaker.Permit.class);
-        var messages = mock(BusinessMessages.class);
+        var messages = mock(PaymentConfirmation.class);
         var progress = new PaymentLedger.Progress(2, "p", "a", "SENT_UNKNOWN", "PAYMENT_VERIFYING", null);
         var binding = new ChannelProtocol.Binding(2, 18000, BigDecimal.TEN);
         var paid = new ChannelProtocol.Statement("p", 2, 18000, BigDecimal.TEN, "PAID", "a", "PAID", "t",
@@ -155,18 +154,16 @@ class PaymentExecutorTest {
             release.join();
             return paid;
         });
-        when(ledger.direct(2, "a", paid)).thenReturn(true);
         var http = new PaymentHttp(ledger, channel, breaker, meters, messages, settings, executor);
         var result = http.pay(1, 2, new PaymentHttp.Attempt("a"));
         started.orTimeout(2, TimeUnit.SECONDS).join();
         assertThat(status(result)).isEqualTo(504);
         release.complete(null);
-        verify(messages, timeout(2000)).first("ISSUE_TICKET", "2");
+        verify(messages, timeout(2000)).direct(progress, paid);
         var ordered = inOrder(ledger, channel, messages);
         ordered.verify(ledger).prepareAndMark(2, 1, "a");
         ordered.verify(channel).call("p", binding, "attempts", "a");
-        ordered.verify(ledger).direct(2, "a", paid);
-        ordered.verify(messages).first("ISSUE_TICKET", "2");
+        ordered.verify(messages).direct(progress, paid);
         verify(permit).complete(true);
         assertThat(status(result)).isEqualTo(504);
     }

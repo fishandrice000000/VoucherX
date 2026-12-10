@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import com.bethere.payment.PaymentConfirmed;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -84,7 +85,8 @@ public final class ExperimentProbe {
      * @param ids 目标购票原号清单
      */
     public void register(String action, List<UUID> ids) {
-        if (!Set.of("pause-lock", "lose-reservation", "skip-lock", "skip-notice", "skip-issue").contains(action)
+        if (!Set.of("pause-lock", "lose-reservation", "skip-lock", "skip-outbox", "lose-outbox-ack", "block-issue")
+                .contains(action)
                 || ids == null || ids.isEmpty() || ids.size() > 10000) {
             throw new IllegalArgumentException("无效的试次目标名单");
         }
@@ -116,28 +118,69 @@ public final class ExperimentProbe {
     public boolean skipFirst(String kind, String id) {
         String action = switch (kind) {
             case "LOCK_ORDER" -> "skip-lock";
-            case "PAYMENT_NOTICE" -> "skip-notice";
-            case "ISSUE_TICKET" -> "skip-issue";
+            case PaymentConfirmed.TAG -> "skip-outbox";
             default -> "";
         };
         if (!targets.containsKey(action)) {
             return false;
         }
-        String source = switch (kind) {
-            case "PAYMENT_NOTICE" -> db.sql("""
-                    SELECT BIN_TO_UUID(o.purchase_request_id) FROM ticket_payment_notice n
-                    JOIN ticket_payment p ON p.payment_id=n.payment_id JOIN ticket_order o ON o.id=p.order_id
-                    WHERE n.notice_id=?
-                    """).param(id).query(String.class).optional().orElse("");
-            case "ISSUE_TICKET" -> db.sql("SELECT BIN_TO_UUID(purchase_request_id) FROM ticket_order WHERE id=?")
-                    .param(id).query(String.class).optional().orElse("");
-            default -> id;
-        };
+        String source = PaymentConfirmed.TAG.equals(kind) ? db
+                .sql("""
+                        SELECT BIN_TO_UUID(o.purchase_request_id) FROM ticket_payment_outbox x JOIN ticket_order o ON o.id=x.order_id
+                        WHERE x.event_id=?
+                        """)
+                .param(id).query(String.class).optional().orElse("") : id;
         if (targets(action, source) && skipped.add(kind + ":" + id)) {
             event("first_skipped", "kind", kind, "businessId", id, "requestId", source);
             return true;
         }
         return false;
+    }
+
+    /**
+     * 模拟 Broker 已存储但发布状态未落库，以验证重新发送沿用同一消息键。
+     * @param orderId 原票务订单
+     * @param eventId 支付事件标识
+     * @return 本次首次发送的确认是否应丢弃
+     */
+    public boolean dropOutboxAck(long orderId, String eventId) {
+        return eventTarget("lose-outbox-ack", orderId, eventId);
+    }
+
+    /**
+     * 仅拦截 MQ 出票入口，让付款成功且消息已发布的订单改由独立履约巡检恢复。
+     * @param orderId 原票务订单
+     * @param eventId 支付事件标识
+     * @return 是否要求 Broker 对本次消费重试
+     */
+    public boolean blockIssue(long orderId, String eventId) {
+        return eventTarget("block-issue", orderId, eventId);
+    }
+
+    /**
+     * 将原购票号关联到付款事件并留存一次行为证据。
+     * @param action 本次注入类型
+     * @param orderId 原票务订单
+     * @param eventId 支付事件标识
+     * @return 原号是否命中注入
+     */
+    private boolean eventTarget(String action, long orderId, String eventId) {
+        if (!targets.containsKey(action)) {
+            return false;
+        }
+        String request = db.sql("SELECT BIN_TO_UUID(purchase_request_id) FROM ticket_order WHERE id=?")
+                .param(orderId).query(String.class).optional().orElse("");
+        if (!targets(action, request)) {
+            return false;
+        }
+        if (skipped.add(action + ":" + eventId)) {
+            event("payment_fault", "action", action, "eventId", eventId, "orderId", orderId, "requestId", request);
+        }
+        if ("block-issue".equals(action)) {
+            return db.sql("SELECT status='PAID_PENDING_ISSUE' FROM ticket_order WHERE id=?")
+                    .param(orderId).query(Boolean.class).single();
+        }
+        return true;
     }
 
     /**

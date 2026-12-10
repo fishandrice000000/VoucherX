@@ -4,12 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BooleanSupplier;
 
-import com.bethere.messaging.BusinessMessages;
+import com.bethere.messaging.ConsumerSettings;
 import com.bethere.order.OrderInventoryReturn;
 import com.bethere.payment.RefundSettlement;
 import com.bethere.testing.TransactionTestDataSource;
@@ -55,7 +53,8 @@ final class TicketIssuanceIT {
         var manager = new JdbcTransactionManager(source);
         var refunds = new RefundSettlement(new OrderInventoryReturn(jdbc), null, JdbcClient.create(jdbc), null, null,
                 manager, 32, Duration.ofSeconds(10), Duration.ofSeconds(1));
-        issuance = new TicketIssuance(jdbc, manager, refunds, new SimpleMeterRegistry());
+        issuance = new TicketIssuance(jdbc, manager, refunds, new SimpleMeterRegistry(),
+                tools.jackson.databind.json.JsonMapper.builder().build());
         jdbc.update("INSERT INTO organizer(id,name) VALUES (2,'入场主办方')");
         jdbc.update("INSERT INTO audience_account(id,nickname) VALUES (3,'观众甲')");
     }
@@ -73,10 +72,10 @@ final class TicketIssuanceIT {
     void recoversIssuedTicketAfterLostCommitAck() {
         long id = order(false, "PAID_PENDING_ISSUE", 18000);
         source.faultOnNextTransaction(Fault.COMMITTED_WITHOUT_ACK);
-        assertThatThrownBy(() -> issuance.handle(Long.toString(id))).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> issuance.recover(id)).isInstanceOf(RuntimeException.class);
         long ticket = jdbc.queryForObject("SELECT id FROM electronic_ticket WHERE order_id=?", Long.class, id);
         jdbc.update("UPDATE ticket_session SET admission_end=UNIX_TIMESTAMP()-1 WHERE id=?", id);
-        assertThat(issuance.handle(Long.toString(id))).isTrue();
+        assertThat(issuance.recover(id)).isTrue();
         assertThat(jdbc.queryForList("SELECT id FROM electronic_ticket WHERE order_id=?", Long.class, id))
                 .containsExactly(ticket);
         assertThat(balances(id)).containsExactly(1L, 0L);
@@ -87,8 +86,8 @@ final class TicketIssuanceIT {
     @Test
     void returnsOnlyOriginalBucketAndRegistersOneRefund() {
         long id = order(true, "PAID_PENDING_ISSUE", 18000);
-        assertThat(issuance.handle(Long.toString(id))).isTrue();
-        assertThat(issuance.handle(Long.toString(id))).isTrue();
+        assertThat(issuance.recover(id)).isTrue();
+        assertThat(issuance.recover(id)).isTrue();
         assertThat(jdbc.queryForObject("SELECT status FROM ticket_order WHERE id=?", String.class, id))
                 .isEqualTo("REFUND_PENDING");
         assertThat(balances(id)).containsExactly(1L, 1L);
@@ -105,65 +104,28 @@ final class TicketIssuanceIT {
         long shortPaid = order(false, "PAID_PENDING_ISSUE", 17999);
         long late = order(false, "PAID_PENDING_ISSUE", 18000);
         jdbc.update("UPDATE ticket_payment SET paid_at=deadline WHERE order_id=?", late);
-        assertThat(issuance.handle(Long.toString(unpaid))).isTrue();
-        assertThat(issuance.handle(Long.toString(shortPaid))).isFalse();
-        assertThat(issuance.handle(Long.toString(late))).isFalse();
+        assertThat(issuance.recover(unpaid)).isTrue();
+        assertThat(issuance.recover(shortPaid)).isFalse();
+        assertThat(issuance.recover(late)).isFalse();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM electronic_ticket WHERE order_id IN (?,?,?)", Long.class,
                 unpaid, shortPaid, late)).isZero();
         assertThat(balances(shortPaid)).containsExactly(1L, 0L);
     }
 
-    /** 在已提交延期后模拟丢消息，重建扫描器并推进该行检查时刻，确认同号补投。 */
+    /** 只恢复到期原单，与 MQ 竞争的后续处理复用唯一票。 */
     @Test
-    void recoversAfterPostponeWithoutDelivery() {
-        long id = order(false, "PAID_PENDING_ISSUE", 18000);
-        jdbc.update("UPDATE ticket_order SET next_retry_at=1 WHERE id=?", id);
-        var sent = new ArrayList<String>();
-        newScanner(sent).retryDue();
-        assertThat(sent).containsExactly(Long.toString(id));
-        newScanner(sent).retryDue();
-        assertThat(sent).hasSize(1);
-        jdbc.update("UPDATE ticket_order SET next_retry_at=1 WHERE id=?", id);
-        newScanner(sent).retryDue();
-        assertThat(sent).containsExactly(Long.toString(id), Long.toString(id));
-        assertThat(issuance.handle(sent.getLast())).isTrue();
-        assertThat(jdbc.queryForObject("SELECT next_retry_at IS NULL FROM ticket_order WHERE id=?", Boolean.class, id))
-                .isTrue();
-    }
-
-    /**
-     * 装配使用新发送器实例的补投器，记录延期成功的原号并模拟每次发送回复未知。
-     * @param sent 记录到期原号的列表
-     * @return 只在主动调用时执行一次扫描的恢复器
-     */
-    private static IssueRecovery newScanner(List<String> sent) {
-        return new IssueRecovery(jdbc, new BusinessMessages() {
-            /**
-             * 首投在本测试的中断点以前已漏发。
-             * @param kind 任务类别
-             * @param id 原号
-             */
-            @Override
-            public void first(String kind, String id) {
-                throw new AssertionError("扫描器不应执行首投");
-            }
-
-            /**
-             * 读取真实数据库中的延期结果并记录原号。若发送未知，待办保留至下次扫描。
-             * @param kind 消息类别
-             * @param id 原订单号
-             * @param postpone 条件更新下次检查时刻
-             * @return 模拟发送未获确认
-             */
-            @Override
-            public boolean retry(String kind, String id, BooleanSupplier postpone) {
-                assertThat(kind).isEqualTo("ISSUE_TICKET");
-                if (postpone.getAsBoolean()) {
-                    sent.add(id);
-                }
-                return false;
-            }
-        }, 64, Duration.ofSeconds(10), Duration.ofMillis(500));
+    void recoversDueFulfillmentWithoutPublishing() {
+        long due = order(false, "PAID_PENDING_ISSUE", 18000);
+        long early = order(false, "PAID_PENDING_ISSUE", 18000);
+        jdbc.update("UPDATE ticket_order SET next_retry_at=1 WHERE id=?", due);
+        jdbc.update("UPDATE ticket_order SET next_retry_at=UNIX_TIMESTAMP()+60 WHERE id=?", early);
+        var consumers = new ConsumerSettings(ConsumerSettings.Mode.SHARED, null, null);
+        var scanner = new IssueRecovery(jdbc, issuance, consumers, 64, Duration.ofSeconds(30), Duration.ofSeconds(5));
+        scanner.retryDue();
+        scanner.retryDue();
+        assertThat(issuance.recover(due)).isTrue();
+        assertThat(jdbc.queryForList("SELECT order_id FROM electronic_ticket WHERE order_id IN (?,?)", Long.class,
+                due, early)).containsExactly(due);
     }
 
     /**

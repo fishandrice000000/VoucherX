@@ -4,16 +4,16 @@ import java.util.List;
 import java.util.Locale;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import com.bethere.order.lock.LockDeliveryProperties;
+import com.bethere.payment.PaymentConfirmed;
 
 /**
  * 选择本实例启动的订阅和各业务专池。
- * @param mode 共享通配订阅或按标签隔离
+ * @param mode 共享两个标签或按标签隔离
  * @param lockOrder 锁票资源
- * @param paymentNotice 收款资源
  * @param issueTicket 出票资源
  */
 @ConfigurationProperties("bethere.background")
-public record ConsumerSettings(Mode mode, Lane lockOrder, Lane paymentNotice, Lane issueTicket) {
+public record ConsumerSettings(Mode mode, Lane lockOrder, Lane issueTicket) {
     /** 消费模式在实例启动时确定。 */
     public enum Mode {
         SHARED, ISOLATED
@@ -50,15 +50,20 @@ public record ConsumerSettings(Mode mode, Lane lockOrder, Lane paymentNotice, La
         /**
          * 核实交付符合本组订阅，未知类型由业务处理器拒绝。
          * @param delivered Broker 实际交付的标签
-         * @return 通配订阅或标签相符
+         * @return 标签位于订阅集合时为真
          */
         public boolean accepts(String delivered) {
-            return "*".equals(tag) || tag.equals(delivered);
+            return tag.equals(delivered)
+                    || (SHARED_TAGS.equals(tag)
+                            && ("LOCK_ORDER".equals(delivered) || PaymentConfirmed.TAG.equals(delivered)));
         }
     }
 
+    /** 共享客户端只接收现行两种消息。 */
+    private static final String SHARED_TAGS = "LOCK_ORDER || " + PaymentConfirmed.TAG;
+
     /** 隔离模式支持的业务标签，对应生产者和业务表待办。 */
-    public static final List<String> TAGS = List.of("LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET");
+    public static final List<String> TAGS = List.of("LOCK_ORDER", PaymentConfirmed.TAG);
 
     /**
      * 取得给定标签的资源预算。
@@ -69,8 +74,7 @@ public record ConsumerSettings(Mode mode, Lane lockOrder, Lane paymentNotice, La
     public Lane lane(String tag) {
         return switch (tag) {
             case "LOCK_ORDER" -> lockOrder;
-            case "PAYMENT_NOTICE" -> paymentNotice;
-            case "ISSUE_TICKET" -> issueTicket;
+            case PaymentConfirmed.TAG -> issueTicket;
             default -> throw new IllegalArgumentException("未知消费标签 " + tag);
         };
     }
@@ -81,6 +85,9 @@ public record ConsumerSettings(Mode mode, Lane lockOrder, Lane paymentNotice, La
      * @return 小写连字符业务名
      */
     public static String name(String tag) {
+        if (PaymentConfirmed.TAG.equals(tag)) {
+            return "issue-ticket";
+        }
         return tag.toLowerCase(Locale.ROOT).replace('_', '-');
     }
 
@@ -91,7 +98,7 @@ public record ConsumerSettings(Mode mode, Lane lockOrder, Lane paymentNotice, La
      */
     public List<Subscription> subscriptions(LockDeliveryProperties mq) {
         if (mode == Mode.SHARED) {
-            return List.of(new Subscription(mq.consumerGroup(), "*", mq.consumerConcurrency()));
+            return List.of(new Subscription(mq.consumerGroup(), SHARED_TAGS, mq.consumerConcurrency()));
         }
         return TAGS.stream().map(tag -> new Subscription(mq.consumerGroup() + "-" + name(tag), tag,
                 lane(tag).concurrency())).toList();

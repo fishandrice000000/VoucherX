@@ -16,6 +16,7 @@ import com.bethere.messaging.ConsumerSettings;
 import com.bethere.payment.ChannelProtocol;
 import com.bethere.payment.PaymentLedger;
 import com.bethere.payment.PaymentHttp;
+import com.bethere.payment.PaymentConfirmed;
 import com.bethere.payment.PaymentNotifications;
 import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus;
 import org.apache.rocketmq.common.message.MessageExt;
@@ -41,7 +42,6 @@ import org.testcontainers.mysql.MySQLContainer;
         "bethere.database.ordinary.callback.maximum-pool-size=1", "bethere.background.lock-order.maximum-pool-size=1",
         "bethere.background.lock-order.minimum-idle=0",
         "bethere.purchase.receipt-secret=fixture-integration-isolation-secret-32",
-        "bethere.background.payment-notice.maximum-pool-size=1", "bethere.background.payment-notice.minimum-idle=0",
         "bethere.background.issue-ticket.maximum-pool-size=1", "bethere.background.issue-ticket.minimum-idle=0" })
 class ConsumerIsolationIT {
     /** 本类独享可建测试触发器的 MySQL。 */
@@ -141,7 +141,7 @@ class ConsumerIsolationIT {
      */
     @Test
     void exhaustedPoolOnlyBlocksItsOwnGroup() throws Exception {
-        var lanes = List.of("LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET", ConsumerDataSource.PAYMENT,
+        var lanes = List.of("LOCK_ORDER", PaymentConfirmed.TAG, ConsumerDataSource.PAYMENT,
                 ConsumerDataSource.CALLBACK);
         try (var one = ordinary.getConnection(); var two = ordinary.getConnection()) {
             assertThatThrownBy(() -> jdbc.queryForObject("SELECT 1", Integer.class))
@@ -169,8 +169,8 @@ class ConsumerIsolationIT {
     }
 
     /**
-     * 核对 MyBatis 锁票、HTTP 收悉、MQ 收款、出票与嵌套退款的实际 MySQL 会话。
-     * 关单与两次通知争原订单，截止后的退款插入先失败再重放。
+     * 核对 MyBatis 锁票、HTTP 收悉、统一收款、出票与嵌套退款的实际 MySQL 会话。
+     * 渠道回调取得收款结论，截止后的退款插入先失败再重放。
      * @throws Exception 并发任务超时或测试库无法借连接
      */
     @Test
@@ -189,8 +189,7 @@ class ConsumerIsolationIT {
         long callback = session(ConsumerDataSource.CALLBACK);
         long userPayment = session(ConsumerDataSource.PAYMENT);
         long lock = session("LOCK_ORDER");
-        long notice = session("PAYMENT_NOTICE");
-        long issue = session("ISSUE_TICKET");
+        long issue = session(PaymentConfirmed.TAG);
         jdbc.update("INSERT INTO organizer VALUES (1,'主办方')");
         jdbc.update("INSERT INTO audience_account VALUES (1,'观众')");
         for (long sessionId : List.of(21L, 22L)) {
@@ -205,7 +204,7 @@ class ConsumerIsolationIT {
             String request = UUID.randomUUID().toString();
             holds.put(request, sessionId);
             jdbc.update("UPDATE ticket_session SET redis_server_id=? WHERE id=?", "a".repeat(40), sessionId);
-            assertThat(send("ISSUE_TICKET", "LOCK_ORDER", request))
+            assertThat(send(PaymentConfirmed.TAG, "LOCK_ORDER", request))
                     .isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
             assertThat(send("LOCK_ORDER", "LOCK_ORDER", request)).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
             assertThat(sessions("locked")).containsOnly(lock);
@@ -222,7 +221,8 @@ class ConsumerIsolationIT {
                     "attempt",
                     "PAID", UUID.randomUUID().toString(), sending.deadline().subtract(BigDecimal.ONE), null, null,
                     18000L, null);
-            notices.receive(new ChannelProtocol.Notice(noticeId, paid));
+            assertThat(notices.receive(new ChannelProtocol.Notice(noticeId, paid)).get(5, TimeUnit.SECONDS)
+                    .getStatusCode().value()).isEqualTo(204);
             assertThat(sessions("received")).containsOnly(callback);
             var gate = new CountDownLatch(1);
             var close = CompletableFuture.supplyAsync(() -> {
@@ -230,19 +230,23 @@ class ConsumerIsolationIT {
                 return payments.cancel(id, 1L);
             });
             assertThat(gate.await(3, TimeUnit.SECONDS)).isTrue();
-            assertThat(send("PAYMENT_NOTICE", "PAYMENT_NOTICE", noticeId))
-                    .isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
-            assertThat(close.get(5, TimeUnit.SECONDS)).isIn("CLOSE_VERIFYING", "PAID_PENDING_ISSUE");
-            assertThat(send("PAYMENT_NOTICE", "PAYMENT_NOTICE", noticeId))
-                    .isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
-            assertThat(sessions("confirmed")).containsOnly(notice);
+            assertThat(close.get(5, TimeUnit.SECONDS)).isEqualTo("PAID_PENDING_ISSUE");
+            assertThat(sessions("confirmed")).containsOnly(callback);
+            var event = new PaymentConfirmed(PaymentConfirmed.id(paid.paymentId()), 1, id, paid.paymentId(),
+                    paid.attemptId(), paid.transactionId(), 18000, paid.paidAt());
+            var wrongAttempt = new PaymentConfirmed(event.eventId(), 1, id, event.paymentId(), "foreign-attempt",
+                    event.transactionId(), event.receivedCents(), event.paidAt());
+            assertThat(sendEvent(wrongAttempt)).isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
+            assertThat(
+                    jdbc.queryForObject("SELECT COUNT(*) FROM electronic_ticket WHERE order_id=?", Integer.class, id))
+                    .isZero();
             if (sessionId == 22) {
                 jdbc.update(
                         "UPDATE ticket_session SET sale_end=2,admission_end=3,redis_server_id=REPEAT('a',40) WHERE id=?",
                         sessionId);
                 jdbc.execute(
                         "CREATE TRIGGER fail_refund BEFORE INSERT ON ticket_refund FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test refund failure'");
-                assertThat(send("ISSUE_TICKET", "ISSUE_TICKET", Long.toString(id)))
+                assertThat(sendEvent(event))
                         .isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
                 assertThat(jdbc.queryForObject("SELECT status FROM ticket_order WHERE id=? AND returned_at IS NULL",
                         String.class, id)).isEqualTo("PAID_PENDING_ISSUE");
@@ -257,7 +261,7 @@ class ConsumerIsolationIT {
                 jdbc.execute("DROP TRIGGER fail_refund");
             }
             for (int copy = 0; copy < 2; copy++) {
-                assertThat(send("ISSUE_TICKET", "ISSUE_TICKET", Long.toString(id)))
+                assertThat(sendEvent(event))
                         .isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
             }
             assertThat(
@@ -301,6 +305,21 @@ class ConsumerIsolationIT {
      */
     private List<Long> sessions(String stage) {
         return jdbc.queryForList("SELECT cid FROM pool_audit WHERE stage=?", Long.class, stage);
+    }
+
+    /**
+     * 使用真实监听器交付原资金事件。
+     * @param event 本单已提交的资金事实
+     * @return 业务确认或重试
+     */
+    private ConsumeConcurrentlyStatus sendEvent(PaymentConfirmed event) {
+        var wire = new MessageExt();
+        wire.setTags(PaymentConfirmed.TAG);
+        wire.setKeys(event.eventId());
+        wire.setBody(tools.jackson.databind.json.JsonMapper.builder().build().writeValueAsBytes(event));
+        return consumer
+                .dispatch(settings.subscriptions(delivery).stream().filter(s -> s.tag().equals(PaymentConfirmed.TAG))
+                        .findFirst().orElseThrow(), wire);
     }
 
     /**

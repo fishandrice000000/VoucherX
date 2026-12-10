@@ -20,12 +20,14 @@ public class PaymentLedger {
     private final JdbcClient db;
     /** 原桶单次归还事务。 */
     private final OrderInventoryReturn inventory;
-    /** 已验证的同步成功回执是否参与正式收款裁决。 */
-    private final boolean directConfirm;
+    /** 与资金更新在同一事务登记的事件。 */
+    private final PaymentOutbox outbox;
     /** 可能发出命令后的首次查单间隔。 */
     private final BigDecimal verifyDelay;
     /** 已付待出票首检间隔。 */
     private final BigDecimal issueDelay;
+    /** 入场截止之前最早开始主动恢复的提前量。 */
+    private final BigDecimal issueLead;
     /** 读取原单与当前支付尝试的快照。 */
     private static final String SNAPSHOT = """
             SELECT o.id AS order_id,o.account_id,o.price_cents AS amount_cents,o.payment_deadline AS deadline,
@@ -39,16 +41,20 @@ public class PaymentLedger {
      * @param db 平台主库
      * @param inventory 同事务的原桶归还服务
      * @param settings 主动核实参数
+     * @param outbox 保存已确认实收事件
      * @param issueDelay 首次出票检查延时
+     * @param issueLead 临近入场截止提前检查的时间
      */
-    public PaymentLedger(JdbcClient db, OrderInventoryReturn inventory, PaymentSettings settings,
-            @Value("${bethere.recovery.issue-ticket.first-check-delay}") Duration issueDelay) {
+    public PaymentLedger(JdbcClient db, OrderInventoryReturn inventory, PaymentSettings settings, PaymentOutbox outbox,
+            @Value("${bethere.recovery.issue-ticket.first-check-delay}") Duration issueDelay,
+            @Value("${bethere.recovery.issue-ticket.deadline-lead}") Duration issueLead) {
         this.db = db;
         this.inventory = inventory;
-        this.directConfirm = settings.directConfirm();
+        this.outbox = outbox;
         this.verifyDelay = seconds(settings.reconcile().firstCheckDelay(),
                 "bethere.payment.reconcile.first-check-delay");
         this.issueDelay = seconds(issueDelay, "bethere.recovery.issue-ticket.first-check-delay");
+        this.issueLead = seconds(issueLead, "bethere.recovery.issue-ticket.deadline-lead");
     }
 
     /** 将正的配置时长转为可用于主库截止计算的精确秒。
@@ -336,24 +342,15 @@ public class PaymentLedger {
         return "CLOSE_VERIFYING";
     }
 
-    /** 在已持原单行锁的事务中校验到账、明确拒付或持久关闭的回执。
-     * @param o 原订单快照
-     * @param s 渠道按 P 或 A 给出的事实
-     * @param whole 是否为主动核实的整单事实
-     * @return 结果是否与平台可核实的事实匹配
-     */
-    boolean apply(Order o, Statement s, boolean whole) {
-        return apply(o, s, whole ? "RECONCILE" : "NOTICE");
-    }
-
     /**
-     * 三条收款路径在原单锁下共用校验与状态推进，来源仅在首次实收时保存。
+     * 三条收款路径在原单锁下共用校验与状态推进，首次实收时原子登记支付事件。
      * @param o 已锁定原订单
      * @param s 渠道资金事实
      * @param source DIRECT、NOTICE 或 RECONCILE
+     * @param noticeId 确认由回调完成时本事务提交的通知证据
      * @return 资金事实可核实且与本地记录一致时为真
      */
-    private boolean apply(Order o, Statement s, String source) {
+    boolean apply(Order o, Statement s, String source, String noticeId) {
         boolean whole = "RECONCILE".equals(source);
         if (s == null || !Objects.equals(o.paymentId(), s.paymentId()) || !s.matches(o.binding())
                 || !o.possiblySent()) {
@@ -387,17 +384,25 @@ public class PaymentLedger {
             // 先到的冲突通知仍须查原单。只有整单核实会在同一事务中结清 VERIFY，直接回执不能抹去其查单起点。
             db.sql("""
                     UPDATE ticket_payment SET transaction_id=?,paid_at=?,received_cents=?,confirmed_at=UNIX_TIMESTAMP(NOW(6)),
-                        confirmation_source=?, next_verify_at=CASE WHEN ? OR NOT EXISTS (
+                        confirmation_source=?,confirmation_notice_id=NULLIF(?,''), next_verify_at=CASE WHEN ? OR NOT EXISTS (
                             SELECT 1 FROM ticket_payment_notice WHERE payment_id=? AND status='VERIFY'
                         ) THEN NULL ELSE COALESCE(next_verify_at, UNIX_TIMESTAMP(NOW(6))) END
                     WHERE order_id=?
                     """)
-                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), source, whole, o.paymentId(), o.orderId())
+                    .params(s.transactionId(), s.paidAt(), s.receivedCents(), source, Objects.toString(noticeId, ""),
+                            whole,
+                            o.paymentId(), o.orderId())
                     .update();
             db.sql("UPDATE ticket_payment_attempt SET status='PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=? WHERE payment_id=? AND attempt_id=?")
                     .params(s.transactionId(), s.paidAt(), s.receivedCents(), o.paymentId(), s.attemptId()).update();
-            db.sql("UPDATE ticket_order SET status='PAID_PENDING_ISSUE',next_retry_at=UNIX_TIMESTAMP(NOW(6))+? WHERE id=?")
-                    .params(issueDelay, o.orderId()).update();
+            db.sql("""
+                    UPDATE ticket_order o JOIN ticket_session s ON s.id=o.session_id
+                    SET o.status='PAID_PENDING_ISSUE',
+                        o.next_retry_at=LEAST(UNIX_TIMESTAMP(NOW(6))+?,
+                            GREATEST(UNIX_TIMESTAMP(NOW(6)),s.admission_end-?))
+                    WHERE o.id=?
+                    """).params(issueDelay, issueLead, o.orderId()).update();
+            outbox.register(s, source, noticeId);
             return true;
         }
         if (s.confirmedClosed(whole) && closeMatches(o, s, known)) {
@@ -471,19 +476,30 @@ public class PaymentLedger {
                 || !Objects.equals(o.transactionId(), s.transactionId())) {
             return false;
         }
-        return db.sql("""
+        boolean matches = db.sql("""
                 SELECT COUNT(*) FROM ticket_payment_attempt WHERE payment_id=? AND attempt_id=? AND status='PAID'
-                AND reported_transaction=? AND reported_paid_at=? AND reported_received_cents=?
+                AND BINARY reported_transaction=BINARY ? AND reported_paid_at=? AND reported_received_cents=?
                 """).params(o.paymentId(), s.attemptId(), s.transactionId(), s.paidAt(), s.receivedCents())
                 .query(Integer.class).single() == 1;
+        if (!matches || !"REFUNDED".equals(s.status())) {
+            return matches;
+        }
+        return db.sql("""
+                SELECT EXISTS (SELECT 1 FROM ticket_refund WHERE order_id=? AND payment_id=?
+                    AND BINARY transaction_id=BINARY ? AND amount_cents=?
+                    AND (refund_id IS NULL OR (BINARY refund_id=BINARY ? AND refunded_at=?)))
+                """)
+                .params(o.orderId(), o.paymentId(), s.transactionId(), s.refundedCents(), s.refundId(), s.refundedAt())
+                .query(Boolean.class).single();
+
     }
 
     /**
-     * 按原尝试核实同步回执。仅首次确认的事务需要在提交后交接出票；矛盾结果保留原支付单查单义务。
+     * 按原尝试核实同步回执并记录首次实收。矛盾结果保留原支付单查单义务。
      * @param id 原订单
      * @param attempted 发往渠道的尝试号
      * @param s 渠道 HTTP 回执
-     * @return 本事务首次确认收款并需要出票时为真
+     * @return 此回执指向已确认的原实收时为真
      */
     @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public boolean direct(long id, String attempted, Statement s) {
@@ -492,14 +508,10 @@ public class PaymentLedger {
                 && s.matches(o.binding())) {
             if ("PAID".equals(s.status()) && "PAID".equals(s.attemptResult()) && s.timelyPayment()
                     && s.paidAt().compareTo(o.lockedAt()) >= 0 && Objects.equals(attempted, o.attemptId())) {
-                if (directConfirm) {
-                    if (apply(o, s, "DIRECT")) {
-                        return o.transactionId() == null;
-                    }
-                } else if (recordReport(o, s)) {
-                    return false;
+                if (apply(o, s, "DIRECT", null)) {
+                    return true;
                 }
-            } else if (!"PAID".equals(s.status()) && !"REFUNDED".equals(s.status()) && apply(o, s, "DIRECT")) {
+            } else if (!"PAID".equals(s.status()) && !"REFUNDED".equals(s.status()) && apply(o, s, "DIRECT", null)) {
                 return false;
             }
         }
@@ -510,19 +522,4 @@ public class PaymentLedger {
         return false;
     }
 
-    /**
-     * 同步确认关闭时只记录原尝试的渠道报告，已确认的收款不可倒退。
-     * @param o 已锁定订单
-     * @param s 核实过归属、时间与金额的同步成功回执
-     * @return 已保存报告或原实收与报告相符
-     */
-    private boolean recordReport(Order o, Statement s) {
-        int recorded = db
-                .sql("""
-                        UPDATE ticket_payment_attempt SET status='REPORTED_PAID',reported_transaction=?,reported_paid_at=?,reported_received_cents=?
-                        WHERE payment_id=? AND attempt_id=? AND status='SENT_UNKNOWN'
-                        """)
-                .params(s.transactionId(), s.paidAt(), s.receivedCents(), o.paymentId(), s.attemptId()).update();
-        return recorded == 1 || confirmedReceipt(o, s);
-    }
 }

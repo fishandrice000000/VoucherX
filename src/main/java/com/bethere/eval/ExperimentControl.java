@@ -1,12 +1,14 @@
 package com.bethere.eval;
 
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.web.bind.annotation.*;
 import com.bethere.messaging.BusinessMessages;
+import com.bethere.payment.PaymentConfirmed;
+import com.bethere.order.lock.OrderLockProducer.SendResult;
+import org.springframework.jdbc.core.simple.JdbcClient;
 
 /** 隔离部署中供本场控制器选择目标、放行和重放消息的接口。 */
 @RestController
@@ -19,14 +21,19 @@ final class ExperimentControl {
     /** 使用真实的发送端与 Broker。 */
     private final BusinessMessages messages;
 
+    /** 取已保存的原事件供专用试次重放。 */
+    private final JdbcClient db;
+
     /**
      * 装配实验控制器。
      * @param probe 当前试次探针
-     * @param messages 已装配的业务消息生产者
+     * @param messages 已装配的支付事件生产者
+     * @param db 本场平台数据源
      */
-    ExperimentControl(ExperimentProbe probe, BusinessMessages messages) {
+    ExperimentControl(ExperimentProbe probe, BusinessMessages messages, JdbcClient db) {
         this.probe = probe;
         this.messages = messages;
+        this.db = db;
     }
 
     /**
@@ -54,10 +61,15 @@ final class ExperimentControl {
      */
     @PostMapping("/replay")
     boolean replay(@RequestBody Replay input) {
-        if (!Set.of("LOCK_ORDER", "PAYMENT_NOTICE", "ISSUE_TICKET").contains(input.kind())) {
+        if (!PaymentConfirmed.TAG.equals(input.kind())) {
             throw new IllegalArgumentException("不支持的重放类型");
         }
-        return messages.retry(input.kind(), input.businessId(), () -> true);
+        var event = db.sql("""
+                SELECT event_id,event_version,order_id,payment_id,CONVERT(attempt_id USING utf8mb4) AS attempt_id,
+                       transaction_id,received_cents,paid_at
+                FROM ticket_payment_outbox WHERE event_id=?
+                """).param(input.businessId()).query(PaymentConfirmed.class).single();
+        return messages.sendPaymentConfirmed(event, false) == SendResult.CONFIRMED;
     }
 
     /**
@@ -71,7 +83,7 @@ final class ExperimentControl {
     /**
      * 定向重投请求。
      * @param kind 业务标签
-     * @param businessId 原号、通知号或订单号
+     * @param businessId 稳定支付事件标识
      */
     record Replay(String kind, String businessId) {
     }

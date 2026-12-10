@@ -10,15 +10,13 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param producerGroup 发送者组名
  * @param consumerGroup 锁票消费组名
  * @param sendTimeout 单次同步发送时限
- * @param firstThreads 首投线程数
- * @param firstQueueCapacity 首投队列容量
  * @param consumerConcurrency 共享模式的 SDK 回调线程数
  * @param maxRedeliveries Broker 投递重试上限
  * @param pendingAlertAge 待处理超龄告警阈值
  */
 @ConfigurationProperties("bethere.purchase.delivery")
 public record LockDeliveryProperties(String nameserver, String topic, String producerGroup, String consumerGroup,
-        Duration sendTimeout, int firstThreads, int firstQueueCapacity, int consumerConcurrency,
+        Duration sendTimeout, int consumerConcurrency,
         int maxRedeliveries, Duration pendingAlertAge) {
     /**
      * 校验可用的投递及扫描配置。
@@ -27,8 +25,6 @@ public record LockDeliveryProperties(String nameserver, String topic, String pro
      * @param producerGroup 发送者组名
      * @param consumerGroup 锁票消费组名
      * @param sendTimeout 发送超时
-     * @param firstThreads 首投线程上限
-     * @param firstQueueCapacity 首投队列上限
      * @param consumerConcurrency 共享模式的回调线程数
      * @param maxRedeliveries 消费重试上限
      * @param pendingAlertAge 待处理超龄告警阈值
@@ -36,7 +32,7 @@ public record LockDeliveryProperties(String nameserver, String topic, String pro
      */
     public LockDeliveryProperties {
         if (topic.isBlank() || producerGroup.isBlank() || consumerGroup.isBlank()
-                || sendTimeout.toMillis() < 1 || firstThreads < 1 || firstQueueCapacity < 1
+                || sendTimeout.toMillis() < 1
                 || consumerConcurrency < 1 || maxRedeliveries < 1
                 || !pendingAlertAge.isPositive()) {
             throw new IllegalArgumentException("无效的锁票投递配置");

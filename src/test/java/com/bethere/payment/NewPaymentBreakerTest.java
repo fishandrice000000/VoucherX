@@ -25,7 +25,8 @@ class NewPaymentBreakerTest {
         var meters = new SimpleMeterRegistry();
         var executor = new PaymentExecutor(new PaymentExecutionSettings(false, 1, 0, Duration.ofMillis(250),
                 Duration.ofMillis(3500), Duration.ofSeconds(10)), meters);
-        var http = new PaymentHttp(ledger, channel, breaker, meters, mock(com.bethere.messaging.BusinessMessages.class),
+        var confirmation = mock(PaymentConfirmation.class);
+        var http = new PaymentHttp(ledger, channel, breaker, meters, confirmation,
                 mock(PaymentSettings.class), executor);
         var order = new PaymentLedger.Order(1, 2, 18000, BigDecimal.TEN, "AWAITING_PAYMENT", BigDecimal.ONE, "p", false,
                 "a", "NOT_SENT", null, null);
@@ -45,7 +46,7 @@ class NewPaymentBreakerTest {
         executor.shutdown();
         verify(channel, times(2)).call("p", order.binding(), "attempts", "a");
         verify(ledger, times(2)).markSending(1, "a");
-        verify(ledger).direct(1, "a", decline);
+        verify(confirmation).direct(ready, decline);
         assertThat(meters.counter("bethere.payment.calls", "outcome", "local_rejection").count()).isOne();
         assertThat(meters.counter("bethere.payment.calls", "outcome", "unknown").count()).isOne();
     }

@@ -208,7 +208,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
         var result = onDelivery(delivery);
         if (experiment != null && result == ConsumeConcurrentlyStatus.CONSUME_SUCCESS) {
             experiment.event("message_applied", "kind", delivery.getTags(),
-                    "businessId", new String(delivery.getBody(), StandardCharsets.UTF_8),
+                    "businessId", delivery.getKeys(),
                     "msgId", delivery.getMsgId(), "delivery", delivery.getUserProperty("BT_DELIVERY"));
         }
         metrics.recordMessage(delivery.getTags(), "consume", result.name());
@@ -228,7 +228,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
         try {
             String raw = new String(delivery.getBody(), StandardCharsets.UTF_8);
             if (experiment != null) {
-                experiment.event("broker_store", "kind", delivery.getTags(), "businessId", raw,
+                experiment.event("broker_store", "kind", delivery.getTags(), "businessId", delivery.getKeys(),
                         "brokerMs", delivery.getStoreTimestamp(), "msgId", delivery.getMsgId(),
                         "delivery", delivery.getUserProperty("BT_DELIVERY"), "queueId", delivery.getQueueId(),
                         "queueOffset", delivery.getQueueOffset(), "brokerHost", delivery.getStoreHost().toString(),
@@ -240,7 +240,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
                 if (handler == null) {
                     return ConsumeConcurrentlyStatus.RECONSUME_LATER;
                 }
-                return handler.handle(raw) ? ConsumeConcurrentlyStatus.CONSUME_SUCCESS
+                return handler.handle(delivery.getKeys(), raw) ? ConsumeConcurrentlyStatus.CONSUME_SUCCESS
                         : ConsumeConcurrentlyStatus.RECONSUME_LATER;
             }
             requestId = UUID.fromString(raw);

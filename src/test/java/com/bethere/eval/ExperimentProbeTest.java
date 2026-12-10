@@ -37,7 +37,7 @@ final class ExperimentProbeTest {
         var probe = new ExperimentProbe(null, false, false);
         UUID id = UUID.randomUUID();
         probe.register("skip-lock", List.of(id));
-        assertThat(probe.skipFirst("PAYMENT_NOTICE", id.toString())).isFalse();
+        assertThat(probe.skipFirst("PAYMENT_CONFIRMED", id.toString())).isFalse();
         assertThat(probe.skipFirst("LOCK_ORDER", UUID.randomUUID().toString())).isFalse();
         assertThat(probe.skipFirst("LOCK_ORDER", id.toString())).isTrue();
         assertThat(probe.skipFirst("LOCK_ORDER", id.toString())).isFalse();

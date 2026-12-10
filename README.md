@@ -29,7 +29,7 @@ bethere.dev-auth.credentials[1].user-id=102
 
 ## MQ 消费资源与切换
 
-平台默认启用 `bethere.background.mode=isolated`。购票与原号查询、付款与支付恢复、渠道回调 HTTP 收悉分别借各自的池。三个 MQ 消费组分别使用独立回调线程和连接池。加上验票池，单实例七池合计最多占用平台 MySQL 的 236 个连接。新部署的 Compose 默认允许 256 个连接，已有部署请核实 `BETHERE_MYSQL_MAX_CONNECTIONS` 及数据库实际值。
+平台默认启用 `bethere.background.mode=isolated`。购票与原号查询、付款与支付恢复、渠道回调 HTTP 收悉分别借各自的池。锁票、出票各有独立 MQ 回调线程和连接池。加上验票池，单实例六池合计最多占用平台 MySQL 的 204 个连接。新部署的 Compose 默认允许 256 个连接，已有部署请核实 `BETHERE_MYSQL_MAX_CONNECTIONS` 及数据库实际值。
 
 | 入口 | 线程 | 最小空闲 / 最大连接 | 配置前缀 |
 | --- | ---: | ---: | --- |
@@ -37,13 +37,16 @@ bethere.dev-auth.credentials[1].user-id=102
 | 付款与支付恢复 | — | 12 / 96 | `bethere.database.ordinary.payment` |
 | 渠道通知 HTTP 收悉 | — | 4 / 32 | `bethere.database.ordinary.callback` |
 | 锁票 | 32 | 10 / 32 | `bethere.background.lock-order` |
-| MQ 确认收款 | 32 | 5 / 32 | `bethere.background.payment-notice` |
 | 出票 | 16 | 5 / 16 | `bethere.background.issue-ticket` |
 | 验票 | — | 0 / 4 | `bethere.check-in.datasource.hikari` |
 
-各池均可设置 `minimum-idle`、`maximum-pool-size`。三路消费分别设置 `concurrency`。同制品切为 `bethere.background.mode=shared` 后，只启用原通配组 G 和普通池，验票继续独立。共享线程默认 18，普通池默认 32 / 40。共享扩容在外部配置另设 `bethere.background.concurrency=32` 和 `spring.datasource.hikari.maximum-pool-size=56`。实际池预算见启动日志 `BETHERE_RUNTIME_SETTINGS`，SDK 的各组线程及标签见 `lock_consumer_started`。
+各池均可设置 `minimum-idle`、`maximum-pool-size`。两路消费分别设置 `concurrency`。同制品切为 `bethere.background.mode=shared` 后，只启用共享组 G，订阅两个业务标签 和普通池，验票继续独立。共享线程默认 18，普通池默认 32 / 40。共享扩容在外部配置另设 `bethere.background.concurrency=32` 和 `spring.datasource.hikari.maximum-pool-size=56`。实际池预算见启动日志 `BETHERE_RUNTIME_SETTINGS`，SDK 的各组线程及标签见 `lock_consumer_started`。
 
-G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一主题注册 G-lock-order、G-payment-notice 和 G-issue-ticket，分别订阅 LOCK_ORDER、PAYMENT_NOTICE 和 ISSUE_TICKET。切换或回退前记录旧组每队列位点、在途回调和三类待办，暂停新购票放量，等待在途完成并停止旧模式的全部实例。以新配置重启，核实各组订阅、队列分配及池预算，确认原号补投持续推进后恢复放量。各组续用自己的位点，新组从 Broker 保留区间起点读取。切换前必须排清旧组重试及死信，旧组的恢复记录随旧组单独核对。支付通知和待出票订单仍由主库巡检补投。
+G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一主题注册 G-lock-order 和 G-issue-ticket，分别订阅 `LOCK_ORDER` 和 `PAYMENT_CONFIRMED`。锁票组及位点沿用。V7 增加独立发件箱，保留通知表以及既往支付、订单和原始资料。
+
+升级使用全新隔离环境，或先停购票及付款写入，让旧制品排清各组位点、在途、重试、死信、支付通知和未履约订单。核实没有超期原号、待查冲突或退款义务后，备份平台库及旧组位点，再停止旧实例。切换后先核对两组订阅和八队列分配，再恢复写入。沿用出票组在旧流量末尾的位点，旧收款组留作审计。新环境允许消费者在首笔收款之前从空主题开始。隔离与共享模式互换时分别核对将要启用组的位点与留存消息。
+
+回退前停写并用当前制品排空事件发布、消费、出票和全额退款。旧制品切换后无法消费留存的支付事件，回退前须核对目标组位点并保证切换区间的每个原号均已结清。保留 V7 和历史证据，无需反向改库。
 
 ## 场次发布
 
@@ -63,7 +66,7 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 购票使用单 Broker 和固定签名密钥。[Broker 配置](docker/rocketmq/broker.conf)启用 `SYNC_FLUSH`。修改已有部署后须重启 Broker。平台启动时核对一台主 Broker 的实际刷盘设置，日志中应有 `flushDiskType=SYNC_FLUSH` 和 `BETHERE_RUNTIME_SETTINGS`。启动脚本首次生成独立的 `$state/purchase-receipt.secret`，重启和灾备时保留同一密钥。也可通过 `BT_PURCHASE_RECEIPT_SECRET` 提供至少 32 字节的独立高熵值。运行期保持拓扑、密钥和刷盘设置稳定。
 
-1. Redis 预占记录原号、账号、场次、版本和首次到达时间。LOCK_ORDER 用原号做消息体和 Key，`BT_APPLICATION` 绑定完整申请和 Redis 实例。仅购票消息等待 Broker 刷盘确认。确认后答复 202，保存响应头 `X-BeThere-Receipt`，GET 时在同名请求头带回。202 证明受理，锁票以查出的订单为准。发送超时当次仅核实 Redis，无确认返回 503 `OUTCOME_UNKNOWN`，保留原号。
+1. Redis 预占记录原号、账号、场次、版本和首次到达时间。LOCK_ORDER 用原号做消息体和 Key，`BT_APPLICATION` 绑定完整申请和 Redis 实例。锁票申请和支付成功事件均要求 Broker 刷盘确认。确认后答复 202，保存响应头 `X-BeThere-Receipt`，GET 时在同名请求头带回。202 证明受理，锁票以查出的订单为准。发送超时当次仅核实 Redis，无确认返回 503 `OUTCOME_UNKNOWN`，保留原号。
 2. 锁票组验签后先用只读事务查终态和桶数，再按桶尝试写事务。成功在同一事务扣桶和建单。确定性业务失败写入同表的 `LOCK_FAILED`，查询返回失败原因，不占购票资格。技术错误回滚并交 MQ 重试。原号唯一索引防止重复扣库存，终态提交后才能 ACK。
 3. GET 只读。原占用尚未确认时，原号重提或 Redis 巡检可以补送同一签名申请。已确认超过 60 秒仍无结果只告警。AIMD 和固定限流硬保护查询全局未结清占用，包括尚未获得刷盘确认的占用和已裁决待结清的短暂间隔。
 
@@ -82,9 +85,11 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 队满、排队超时或停机拒绝返回 503 和 `PAYMENT_BUSY`，该次排队任务不会稍后扣款。HTTP 等待超时返回 504 和 `PAYMENT_RESULT_UNKNOWN`，已经发出的请求仍可完成收款。两种情况均保留原号，不能把本次错误解释为历史付款失败。
 
-付款默认合并发送前登记和可能发送标记，事务提交后才调用渠道。同步成功回执、通知消费和主动核实共用原单裁决，首个确认者记录 DIRECT、NOTICE 或 RECONCILE，提交后才首投出票。结果未知时保留原支付单，等待回调或查单。设置 `bethere.payment.merge-prepare=false` 可拆回两次准备事务，`bethere.payment.direct-confirm=false` 可只登记同步报告，`bethere.payment.callback.fast-ack=false` 可让所有回调持久收悉。三个开关独立生效。
+付款默认合并发送前登记和可能发送标记，事务提交后才调用渠道。同步成功回执、异步 HTTP 回调和主动查关单共用原单裁决。同步回执与回调遇到同一笔成功事实时共享先到者的提交结果，等待上限 `bethere.payment.confirmation-wait=250ms`。失败或超时可按原号重新核实。跨实例由原订单行锁和数据库唯一约束裁决。首次确认记录 DIRECT、NOTICE 或 RECONCILE，同事务插入唯一 `PAYMENT_CONFIRMED` 事件和待出票义务。结果未知时沿用原支付单。可用 `bethere.payment.merge-prepare=false` 拆分准备事务。
 
-独立的 [mock-channel](mock-channel/README.md) 在进程内保存支付、关单、退款和回调事实，重启后账本清空。默认回调平台的 `/api/payment-notifications`，已确认且完全匹配的成功通知直接返回 204，其余通知在平台持久收悉后按原号经 MQ 核实。变更平台端口时一并修改 `BETHERE_CALLBACK_URL`。可在票务部署的 `.env` 设置 `BETHERE_MOCK_ENV_FILE`，从独立文件加载模拟耗时、故障、回调预算和评测凭据。未付关单、已付待出票和全额退款进度均由原订单裁决。
+发件箱提交后立即异步首投，使用独立 8 线程和 256 项队列。单 Broker 必须实际启用同步刷盘，发送需取得 `SEND_OK` 才记录发布时间。默认由一个线程合批更新，最多 32 条或等待 100 ms。首投、写回失败或重启后按稳定事件 ID 恢复。出票消费和待履约巡检复用原单裁决。巡检直接出票或在到达入场截止时原子返桶并登记全额退款。运行参数由 `bethere.payment.outbox.*` 和 `bethere.recovery.issue-ticket.*` 配置，实际值写入启动回执。
+
+独立的 [mock-channel](mock-channel/README.md) 在进程内保存支付、关单、退款和回调事实，重启后账本清空。默认回调平台的 `/api/payment-notifications`。平台完成资金确认、核实一致的已提交实收或持久登记异常证据后返回 204。同号通知冲突保留原文并触发主动查单。变更平台端口时一并修改 `BETHERE_CALLBACK_URL`。票务部署的 `.env` 可通过 `BETHERE_MOCK_ENV_FILE` 加载独立的 Mock 模拟耗时、故障、回调预算和评测凭据。
 
 ## 取票与验票
 

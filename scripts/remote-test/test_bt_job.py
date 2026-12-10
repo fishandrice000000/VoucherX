@@ -47,8 +47,7 @@ class ConsumerProfileSelection(unittest.TestCase):
             out = runner / "results/example"
             out.mkdir(parents=True)
             args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "split32",
-                    "--platform-cpus", "8", "--lock-order-resources", "48", "48", "--fixed-admission-rate", "150",
-                    "--registration-mode", "adaptive", "--registration-workers", "4", "--purchase-handoff", "broker"]
+                    "--platform-cpus", "8", "--lock-order-resources", "48", "48", "--fixed-admission-rate", "150"]
             with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
                   patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
                   patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
@@ -63,31 +62,30 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual([48, 48], profile["lockOrderResources"])
             self.assertEqual(8, trial.call_args.kwargs["platform_cpus"])
             self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
-            self.assertEqual("adaptive", trial.call_args.kwargs["registration_mode"])
-            self.assertEqual(4, trial.call_args.kwargs["registration_workers"])
-            self.assertEqual("broker", trial.call_args.kwargs["purchase_handoff"])
 
-    def test_broker_handoff_only_supports_first_formal_trial(self):
+    def test_retired_registration_and_handoff_flags_are_rejected(self):
         import sys
         import bt_job
-        for number, kind in (("2", "formal"), ("all", "formal"), ("1", "prerun")):
-            argv = ["bt_job", "--batch", "bt-002", "--trial", number, "--kind", kind, "--purchase-handoff", "broker"]
+        for flag, value in (("--registration-mode", "adaptive"), ("--registration-workers", "4"),
+                            ("--purchase-handoff", "broker")):
+            argv = ["bt_job", "--batch", "bt-002", "--trial", "1", flag, value]
             with self.subTest(argv=argv), patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
                 bt_job.main()
             self.assertEqual(2, exc.exception.code)
 
-    def test_registration_workers_require_adaptive_first_formal_trial_and_positive_integer(self):
-        import sys
-        import bt_job
-        for number, mode, count in (("1", None, "4"), ("1", "single", "4"), ("1", "adaptive", "0"),
-                                    ("1", "adaptive", "-1"), ("1", "adaptive", "2147483648"),
-                                    ("2", "adaptive", "4"), ("all", "adaptive", "4")):
-            argv = ["bt_job", "--batch", "bt-002", "--trial", number, "--registration-workers", count]
-            if mode:
-                argv.extend(["--registration-mode", mode])
-            with self.subTest(argv=argv), patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
-                bt_job.main()
-            self.assertEqual(2, exc.exception.code)
+    def test_historical_lock_retry_fault_and_pending_replay_use_the_old_source(self):
+        from bt_job import current_trial
+        from bt_plan import trial_config
+        with self.assertRaises(ValueError):
+            current_trial(trial_config("bt-006", 2))
+        with self.assertRaises(ValueError):
+            current_trial(trial_config("bt-001", 1, "directed", "dual-accepted"))
+        self.assertEqual("notice-recovery", current_trial(trial_config("bt-006", 1, "directed", "notice-recovery"))["case"])
+        old = trial_config("bt-005", 1)
+        current = current_trial(old)
+        self.assertIn("bethere.recovery.lock-order.scan-delay", old["app"])
+        self.assertNotIn("bethere.recovery.lock-order.scan-delay", current["app"])
+        self.assertEqual(old["load"], current["load"])
 
     def test_fixed_rate_rejects_invalid_values_and_other_trials_before_deploy(self):
         import sys
@@ -137,12 +135,12 @@ class TopicReadiness(unittest.TestCase):
                 self.assertEqual(synchronous, message.get("signedApplication", False))
                 self.assertEqual(synchronous, message.get("waitStoreMsgOK", False))
 
-    def test_only_broker_handoff_changes_flush_and_readback_must_confirm_it(self):
+    def test_default_broker_uses_one_sync_flush_value_and_checks_the_readback(self):
         import json
         from bt_job import broker_configuration, check_synchronous_broker
-        base = "listenPort=11911\n"
-        self.assertEqual("listenPort=32911\n", broker_configuration(base, False))
-        self.assertEqual("listenPort=32911\nflushDiskType=SYNC_FLUSH\n", broker_configuration(base, True))
+        for base in ("listenPort=11911\n", "listenPort=11911\nflushDiskType=ASYNC_FLUSH\n",
+                     "listenPort=11911\nflushDiskType=SYNC_FLUSH\n"):
+            self.assertEqual("listenPort=32911\nflushDiskType=SYNC_FLUSH\n", broker_configuration(base))
         for actual, expected in (("flushDiskType   =  SYNC_FLUSH", "SYNC_FLUSH"),
                                  ("flushDiskType = ASYNC_FLUSH", None),
                                  ("flushDiskType = SYNC_FLUSH\nflushDiskType = ASYNC_FLUSH", None)):
@@ -154,6 +152,19 @@ class TopicReadiness(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "SYNC_FLUSH"):
                         check_synchronous_broker(["docker", "compose"], raw)
+
+    def test_old_platform_jars_are_rejected_by_runtime_readback(self):
+        import json
+        from bt_job import check_platform_outcome_store
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "platform.log"
+            settings = {"bethere.purchase.handoff": "broker"}
+            log.write_text("BETHERE_RUNTIME_SETTINGS " + json.dumps({"settings": settings}) + "\n")
+            with self.assertRaises(RuntimeError):
+                check_platform_outcome_store(log)
+            settings["bethere.purchase.outcome-store"] = "ticket_order"
+            log.write_text("BETHERE_RUNTIME_SETTINGS " + json.dumps({"settings": settings}) + "\n")
+            self.assertEqual("ticket_order", check_platform_outcome_store(log))
 
     def test_cold_admin_and_route_can_recover(self):
         def result(code, output=""):

@@ -112,7 +112,7 @@ def main():
           LEFT JOIN performance_schema.session_connect_attrs ba ON ba.PROCESSLIST_ID=bt.PROCESSLIST_ID AND ba.ATTR_NAME='bt_pool'
           LEFT JOIN performance_schema.events_statements_current ws ON ws.THREAD_ID=wt.THREAD_ID
           LEFT JOIN performance_schema.events_statements_history bs ON bs.THREAD_ID=b.THREAD_ID AND bs.EVENT_ID=b.EVENT_ID
-          WHERE l.OBJECT_SCHEMA='bethere' AND l.OBJECT_NAME IN ('purchase_request','ticket_order','ticket_payment',
+          WHERE l.OBJECT_SCHEMA='bethere' AND l.OBJECT_NAME IN ('ticket_order','ticket_payment',
           'ticket_payment_notice','ticket_payment_attempt','inventory_bucket')),
           'connections',(SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME='Threads_connected'));"""
         return query(platform, sql)

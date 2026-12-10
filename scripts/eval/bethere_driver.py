@@ -15,6 +15,8 @@ import time
 from urllib import error, parse, request
 import uuid
 
+RECEIPT_HEADER = "X-BeThere-Receipt"
+
 
 def write_json(path, value):
     with path.open("x", encoding="utf-8") as output:
@@ -43,14 +45,21 @@ class Driver:
         self.output = output
         self.deadline = deadline
         self.lock = threading.Lock()
+        self.purchase_receipts = {}
 
     def call(self, r, method, path, token_env, data=None, *, submission_no=None, post_attempt=None, planned_ns=None):
         token = os.environ[token_env]
         body = None if data is None else json.dumps(data).encode()
-        outgoing = request.Request(self.base_url + path, data=body, method=method,
-                                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        key = (token_env, r)
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        if method == "GET" and path == f"/api/purchase-requests/{r}":
+            with self.lock:
+                if purchase_receipt := self.purchase_receipts.get(key):
+                    headers[RECEIPT_HEADER] = purchase_receipt
+        outgoing = request.Request(self.base_url + path, data=body, method=method, headers=headers)
         start = time.time_ns()
         received = None
+        accepted_receipt = None
         try:
             try:
                 reply = request.urlopen(outgoing, timeout=4)
@@ -59,6 +68,8 @@ class Driver:
             with reply:
                 received = reply.headers.get("X-BeThere-Received-At")
                 code, raw = reply.status, reply.read()
+                if code == 202 and method == "POST" and path.endswith("/purchase-requests"):
+                    accepted_receipt = reply.headers.get(RECEIPT_HEADER)
         except (error.URLError, OSError, http.client.HTTPException) as failure:
             code, raw = 0, str(failure).encode()
         end = time.time_ns()
@@ -71,6 +82,11 @@ class Driver:
         if submission_no is not None:
             receipt.update(submissionNo=submission_no, postAttempt=post_attempt, plannedNs=planned_ns)
         with self.lock:
+            if accepted_receipt and isinstance(result, dict) and result.get("requestId") == r:
+                self.purchase_receipts[key] = accepted_receipt
+                receipt["receiptReceived"] = True
+            if RECEIPT_HEADER in headers:
+                receipt["receiptSent"] = True
             with (self.output / "http.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(receipt, ensure_ascii=False) + "\n")
         return code, result

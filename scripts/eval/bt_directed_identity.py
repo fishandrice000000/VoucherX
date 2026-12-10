@@ -51,7 +51,7 @@ class IdentityCases:
         else:
             check(receipt["status"] == 200 and body.get("requestId") == left["requestId"], receipt)
         db = await self.e.stores.witness(right, session, 1, redis=True)
-        check(db["db"]["requests"] == 0 and db["db"]["orders"] == 0 and db["db"]["tickets"] == 0, db)
+        check(db["db"]["outcomes"] == 0 and db["db"]["orders"] == 0 and db["db"]["tickets"] == 0, db)
         self.save("device-" + stage, right=right["requestId"], left=left["requestId"], receipt=body, db=db)
         return body
 

@@ -63,8 +63,13 @@ def overlap(events, prefix, ids):
     )
 
 
+def acceptance_time(s, row):
+    return row.get("mqAcceptedNs") if getattr(s, "order_outcomes", False) else row["acceptedCommitNs"]
+
+
 def target_tests(s, stages):
     batch = s.batch
+    order_outcomes = getattr(s, "order_outcomes", False)
     broker = read_broker(s) if batch != "bt-005" else {}
     witness = group(s.rows("client/witness.jsonl"), "requestId")
     outgoing = (
@@ -87,12 +92,12 @@ def target_tests(s, stages):
         pending = [
             r
             for r in witness_rows
-            if (db := r.get("db", {})).get("requests") == 1
-            and db.get("status") == "PENDING"
+            if ((db := r.get("db", {})).get("outcomes") == 0 if order_outcomes
+                else db.get("requests") == 1 and db.get("status") == "PENDING")
             and db.get("orders") == db.get("tickets") == 0
         ]
         lock = stage["lockCommitNs"]
-        accepted = stage["acceptedCommitNs"]
+        accepted = acceptance_time(s, stage)
         msgs = [m for m in broker.get(rid, ()) if m["kind"] == "LOCK_ORDER"]
         first_messages = [m for m in msgs if m["origin"] == "first"]
         retries = [m for m in msgs if m["origin"] == "retry"]
@@ -103,7 +108,7 @@ def target_tests(s, stages):
         debits = [e for e in ev["bucket_update"] if e.get("affected")]
         if len(debits) != 1 or debits[0]["bucket"] != stage["sourceBucket"] or debits[0]["affected"] != 1:
             s.problem("target-original-bucket-update", rid, len(debits))
-        if len(ev["accepted"]) != 1:
+        if len(ev["accepted"]) != 1 and not (order_outcomes and batch == "bt-005" and not ev["accepted"]):
             s.problem("target-acceptance-count", rid, len(ev["accepted"]))
         if batch == "bt-001":
             repeats = [x for x in calls if action_lane(x) == "repeat"]
@@ -150,7 +155,7 @@ def target_tests(s, stages):
                 or any(tx["atNs"] < release for tx in ev["lock_tx_start"])
             ):
                 s.problem("gate-release-missing-or-early", rid)
-            if len(ev["first_queued"]) != 1 or len(first_messages) != 1:
+            if (not order_outcomes and len(ev["first_queued"]) != 1) or len(first_messages) != 1:
                 s.problem("target-first-enqueue-count", rid, len(first_messages))
             durations["releaseToLockMs"].append(delta_ms(lock, release))
             if not (
@@ -168,7 +173,7 @@ def target_tests(s, stages):
             before = [
                 w
                 for w in witness_rows
-                if w.get("db", {}).get("requests") == 0
+                if w.get("db", {}).get("outcomes" if order_outcomes else "requests") == 0
                 and w["db"].get("orders") == w["db"].get("tickets") == 0
                 and w.get("redis")
             ]
@@ -178,7 +183,7 @@ def target_tests(s, stages):
                 w = before[0]
                 rr = w["redis"]
                 orig = s.new_plan[rid]
-                req = s.requests.get(rid, {})
+                req = (s.decisions if order_outcomes else s.requests).get(rid, {})
                 active = f"{req.get('session_id')}:{rr.get('version')}:{orig['accountId']}"
                 if (
                     rr.get("owner") != rid
@@ -306,7 +311,7 @@ def target_tests(s, stages):
             elif (
                 len(first_messages) != 1
                 or ev["first_skipped"]
-                or not ev["first_queued"]
+                or (not order_outcomes and not ev["first_queued"])
                 or attempts["first"] != 1
             ):
                 s.problem("normal-first-send-unproven", rid)
@@ -329,7 +334,7 @@ def target_tests(s, stages):
     if batch == "bt-006":
         s.extra["lockDelayByGroupMs"] = {
             name: distribution(
-                delta_ms(r["lockCommitNs"], r["acceptedCommitNs"]) for rid, r in stages.items() if rid in keys
+                delta_ms(r["lockCommitNs"], acceptance_time(s, r)) for rid, r in stages.items() if rid in keys
             )
             for name, keys in (
                 ("targets", s.targets),
@@ -369,7 +374,7 @@ def lock_window(s, stages, start, end):
         "acceptedStarts": len(arrivals_in),
         "visibleLockMs": user,
         "acceptedToLockMs": distribution(
-            delta_ms(r["lockCommitNs"] or r["dbDecidedNs"], r["acceptedCommitNs"])
+            delta_ms(r["lockCommitNs"] or r["dbDecidedNs"], acceptance_time(s, r))
             for r in arrivals_in.values()
         ),
         "unknown": sorted(rid for rid, r in arrivals_in.items() if not r["seenLockNs"]),
@@ -443,8 +448,7 @@ def random_workload(s, rows):
         old = {
             k: r
             for k, r in rows.items()
-            if r["acceptedCommitNs"]
-            and r["acceptedCommitNs"] < end
+            if (at := acceptance_time(s, r)) and at < end
             and (r["lockCommitNs"] or r["dbDecidedNs"] or float("inf")) >= end
         }
         s.extra["pendingAtRelease"] = (
@@ -469,7 +473,8 @@ def random_workload(s, rows):
                 windows[f"{segment['band']}-{segment['start_seconds']}"] = lock_window(
                     s, rows, start, start + segment["seconds"] * NS
                 )
-        sid = next((s.requests[r]["session_id"] for r in s.new_plan if r in s.requests), None)
+        originals = s.decisions if getattr(s, "order_outcomes", False) else s.requests
+        sid = next((originals[r]["session_id"] for r in s.new_plan if r in originals), None)
         published = next((r for r in s.platform["sessions"] if r["id"] == sid), {})
         buckets = [r for r in s.platform["buckets"] if r["session_id"] == sid]
         if len(buckets) != s.trial["fixtures"]["buckets"] or published.get("bucket_count") != len(buckets):
@@ -793,7 +798,9 @@ def fallback(s):
     s.extra["calibration"] = calibration
     s.extra["lookupBudget"] = permits
     for row in s.purchases:
-        if row["requestId"] in s.requests and s.requests[row["requestId"]].get("accepted_at") is not None:
+        rid = row["requestId"]
+        if (s.event_by_request[rid]["accepted"] if getattr(s, "order_outcomes", False)
+                else s.requests.get(rid, {}).get("accepted_at") is not None):
             s.problem("accepted-new-during-redis-outage", row["requestId"], business=True)
 
 
@@ -907,8 +914,7 @@ def breaker(s, stages):
         old_claims = {
             rid: r
             for rid, r in stages.items()
-            if r["acceptedCommitNs"]
-            and r["acceptedCommitNs"] < end
+            if (at := acceptance_time(s, r)) and at < end
             and (r["lockCommitNs"] or r["failureCommitNs"] or end) >= end
         }
         pending_issues = {

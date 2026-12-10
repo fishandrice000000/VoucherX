@@ -66,10 +66,10 @@ class Stores:
         rid = str(uuid.UUID(row["requestId"]))
         i = int(row["accountId"])
         q = f"UUID_TO_BIN('{rid}')"
-        statement = f"""SELECT JSON_OBJECT('requests',COUNT(*),'status',MAX(status),'acceptedAt',MAX(accepted_at),
-        'nextRetryAt',MAX(next_retry_at),'orders',(SELECT COUNT(*) FROM ticket_order WHERE purchase_request_id={q}),
+        statement = f"""SELECT JSON_OBJECT('outcomes',COUNT(*),'status',MAX(status),'lockDecidedAt',MAX(lock_decided_at),
+        'orders',COUNT(CASE WHEN status NOT IN ('LOCK_FAILED','REQUEST_CLOSED') THEN 1 END),
         'tickets',(SELECT COUNT(*) FROM electronic_ticket t JOIN ticket_order o ON t.order_id=o.id WHERE o.purchase_request_id={q}),
-        'dbTime', UNIX_TIMESTAMP(NOW(6))) FROM purchase_request WHERE request_id={q}"""
+        'dbTime', UNIX_TIMESTAMP(NOW(6))) FROM ticket_order WHERE purchase_request_id={q}"""
         receipt = dict(
             requestId=rid,
             accountId=i,
@@ -94,6 +94,17 @@ class Stores:
         receipt["db"] = json.loads(await self.sql(statement))
         receipt["observedNs"] = time.time_ns()
         return receipt
+
+    async def missing_decisions(self, originals):
+        """读回确切的原号，确保阶段基线已包含所有明确受理的裁决。"""
+        pending = []
+        for pos in range(0, len(originals), 1024):
+            chunk = originals[pos:pos + 1024]
+            values = ",".join(f"UUID_TO_BIN('{uuid.UUID(rid)}')" for rid in chunk)
+            found = set((await self.sql("SELECT BIN_TO_UUID(purchase_request_id) FROM ticket_order "
+                                        f"WHERE purchase_request_id IN ({values}) AND lock_decided_at IS NOT NULL")).splitlines())
+            pending.extend(rid for rid in chunk if rid not in found)
+        return pending
 
 
 async def wait_for_admission(d, session):
@@ -229,7 +240,7 @@ async def payment_states(stores, condition):
         FROM ticket_order o LEFT JOIN ticket_payment p ON p.order_id=o.id
         LEFT JOIN ticket_payment_attempt a ON a.payment_id=p.payment_id AND a.attempt_id=p.current_attempt
         LEFT JOIN electronic_ticket t ON t.order_id=o.id LEFT JOIN ticket_refund f ON f.order_id=o.id
-        WHERE {condition} ORDER BY o.id"""
+        WHERE ({condition}) AND o.status NOT IN ('LOCK_FAILED','REQUEST_CLOSED') ORDER BY o.id"""
     return [json.loads(line) for line in (await stores.sql(statement)).splitlines()]
 
 

@@ -23,6 +23,26 @@ PLATFORM = {
     "tickets": ("electronic_ticket", "id order_id session_id account_id issued_at"),
     "checkins": ("ticket_checkin", "ticket_id organizer_id request_no checked_in_at"),
 }
+OUTCOME_STORE = "ticket_order"
+OUTCOME_SETTING = "bethere.purchase.outcome-store"
+NON_ORDER_STATES = frozenset(("LOCK_FAILED", "REQUEST_CLOSED"))
+OUTCOME_PLATFORM = {key: table for key, table in PLATFORM.items() if key != "requests"}
+order_table, order_columns = PLATFORM["orders"]
+OUTCOME_PLATFORM["orders"] = (order_table, order_columns
+                              + " reservation_version arrived_at lock_decided_at failure_reason winning_request_id qualification")
+OUTCOME_PLATFORM["dead_letters"] = ("lock_dead_letter", "dlq queue_offset message_id request_id source_round claimed_round state due_at")
+
+
+def payable_orders(rows):
+    return [row for row in rows if row["status"] not in NON_ORDER_STATES]
+
+
+def outcome_status(row):
+    if not row:
+        return None
+    return {"LOCK_FAILED": "FAILED", "REQUEST_CLOSED": "CLOSED"}.get(row["status"], "SUCCEEDED")
+
+
 CHANNEL = {
     "channel": ("channel_payment", "payment_id order_id amount_cents deadline status transaction_id received_cents paid_at refund_id refunded_cents refunded_at"),
     "channel_attempts": ("channel_attempt", "payment_id attempt_id result"),
@@ -38,6 +58,8 @@ def query(table, columns, kind):
             expression = f"BIN_TO_UUID({name})"
         elif name in ("attempt_id", "request_no"):
             expression = f"CONVERT({name} USING utf8mb4)"
+        elif table == "lock_dead_letter" and name == "due_at":
+            expression = "UNIX_TIMESTAMP(due_at)"
         fields.extend((f"'{name}'", expression))
     return f"SELECT '{kind}', JSON_OBJECT({', '.join(fields)}) FROM {table};"
 
@@ -87,7 +109,7 @@ def capture(args):
         cmd.extend(["-f", str(args.compose_override)])
     clocks = {}
     migrations = {}
-    for role, service, tables in (("platform", "mysql", PLATFORM), ("channel", args.channel_service, CHANNEL)):
+    for role, service, tables in (("platform", "mysql", OUTCOME_PLATFORM), ("channel", args.channel_service, CHANNEL)):
         run = cmd + ["exec", "-T", service, "sh", "-ec",
                      'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --unbuffered --batch --raw --skip-column-names --default-character-set=utf8mb4 -u "$MYSQL_USER" "$MYSQL_DATABASE"']
         clocks[role] = sample_db_clock(run)
@@ -148,7 +170,7 @@ def save(path, value):
         json.dump(value, stream, ensure_ascii=False, indent=2, default=str)
 
 
-def verify(platform, channel, permitted_refunds=()):
+def verify(platform, channel, permitted_refunds=(), *, order_outcomes=False):
     problems = []
     def fail(kind, *ids):
         problems.append({"issue": kind, "ids": list(ids)})
@@ -163,8 +185,9 @@ def verify(platform, channel, permitted_refunds=()):
         return group
 
     sessions = index(platform["sessions"], "id", "session")
-    requests = index(platform["requests"], "request_id", "request")
-    orders = index(platform["orders"], "id", "order")
+    requests = index(platform.get("requests", ()), "request_id", "request")
+    order_rows = platform["orders"]
+    orders = index(payable_orders(order_rows) if order_outcomes else order_rows, "id", "order")
     tickets = index(platform["tickets"], "order_id", "ticket-for-order")
     ticket_ids = index(platform["tickets"], "id", "ticket")
     receipts = index(platform["checkins"], "ticket_id", "checkin")
@@ -198,10 +221,13 @@ def verify(platform, channel, permitted_refunds=()):
             fail("successful-attempt-without-receipt", p)
     held, locked = Counter(), Counter()
     active = set()
+    rejected = []
+    if order_outcomes:
+        rejected = verify_outcomes(order_rows, orders, sessions, tickets, payments, refunds, channel["channel"], fail)
     for o in orders.values():
         oid, sid, aid = o["id"], o["session_id"], o["account_id"]
         r = requests.get(o["purchase_request_id"])
-        if r is None or (r["session_id"], r["account_id"], r["status"]) != (sid, aid, "SUCCEEDED"):
+        if not order_outcomes and (r is None or (r["session_id"], r["account_id"], r["status"]) != (sid, aid, "SUCCEEDED")):
             fail("order-request-mismatch", oid, o["purchase_request_id"])
         if sid not in sessions:
             fail("order-without-session", oid, sid)
@@ -331,13 +357,59 @@ def verify(platform, channel, permitted_refunds=()):
             fail("checkin-before-issuance", r["ticket_id"], r["request_no"])
     for missing in expected_refunds - {r["order_id"] for r in paid if r["status"] == "REFUNDED"}:
         fail("expected-refund-missing", missing)
-    return {"issues": problems, "bucketBalances": bucket_balances, "sessionBalances": session_balances, "sessions": len(sessions), "accepted": sum(r["accepted_at"] is not None for r in requests.values()),
+    result = {"issues": problems, "bucketBalances": bucket_balances, "sessionBalances": session_balances, "sessions": len(sessions),
             "ordersLocked": len(orders), "channelPayments": len(paid), "channelPaidCents": sum(r["received_cents"] for r in paid if r["received_cents"] is not None),
             "platformConfirmed": sum(p["confirmed_at"] is not None for p in payments.values()),
             "platformConfirmedCents": sum(p["received_cents"] or 0 for p in payments.values() if p["confirmed_at"] is not None),
             "tickets": len(ticket_ids), "checkins": len(receipts), "channelRefunds": len(channel_refunds),
             "channelRefundedCents": sum(r["refunded_cents"] for r in channel_refunds if r["refunded_cents"] is not None),
             "platformRefundedCents": sum(r["amount_cents"] for r in refunds.values() if r["refunded_at"] is not None)}
+    if order_outcomes:
+        result["lockDecisions"] = {"succeeded": len(orders), "failed": sum(r["status"] == "LOCK_FAILED" for r in rejected),
+                                   "requestClosed": sum(r["status"] == "REQUEST_CLOSED" for r in rejected)}
+    else:
+        result["accepted"] = sum(r["accepted_at"] is not None for r in requests.values())
+    return result
+
+
+def verify_outcomes(rows, orders, sessions, tickets, payments, refunds, channel, fail):
+    """核对裁决行字段和拒绝行的副作用。只有成功裁决进入支付及库存账。"""
+    winners = {row["purchase_request_id"]: row for row in orders.values()}
+    channel_orders = {row["order_id"] for row in channel}
+    rejected = []
+    seen_ids, seen_originals = set(), set()
+    for row in rows:
+        rid, oid = row["purchase_request_id"], row["id"]
+        if rid in seen_originals:
+            fail("duplicate-order-outcome-for-original", rid)
+        if oid in seen_ids:
+            fail("duplicate-order-outcome-id", oid)
+        seen_ids.add(oid)
+        seen_originals.add(rid)
+        status = row["status"]
+        version, arrived, decided = (row.get(k) for k in ("reservation_version", "arrived_at", "lock_decided_at"))
+        if (not rid or row["session_id"] not in sessions or not row["account_id"] or not version or version <= 0
+                or decided is None or (arrived is None) != (status == "REQUEST_CLOSED")
+                or (arrived is not None and decided is not None and arrived > decided)):
+            fail("invalid-order-outcome", rid, oid)
+        if status not in NON_ORDER_STATES:
+            if (any(row.get(key) is None for key in ("source_bucket_no", "price_cents", "payment_deadline", "locked_at"))
+                    or row.get("failure_reason") is not None or row.get("winning_request_id") is not None):
+                fail("invalid-successful-order-outcome", rid, oid)
+            continue
+        rejected.append(row)
+        if (any(row.get(key) is not None for key in
+                ("source_bucket_no", "price_cents", "payment_deadline", "locked_at", "returned_at", "ticket_id",
+                 "payment_window_seconds", "next_retry_at", "return_sync_due", "qualification"))
+                or oid in tickets or oid in payments or oid in refunds or oid in channel_orders):
+            fail("rejected-lock-outcome-has-order-effects", rid, oid)
+        if status == "LOCK_FAILED" and not row.get("failure_reason"):
+            fail("failed-lock-outcome-without-reason", rid)
+        if row.get("failure_reason") == "ALREADY_ORDERED" or row.get("winning_request_id") is not None:
+            winner = winners.get(row.get("winning_request_id"))
+            if (not winner or (winner["account_id"], winner["session_id"]) != (row["account_id"], row["session_id"])):
+                fail("incorrect-original-winner", rid, row.get("winning_request_id"))
+    return rejected
 
 
 
@@ -376,7 +448,7 @@ def confirmation_events(platform, channel, clocks, skew_ms):
     return events
 
 
-def stages(platform, channel, client, clocks, skew_ms, recoveries=None):
+def stages(platform, channel, client, clocks, skew_ms, recoveries=None, *, order_outcomes=False):
     """按已冻结的原号合并三份回执，未知边界保留为空。"""
     run = json.loads((client / "run.json").read_text())
     plans = json.loads((client / "plan.json").read_text())
@@ -390,8 +462,10 @@ def stages(platform, channel, client, clocks, skew_ms, recoveries=None):
     for line in (client / "http.jsonl").read_text().splitlines():
         row = json.loads(line)
         http[row["requestId"]].append(row)
-    requests = {r["request_id"]: r for r in platform["requests"]}
-    orders = {o["purchase_request_id"]: o for o in platform["orders"]}
+    requests = {r["request_id"]: r for r in platform.get("requests", ())}
+    decisions = {o["purchase_request_id"]: o for o in platform["orders"]} if order_outcomes else {}
+    order_rows = payable_orders(platform["orders"]) if order_outcomes else platform["orders"]
+    orders = {o["purchase_request_id"]: o for o in order_rows}
     tickets = {t["order_id"]: t for t in platform["tickets"]}
     payments = {p["order_id"]: p for p in platform["payments"]}
     channels = {c["payment_id"]: c for c in channel["channel"]}
@@ -425,7 +499,8 @@ def stages(platform, channel, client, clocks, skew_ms, recoveries=None):
                                              "serverReceivedAt": v.get("serverReceivedAt")} for v in matching]})
         details = [v for v in calls if v["status"] in (200, 202) and isinstance(v["body"], dict)
                    and v["body"].get("requestId") == rid]
-        if any(v["status"] == 202 for v in posts) and r.get("accepted_at") is None:
+        decision = decisions.get(rid, {})
+        if any(v["status"] == 202 for v in posts) and not (decision if order_outcomes else r.get("accepted_at") is not None):
             issues.append({"issue": "client-accepted-without-durable-request", "ids": [rid]})
         for v in details:
             seen = v["body"].get("order") or {}
@@ -462,7 +537,8 @@ def stages(platform, channel, client, clocks, skew_ms, recoveries=None):
             "submissions": planned_posts,
             "submittedCalls": len(posts), "observedServerReceipts": sum(v.get("serverReceivedAt") is not None for v in posts),
             "firstPostServerReceivedAt": next((v["serverReceivedAt"] for v in posts if v.get("serverReceivedAt")), None),
-            "reservedArrivalSeconds": r.get("arrived_at"), "acceptedSeconds": r.get("accepted_at"), "lockedSeconds": o.get("locked_at"),
+            "reservedArrivalSeconds": (decision if order_outcomes else r).get("arrived_at"),
+            "acceptedSeconds": r.get("accepted_at"), "lockedSeconds": o.get("locked_at"),
             "firstObservedLockResultNs": first_lock, "firstLockResultNs": None if resumed else first_lock,
             "firstPaymentSentNs": clicked, "paidSeconds": paid_at, **confirmations.get(oid, {}),
             "faultClearedNs": cleared, "firstResolvedAfterRecoveryNs": first_resolved,
@@ -473,6 +549,9 @@ def stages(platform, channel, client, clocks, skew_ms, recoveries=None):
             "confirmToIssueMs": elapsed_ms(t.get("issued_at"), p.get("confirmed_at")),
             "paidToVisibleMs": elapsed_ms(Decimal(original_ticket_seen).scaleb(-9), paid_at)
                              if clock_ok and original_ticket_seen else None})
+        if order_outcomes:
+            result[-1]["lockDecidedSeconds"] = decision.get("lock_decided_at")
+            result[-1]["lockDecision"] = outcome_status(decision)
     return {"issues": issues, "crossClockAccepted": clock_ok, "clockToleranceMs": skew_ms, "clockBoundsMs": clocks,
             "planned": len(plans), "sent": sum(x["submittedCalls"] for x in result),
             "originalRequests": len(result), "sentOriginalRequests": sum(x["sentNs"] is not None for x in result),
@@ -520,18 +599,22 @@ def main():
             return data
         return json.loads((args.directory / (source + ".json")).read_text(), object_hook=seconds)
     platform, channel = read("platform"), read("channel")
-    report = verify(platform, channel, args.expected_refund)
+    deployment = args.directory / "deployment.json"
+    settings = read("deployment").get("settings", {}).get("platform", {}).get("settings", {}) if deployment.is_file() else {}
+    order_outcomes = settings.get(OUTCOME_SETTING) == OUTCOME_STORE
+    report = verify(platform, channel, args.expected_refund, order_outcomes=order_outcomes)
     clocks = read("clocks")
     report["confirmationEvents"] = list(confirmation_events(platform, channel, clocks, args.clock_tolerance_ms).values())
     if args.client:
         recoveries = json.loads(args.recovery_events.read_text()) if args.recovery_events else None
-        report["stages"] = stages(platform, channel, args.client, clocks, args.clock_tolerance_ms, recoveries)
+        report["stages"] = stages(platform, channel, args.client, clocks, args.clock_tolerance_ms, recoveries,
+                                  order_outcomes=order_outcomes)
         report["issues"].extend(report["stages"]["issues"])
     if args.window:
         begin, end = args.window
         if end <= begin:
             cli.error("计量窗口结束时刻须晚于开始时刻")
-        locked = sum(begin <= r["locked_at"] < end for r in platform["orders"])
+        locked = sum(begin <= r["locked_at"] < end for r in payable_orders(platform["orders"]))
         issued = sum(begin <= r["issued_at"] < end for r in platform["tickets"])
         report["window"] = {"begin": begin, "end": end, "locks": locked, "issues": issued,
                             "locksPerSecond": locked/(end-begin), "issuesPerSecond": issued/(end-begin)}

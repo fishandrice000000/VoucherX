@@ -108,7 +108,7 @@ async def fixtures(d, stores, t, rows):
 
 
 class Experiment:
-    def __init__(self, d, stores, t, session, version, out, *, broker_handoff=False):
+    def __init__(self, d, stores, t, session, version, out):
         self.d, self.stores, self.t, self.session, self.version, self.out = (
             d,
             stores,
@@ -118,7 +118,6 @@ class Experiment:
             out,
         )
         self.following = {}
-        self.broker_handoff = broker_handoff
         self.unresolved = set()
         self.failures = []
         self.payments = {}
@@ -130,6 +129,7 @@ class Experiment:
         self.outcomes = (out / "outcomes.jsonl").open("x")
         self.pending = set()
         self.late = []
+        self.warmup_accepted = []
         self.payment_window_task = None
 
     def observe_payment_window(self, planned_release_ns):
@@ -365,15 +365,18 @@ class Experiment:
             self.follow_once(r, False)
             return
         if resp["status"] not in (200, 202) or resp["body"].get("requestId") != rid:
-            if not resp["status"] or resp["body"].get("code") == "OUTCOME_UNKNOWN":
-                if self.broker_handoff and not resp.get("omitted"):
-                    # 送出过的未知请求继续按原号只读观察，发现订单时仍按原计划付款一次。
-                    self.follow_once(r, True, received=resp["returnedNs"])
+            if not resp.get("omitted") and (not resp["status"] or resp["body"].get("code") == "OUTCOME_UNKNOWN"):
+                # 送出过的未知请求继续按原号只读观察。仅购票业务原定付款时才付款。
+                if batch == "bt-004" and self.t["kind"] != "smoke":
+                    self.late.append(r)
                 else:
-                    self.unresolved.add(rid)
+                    self.follow_once(r, batch in ("bt-002", "bt-003") or self.t["kind"] == "smoke",
+                                     received=resp["returnedNs"])
             return
         if batch == "bt-004" and self.t["kind"] != "smoke":
             self.late.append(r)
+            if r["phase"] == "warmup":
+                self.warmup_accepted.append(rid)
             return
         pay = (
             batch in ("bt-002", "bt-003")
@@ -403,7 +406,7 @@ class Experiment:
             await self.d.call(
                 r, "fault-get", "GET", "/api/purchase-requests/" + r["requestId"], lane="witness"
             )
-        if b == "bt-001" and w["db"]["status"] == "PENDING" and w["db"]["orders"] == w["db"]["tickets"] == 0:
+        if b == "bt-001" and w["db"]["outcomes"] == w["db"]["orders"] == w["db"]["tickets"] == 0:
             rid = r["requestId"]
             planned = time.time_ns()
             await asyncio.gather(
@@ -454,7 +457,7 @@ async def execute(args):
     try:
         start = time.time_ns()
         session, version = await fixtures(d, stores, t, rows)
-        exp = Experiment(d, stores, t, session, version, out, broker_handoff=args.purchase_handoff == "broker")
+        exp = Experiment(d, stores, t, session, version, out)
         if t["kind"] == "directed":
             from bt_fixture_cases import run_case
 
@@ -488,9 +491,11 @@ async def execute(args):
         if b == "bt-004":
             await exp.close_tasks()
             # 预热积压排空后封存 SQL 探针、库存基线；正式窗口没有 GET。
-            for _ in range(120):
-                pending = await stores.sql("SELECT COUNT(*) FROM purchase_request WHERE status='PENDING'")
-                if pending == "0":
+            pending = exp.warmup_accepted
+            limit = time.monotonic() + 30
+            while time.monotonic() < limit:
+                pending = await stores.missing_decisions(pending)
+                if not pending:
                     break
                 await asyncio.sleep(0.25)
             else:
@@ -622,7 +627,8 @@ async def execute(args):
             while time.time() < limit:
                 if (
                     await stores.sql(
-                        "SELECT COUNT(*) FROM ticket_order WHERE returned_at IS NULL AND ticket_id IS NULL"
+                        "SELECT COUNT(*) FROM ticket_order WHERE returned_at IS NULL AND ticket_id IS NULL "
+                        "AND status NOT IN ('LOCK_FAILED','REQUEST_CLOSED')"
                     )
                     == "0"
                 ):
@@ -689,7 +695,6 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--purchase-inflight", type=int)
     parser.add_argument("--payment-inflight", type=int)
-    parser.add_argument("--purchase-handoff", choices=("mysql", "broker"), default="mysql")
     args = parser.parse_args()
     if any(n is not None and n < 1 for n in (args.purchase_inflight, args.payment_inflight)):
         parser.error("在途槽位必须大于零")

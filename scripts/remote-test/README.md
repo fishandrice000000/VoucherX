@@ -88,7 +88,7 @@ scripts/remote-test/collect.sh "$JOB" 002-capacity-smoke
 
 票务应用复用同一 WSL 源码目录。部署配置使用 `~/voucherx-runner/state/bethere/`，Compose 项目使用 `bethere`。[票务启动方式与 API](../../README.md)提供独立端口、建表和发布入口。上文的券版演练与容量脚本按原归档提交使用。
 
-[票务 JVM 启动器](run-bethere.sh)读取该目录的外部配置，默认监听 18089。
+[票务 JVM 启动器](run-bethere.sh)读取该目录的外部配置，默认监听 18089。首次启动时在私有状态目录创建签名密钥，后续启动复用，并通过平台进程环境传递。
 
 [单笔功能冒烟](bethere-smoke.py)通过任务启动器运行，使用票务库的主办方 901 和观众 902，在独立部署目录保存本轮的购票原号及发布配置。
 
@@ -98,7 +98,7 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 
 渠道 Mock 的 Docker 构建上下文为独立 Maven 工程 `mock-channel/`。在 WSL 先打包该工程，再按[票务启动说明](../../README.md)启动专用 MySQL 和 Mock。
 
-单笔冒烟会在 WSL 启动并关闭一次平台 JVM。重复运行会读取同一夹具，重新验证原收款、原票及原验票回执。每次运行的 `ledger/verification.json` 保存逐笔资金和库存核对结果，`ledger/deployment.json` 保存两端 Flyway 版本、进程实际 CPU 掩码及启动预算。
+单笔冒烟先回读 Broker 实际刷盘类型，在 WSL 启动并关闭一次平台 JVM。购票收到 202 时核对凭据，并在原号 GET 带回。重复运行读取同一夹具，重新验证原收款、原票及原验票回执。每次的 `ledger/verification.json` 保存逐笔裁决、资金和库存，`ledger/deployment.json` 保存两端 Flyway 版本、进程实际 CPU 掩码及启动预算。
 
 票务验收结果按独立编号回收。例如 `scripts/remote-test/collect.sh "$JOB" bt-001-checkin bt-001-1` 写入 `eval/bt-001-checkin/raw/bt-001-1/`。回收要求任务日志及实际退出码齐全。只有实际试次产生后才在评测索引登记编号。[票务驱动、采集和逐单核对](../eval/README.md#bethere-购票驱动与账实核对)
 
@@ -128,6 +128,6 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 
 在 bt-002 正式第 1 场追加 `--fixed-admission-rate 150`，只把平台每秒补充的令牌数改为 150。省略时沿用 210。该参数不改变令牌桶容量、积压保护、冻结输入和试次矩阵。请求值写入 `runtime.json` 的 `requestedApp`，评分时与平台实际值核对。
 
-bt-002 健康固定侧正式第 1 场可追加 `--registration-mode adaptive`，专场默认使用 2 个购票写线程、每批最多 32 笔、等待上限 256。合批档追加 `--registration-workers 4` 可只把写线程改为 4，购票池上限不变。用 `--registration-mode single` 切回逐笔事务。评分对照请求与启动快照的四个配置值。省略时沿用应用默认值，历史归档不强制补字段。合批成功事件 `acceptance_batch` 按原号给出排队纳秒数，按批给出事务、Spring 提交阶段和从事务回调开始至事务退出的近似持连接时长。
+现行试次使用单 Broker 同步刷盘受理和 `ticket_order` 裁决。每场生成私有签名密钥和同步刷盘配置，发压前核对 Broker 实际值及应用启动回读。回收原件含刷盘回读、完整申请属性存在标记、凭证收发标记、终态裁决和死信恢复台账。[Broker 同步刷盘受理专项](../eval/bethere-experiments.md#broker-同步刷盘受理专项)
 
-同场使用 `--purchase-handoff broker` 可按 [Broker 同步刷盘受理专项](../eval/bethere-experiments.md#broker-同步刷盘受理专项)运行。每场生成私有签名密钥和同步刷盘配置，启动前核对运行中 Broker 的实际值。回收原件含刷盘回读、完整申请属性存在标记及凭证收发标记。
+历史购票合批对照按归档离线复算。历史锁票漏首投侧和依赖独立待锁申请的定向夹具需使用原版本复现。

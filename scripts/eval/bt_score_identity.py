@@ -350,24 +350,27 @@ class IdentityEvidence:
         rival = next(iter(witness["last-rival"]), {})
         returned = next(iter(witness["last-bucket-return"]), {})
         closed = next(iter(witness["last-closed"]), {})
+        order_outcomes = getattr(self.s, "order_outcomes", False)
+        snapshot_count = "outcomes" if order_outcomes else "requests"
+        originals = self.s.decisions if order_outcomes else self.s.requests
 
         self.require(
             "last-redis-only",
             body(abandoned).get("code") == "OUTCOME_UNKNOWN"
             and before.get("redis", {}).get("owner") == a
             and before.get("redis", {}).get("quota") == "0"
-            and before.get("db", {}).get("requests") == 0
+            and before.get("db", {}).get(snapshot_count) == 0
             and len(self.s.event_by_request[a]["reservation_reply_lost"]) == 1,
             a,
         )
         self.require(
             "last-rival-not-accepted",
-            b not in self.s.requests
+            b not in originals
             and all(
                 x.get("status") == 409 and body(x).get("code") == "NO_QUOTA_AVAILABLE" for x in (early, late)
             )
             and rival.get("requestId") == b
-            and rival.get("db", {}).get("requests") == 0,
+            and rival.get("db", {}).get(snapshot_count) == 0,
             a,
             b,
         )

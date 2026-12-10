@@ -44,6 +44,27 @@ def fixture():
 
 
 class TicketEvidenceTest(unittest.TestCase):
+    def test_order_outcomes_keep_failed_and_pre_acceptance_closed_rows_out_of_inventory_and_payments(self):
+        platform, channel = fixture()
+        del platform["requests"]
+        platform["orders"][0].update(reservation_version=3, arrived_at=1, lock_decided_at=2,
+                                     failure_reason=None, winning_request_id=None)
+        platform["orders"].extend([
+            dict(id=14, purchase_request_id="FAILED", account_id=1, session_id=5, reservation_version=3,
+                 arrived_at=2, lock_decided_at=3, status="LOCK_FAILED", failure_reason="ALREADY_ORDERED", winning_request_id="R"),
+            dict(id=15, purchase_request_id="CLOSED", account_id=2, session_id=5, reservation_version=3,
+                 lock_decided_at=3, status="REQUEST_CLOSED"),
+        ])
+        result = verify(platform, channel, order_outcomes=True)
+        self.assertEqual([], result["issues"])
+        self.assertEqual(1, result["ordersLocked"])
+        self.assertEqual({"succeeded": 1, "failed": 1, "requestClosed": 1}, result["lockDecisions"])
+        self.assertNotIn("accepted", result)
+        platform["orders"][1].update(price_cents=18000, winning_request_id="CLOSED")
+        issues = verify(platform, channel, order_outcomes=True)["issues"]
+        self.assertEqual({"rejected-lock-outcome-has-order-effects", "incorrect-original-winner"},
+                         {issue["issue"] for issue in issues})
+
     def test_saves_only_channel_faults_in_the_requested_window(self):
         start = datetime.fromisoformat("2026-12-09T00:00:00+00:00")
         first = {"time": "2026-12-08T23:59:59Z", "paymentId": "old", "mode": "UNAVAILABLE"}

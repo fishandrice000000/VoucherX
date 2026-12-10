@@ -10,7 +10,8 @@ import re
 from pathlib import Path
 import sys
 
-from bethere_ledger import CHANNEL, PLATFORM, clock_check, verify
+from bethere_ledger import (CHANNEL, OUTCOME_PLATFORM, OUTCOME_SETTING, OUTCOME_STORE, PLATFORM, clock_check,
+                            outcome_status, payable_orders, verify)
 
 NS = 1_000_000_000
 MS = 1_000_000
@@ -109,8 +110,14 @@ class Round:
         self.trial = read_json(root / "trial.json")
         self.batch = self.trial["batch"]
         runtime = root / "runtime.json"
-        self.broker_handoff = (runtime.is_file()
-                               and read_json(runtime).get("requestedApp", {}).get("bethere.purchase.handoff") == "broker")
+        runtime_data = read_json(runtime) if runtime.is_file() else {}
+        deployment_file = root / "snapshot/deployment.json"
+        deployment = read_json(deployment_file) if deployment_file.is_file() else {}
+        platform_settings = deployment.get("settings", {}).get("platform", {}).get("settings", {})
+        self.order_outcomes = (runtime_data.get("outcomeStore") == OUTCOME_STORE
+                               or platform_settings.get(OUTCOME_SETTING) == OUTCOME_STORE)
+        self.broker_handoff = (self.order_outcomes
+                               or runtime_data.get("requestedApp", {}).get("bethere.purchase.handoff") == "broker")
         self.poll_after_payment = self.trial["load"].get("pollAfterPayment", True)
         directed = self.trial["kind"] == "directed"
         self.case = self.file("client/case.json", {}) if directed else {}
@@ -147,10 +154,11 @@ class Round:
             elif name != "http_finished":
                 self.event[name].append(e)
                 self.event_by_request[str(e.get("requestId", e.get("businessId")))][name].append(e)
-        self.platform = self.file("snapshot/platform.json", {k: [] for k in PLATFORM})
+        platform_schema = OUTCOME_PLATFORM if self.order_outcomes else PLATFORM
+        self.platform = self.file("snapshot/platform.json", {k: [] for k in platform_schema})
         self.channel = self.file("snapshot/channel.json", {k: [] for k in CHANNEL})
         self.missing_tables = []
-        for db, name, schema in ((self.platform, "platform", PLATFORM), (self.channel, "channel", CHANNEL)):
+        for db, name, schema in ((self.platform, "platform", platform_schema), (self.channel, "channel", CHANNEL)):
             for table_name in schema.keys() - db.keys():
                 self.missing_tables.append((name, table_name))
                 self.problem("missing-snapshot-table", name, table_name)
@@ -163,8 +171,10 @@ class Round:
                             or key in ("deadline", "payment_deadline", "admission_start", "admission_end")
                         ):
                             row[key] = Decimal(str(value))
-        self.requests = index(self.platform["requests"], "request_id")
-        self.orders = index(self.platform["orders"], "purchase_request_id")
+        self.requests = index(self.platform.get("requests", ()), "request_id")
+        order_rows = self.platform["orders"]
+        self.decisions = index(order_rows, "purchase_request_id") if self.order_outcomes else {}
+        self.orders = index(payable_orders(order_rows) if self.order_outcomes else order_rows, "purchase_request_id")
         self.tickets = index(self.platform["tickets"], "order_id")
         self.pay = index(self.platform["payments"], "order_id")
         self.channels = index(self.channel["channel"], "payment_id")
@@ -321,7 +331,8 @@ class Round:
 
     def stages(self):
         stages = {}
-        if self.broker_handoff:
+        registration = {}
+        if self.broker_handoff and not self.order_outcomes:
             from bt_score_handoff import registration_commit_times
 
             registration = registration_commit_times(self.event["acceptance_batch"])
@@ -360,6 +371,10 @@ class Round:
             order = self.orders.get(rid, {})
             oid = order.get("id")
             request = self.requests.get(rid, {})
+            decision = self.decisions.get(rid, {})
+            owner = decision if self.order_outcomes else request
+            status = outcome_status(decision) if self.order_outcomes else request.get("status")
+            age = next((e["atNs"] for e in self.event_by_request[rid]["accepted"]), None)
             p = self.pay.get(oid, {})
             channel = self.channels.get(p.get("payment_id"), {})
             ticket = self.tickets.get(oid, {})
@@ -379,16 +394,14 @@ class Round:
                 self.problem("wrong-paid-attempt-for-planned-click", rid, business=True)
             send = first(submit, "sentNs")
             for c in submit:
-                if c["status"] == 202 and (
-                    request.get("accepted_at") is None
-                    or body(c).get("requestId") != rid
-                    or request.get("account_id") != c.get("accountId")
-                    or request.get("session_id") != body(c).get("sessionId")
-                ):
+                if c["status"] == 202 and (body(c).get("requestId") != rid
+                        or (not self.order_outcomes and request.get("accepted_at") is None)
+                        or (owner and (owner.get("account_id") != c.get("accountId")
+                                       or owner.get("session_id") != body(c).get("sessionId")))):
                     self.problem("202-without-matching-acceptance", rid, identity(c), business=True)
                 if (
                     body(c).get("code") in ("BUSY", "NO_QUOTA_AVAILABLE")
-                    and request.get("accepted_at") is not None
+                    and (age if self.order_outcomes else request.get("accepted_at")) is not None
                 ):
                     self.problem("rejected-new-request-was-accepted", rid, business=True)
             seen_lock = seen_ticket = None
@@ -397,19 +410,23 @@ class Round:
                 got = answer.get("order") or {}
                 if got and (
                     got.get("id") != oid
-                    or got.get("userId") != request.get("account_id")
+                    or got.get("userId") != owner.get("account_id")
                     or got.get("purchaseRequestId") != rid
-                    or got.get("sessionId") != request.get("session_id")
+                    or got.get("sessionId") != owner.get("session_id")
                     or got.get("sourceBucketNo") != order.get("source_bucket_no")
                     or got.get("priceCents") != order.get("price_cents")
                     or (got.get("ticketId") is not None and got["ticketId"] != ticket.get("id"))
                 ):
                     self.problem("client-order-mismatch", rid, identity(c), business=True)
+                if (self.order_outcomes and answer.get("status") in ("FAILED", "CLOSED")
+                        and (answer["status"] != status or answer.get("failureReason") != decision.get("failure_reason")
+                             or answer.get("winningRequestId") != decision.get("winning_request_id"))):
+                    self.problem("client-lock-decision-mismatch", rid, identity(c), business=True)
                 if seen_lock is None and (got or answer.get("status") in ("CLOSED", "FAILED")):
                     seen_lock = c["returnedNs"]
                 if seen_ticket is None and got.get("ticketId") is not None:
                     seen_ticket = c["returnedNs"]
-            if not request and any(
+            if not owner and any(
                 not self.broker_handoff or body(c).get("status") != "PENDING" or body(c).get("order") for c in get
             ):
                 self.problem("visible-original-without-durable-request", rid, business=True)
@@ -423,12 +440,14 @@ class Round:
             ):
                 self.problem("missing-lock-txn-start", rid, commit["txn"])
                 txn_ms = None
-            failure_commit = first(self.event_by_request[rid]["lock_failed"], "atNs")
+            failures = self.event_by_request[rid]["lock_failed"]
+            failure_commit = first(failures, "atNs")
+            if self.order_outcomes and (len(failures) > 1 or (failure_commit is not None and status != "FAILED")):
+                self.problem("failure-commit-outcome-mismatch", rid, business=True)
             if commit and (
                 commit.get("bucket") != order.get("source_bucket_no") or commit.get("orderId") != oid
             ):
                 self.problem("lock-commit-bucket-or-order", rid, business=True)
-            age = next((e["atNs"] for e in self.event_by_request[rid]["accepted"]), None)
             planned = self.new_plan.get(rid, {})
             epoch = (
                 self.run.get("warmupEpochNs", self.begin) if planned.get("phase") == "warmup" else self.begin
@@ -437,8 +456,8 @@ class Round:
                 "plannedNs": epoch + planned["offsetUs"] * 1000 if planned else None,
                 "serverFirstReceivedNs": self.arrived_ns.get(planned.get("actionId")),
                 "phase": planned.get("phase"),
-                "accountId": request.get("account_id"),
-                "sessionId": request.get("session_id"),
+                "accountId": owner.get("account_id"),
+                "sessionId": owner.get("session_id"),
                 "orderId": oid,
                 "plannedActionIds": [identity(c) for c in submit],
                 "firstPaymentSentNs": first_pay,
@@ -458,7 +477,7 @@ class Round:
                 "lockCommitNs": commit.get("atNs"),
                 "lockTxnMs": txn_ms,
                 "dbLockedNs": db_ns(order.get("locked_at")),
-                "dbDecidedNs": db_ns(request.get("completed_at")),
+                "dbDecidedNs": db_ns(decision.get("lock_decided_at") if self.order_outcomes else request.get("completed_at")),
                 "paidNs": db_ns(channel.get("paid_at")),
                 "confirmedNs": db_ns(p.get("confirmed_at")),
                 "confirmationSource": p.get("confirmation_source"),
@@ -467,11 +486,17 @@ class Round:
                 "seenTicketNs": seen_ticket,
                 "returnedNs": db_ns(order.get("returned_at")),
                 "deadlineNs": db_ns(order.get("payment_deadline")),
-                "requestStatus": request.get("status"),
+                "requestStatus": status,
                 "orderStatus": order.get("status"),
             }
             if self.broker_handoff:
                 stages[rid]["mqAcceptedNs"] = age
+            if self.order_outcomes:
+                stages[rid].update(lockDecisionStatus=decision.get("status"),
+                                   reservationVersion=decision.get("reservation_version"),
+                                   reservedArrivalNs=db_ns(decision.get("arrived_at")),
+                                   failureReason=decision.get("failure_reason"),
+                                   winningRequestId=decision.get("winning_request_id"))
         return stages
 
     def performance(self, stages):
@@ -514,7 +539,8 @@ class Round:
         late = {rid: r for rid, r in stages.items() if accepted_original(r) and rid in self.new_plan}
         unresolved = sorted(k for k, r in late.items() if r["dbDecidedNs"] is None)
         missing_commit = sorted(
-            k for k, r in late.items() if r["orderId"] is not None and not r["lockCommitNs"]
+            k for k, r in late.items() if (r["orderId"] is not None and not r["lockCommitNs"])
+            or (self.order_outcomes and r["requestStatus"] == "FAILED" and not r["failureCommitNs"])
         )
         committed = [
             r["lockCommitNs"] or r["failureCommitNs"] or r["dbDecidedNs"]
@@ -687,7 +713,8 @@ class Round:
     def build(self):
         from bt_score_batches import batch_metrics
 
-        ledger = verify(self.platform, self.channel, self.trial.get("expectedRefundOrderIds", ()))
+        ledger = verify(self.platform, self.channel, self.trial.get("expectedRefundOrderIds", ()),
+                        order_outcomes=self.order_outcomes)
         self.incorrect.extend(ledger.pop("issues"))
         traffic = self.traffic()
         rows = self.stages()
@@ -701,6 +728,8 @@ class Round:
             from bt_score_handoff import score_handoff
 
             score_handoff(self, rows)
+            if self.order_outcomes:
+                ledger["accepted"] = self.extra["mqAcceptance"]["confirmedOriginals"]
         batch_metrics(self, rows)
         if (
             self.batch == "bt-009"

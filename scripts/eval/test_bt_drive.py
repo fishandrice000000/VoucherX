@@ -139,7 +139,7 @@ class TargetSmokeTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             client = AsyncMock()
             client.call.return_value = {"status": 503, "body": {"code": "OUTCOME_UNKNOWN"}, "returnedNs": 8}
-            exp = Experiment(client, AsyncMock(), trial, 1, 1, Path(tmp), broker_handoff=True)
+            exp = Experiment(client, AsyncMock(), trial, 1, 1, Path(tmp))
             try:
                 exp.follow_once = Mock()
                 await exp.step(row, 0, None)
@@ -150,7 +150,7 @@ class TargetSmokeTests(unittest.IsolatedAsyncioTestCase):
                 exp.witness.close()
                 exp.outcomes.close()
 
-    async def test_only_real_202_and_independent_pending_state_enable_eight_repeats(self):
+    async def test_only_real_202_and_no_persisted_decision_enable_eight_repeats(self):
         from unittest.mock import AsyncMock
         from bt_drive import Experiment
         from bt_plan import arrivals
@@ -159,7 +159,7 @@ class TargetSmokeTests(unittest.IsolatedAsyncioTestCase):
         (original,) = arrivals(trial)
         with tempfile.TemporaryDirectory() as tmp:
             stores = AsyncMock()
-            stores.witness.return_value = {"db": {"status": "PENDING", "orders": 0, "tickets": 0}}
+            stores.witness.return_value = {"db": {"outcomes": 0, "status": None, "orders": 0, "tickets": 0}}
             client = AsyncMock()
             client.control.return_value = {"status": 200, "body": {}}
             e = Experiment(client, stores, trial, 1, 1, Path(tmp))
@@ -188,7 +188,7 @@ class TargetSmokeTests(unittest.IsolatedAsyncioTestCase):
         (original,) = arrivals(trial)
         with tempfile.TemporaryDirectory() as tmp:
             stores = AsyncMock()
-            stores.witness.return_value = {"db": {"requests": 0}, "redis": {"owner": original["requestId"]}}
+            stores.witness.return_value = {"db": {"outcomes": 0}, "redis": {"owner": original["requestId"]}}
             client = AsyncMock()
             client.call.return_value = {"status": 503, "body": {"code": "OUTCOME_UNKNOWN"}}
             e = Experiment(client, stores, trial, 1, 1, Path(tmp))

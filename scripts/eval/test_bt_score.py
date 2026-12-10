@@ -38,6 +38,14 @@ class ConsumerResources(unittest.TestCase):
         self.assertTrue(requested.items() <= expected_settings(frozen, requested).items())
         self.assertTrue(requested.keys().isdisjoint(expected_settings(frozen)))
 
+    def test_order_outcome_settings_require_runtime_facts_and_dead_letter_budgets(self):
+        from bt_score_environment import expected_settings
+        settings = expected_settings(trial_config("bt-002", 1), order_outcomes=True)
+        self.assertEqual("broker", settings["bethere.purchase.handoff"])
+        self.assertEqual("ticket_order", settings["bethere.purchase.outcome-store"])
+        self.assertEqual(2, settings["bethere.purchase.dead-letter.max-rounds"])
+        self.assertNotIn("bethere.recovery.lock-order.scan-delay", settings)
+
     def test_batch_summary_uses_commit_window_and_per_request_denominator(self):
         from bt_score_environment import registration_batches
         rows = [dict(atNs=at, requestIds=ids, queueNs=wait, transactionNs=10 * MS,
@@ -300,6 +308,73 @@ class RawFixture:
 
 
 class ScoreTest(unittest.TestCase):
+    def test_dead_letter_scoring_counts_queue_records_and_unresolved_originals_separately(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from bt_score_handoff import score_dead_letters
+
+        def record(offset, original, source, claimed, state):
+            return dict(dlq="%DLQ%lock-order", queue_offset=offset, request_id=original,
+                        source_round=source, claimed_round=claimed, state=state)
+
+        platform = {"dead_letters": [record(0, "a", 0, 1, "SENT"), record(1, "a", 1, 2, "RESOLVED"),
+                                     record(2, "b", 0, None, "MANUAL"), record(3, None, 0, None, "OTHER")]}
+        score = SimpleNamespace(platform=platform, extra={}, problem=Mock())
+        score_dead_letters(score, {"a"})
+        self.assertEqual(4, score.extra["lockDeadLetters"]["persistedMessages"])
+        self.assertEqual(2, score.extra["lockDeadLetters"]["persistedOriginals"])
+        self.assertEqual(2, score.extra["lockDeadLetters"]["maxClaimedRound"])
+        self.assertEqual(["b"], score.extra["lockDeadLetters"]["unresolvedOriginals"])
+        score.problem.assert_called_once_with("mq-dead-letter-without-lock-decision-after-drain", "b", business=True)
+
+    def test_order_outcome_scores_confirmation_and_lock_commit_without_registration(self):
+        from bt_score_environment import expected_settings
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            f = RawFixture(path)
+            rid = f.rid
+            runtime = path / "runtime.json"
+            write(runtime, dict(json.loads(runtime.read_text()), outcomeStore="ticket_order", brokerFlushDiskType="SYNC_FLUSH"))
+            deploy_path = path / "snapshot/deployment.json"
+            deployment = json.loads(deploy_path.read_text())
+            deployment["settings"]["platform"]["settings"] = expected_settings(f.trial, order_outcomes=True)
+            write(deploy_path, deployment)
+            platform_path = path / "snapshot/platform.json"
+            platform = json.loads(platform_path.read_text())
+            del platform["requests"]
+            platform["orders"][0].update(reservation_version=1, arrived_at=0.999, lock_decided_at=2,
+                                         failure_reason=None, winning_request_id=None)
+            platform["dead_letters"] = []
+            write(platform_path, platform)
+            f.calls[0]["receiptReceived"] = True
+            write(path / "client/http.jsonl", f.calls)
+            write(path / "broker-config.json", {"flushDiskType": "SYNC_FLUSH"})
+            write(path / "broker.jsonl", [
+                dict(id=rid, kind="LOCK_ORDER", queue=0, offset=0, storeMs=1000, origin="first",
+                     signedApplication=True, waitStoreMsgOK=True),
+            ])
+            write(path / "broker-queues.json", [dict(q=q, begin=0, end=int(q == 0), read=int(q == 0)) for q in range(8)])
+            with (path / "platform.log").open("a") as log:
+                log.write("INFO BETHERE_EVAL " + json.dumps(dict(event="mq_acceptance", requestId=rid, atNs=NS,
+                                                               result="CONFIRMED", sendNs=2 * MS)) + "\n")
+
+            report = Round(path).build()
+            self.assertTrue(report["measurement"]["pass"], report["measurement"]["issues"])
+            self.assertTrue(report["business"]["pass"], report["business"]["issues"])
+            stage = report["originals"][rid]
+            self.assertEqual((NS, 2 * NS, 2 * NS), (stage["mqAcceptedNs"], stage["dbDecidedNs"], stage["lockCommitNs"]))
+            self.assertIsNone(stage["acceptedCommitNs"])
+            self.assertIsNone(stage["acceptedNs"])
+            self.assertEqual("ISSUED", stage["lockDecisionStatus"])
+            self.assertEqual({"succeeded": 1, "failed": 0, "requestClosed": 0}, report["business"]["ledger"]["lockDecisions"])
+            metrics = report["metrics"]
+            self.assertNotIn("registrationBatches", metrics)
+            self.assertNotIn("registeredOriginals", metrics["mqAcceptance"])
+            self.assertEqual(1, metrics["mqAcceptance"]["decidedOriginals"])
+            self.assertEqual(1, metrics["mqAcceptance"]["confirmedAwaitingDecisionAtFormalEnd"])
+            self.assertEqual(0, metrics["lockDeadLetters"]["persistedOriginals"])
+
     def test_broker_handoff_scores_confirmation_and_registration_separately(self):
         from bt_score_handoff import score_handoff
         from bt_score_environment import registration_batches

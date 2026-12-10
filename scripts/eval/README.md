@@ -206,6 +206,6 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 
 bt-002 正式第 1 场支持 `--fixed-admission-rate 150` 覆盖平台固定入口速率。发生器继续回放同一批逐笔到达，评分从部署请求核对实际速率。未覆盖的历史场沿用 210/s，其他试次仍按原计划评分。
 
-bt-002 健康固定侧正式第 1 场可追加 `--registration-mode adaptive`，专场默认使用 2 个购票写线程、每批最多 32 笔、等待上限 256。合批档追加 `--registration-workers 4` 可只把写线程改为 4，购票池上限不变。用 `--registration-mode single` 切回逐笔事务。评分对照请求与启动快照的四个配置值。省略时沿用应用默认值，历史归档不强制补字段。合批成功事件 `acceptance_batch` 按原号给出排队纳秒数，按批给出事务、Spring 提交阶段和从事务回调开始至事务退出的近似持连接时长。评分报告的 `metrics.registrationBatches` 按提交时刻取正式窗，按笔统计排队时间，按批统计提交耗时，连接占用总和除以该窗批内笔数。全场另核对首受理与批内原号，逐笔降级的受理不计入合批次数。
+[Broker 同步刷盘受理专项](bethere-experiments.md#broker-同步刷盘受理专项)使用现行单 Broker 同步刷盘及 `ticket_order` 裁决。驱动带回受理凭证，并继续观察发送结果未知的原号。[专项评分](bt_score_handoff.py)将发送结果、确认受理、锁票裁决与死信恢复记录按原号核对。受理时点来自确认事件，裁决提交来自锁票成功或失败探针，主库只读快照提供最终裁决和账实。失败及受理前关闭记录独立计数。
 
-[Broker 同步刷盘受理专项](bethere-experiments.md#broker-同步刷盘受理专项)在同一正式试次中使用 `--purchase-handoff broker`。驱动带回受理凭证并继续观察发送结果未知的原号。[专项评分](bt_score_handoff.py)分别统计确认受理、合批登记和未决原号，`metrics.registrationBatches` 在此档用主库登记快照复核批内原号。
+历史 D 和 C1 原件仍按各自的申请表、合批探针及启动回执离线复算。历史 `metrics.registrationBatches` 按提交时刻取正式窗，按笔统计排队，按批统计事务、提交阶段和连接占用。现行输出的 `metrics.mqAcceptance` 使用锁票裁决计数及时间界。

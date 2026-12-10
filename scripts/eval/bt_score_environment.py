@@ -2,12 +2,13 @@
 
 from collections import Counter, defaultdict
 from bisect import bisect_right
+from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
 from bt_plan import LEGACY_MATRIX
 from bt_score import delta_ms, in_window, distribution
 
 
-def expected_settings(trial, requested_app=None):
+def expected_settings(trial, requested_app=None, *, order_outcomes=False):
     # 旧归档未单列平台资源预算，按当时的 18 个消费者、40 个普通连接复算。
     requested_app = requested_app or {}
     expected = {
@@ -51,7 +52,8 @@ def expected_settings(trial, requested_app=None):
         "bethere.redis.command-timeout": "PT1S",
         "bethere.payment.http.call-timeout": "PT1S",
     }
-    for kind in ("lock-order", "payment-notice", "issue-ticket"):
+    recovery_kinds = ("payment-notice", "issue-ticket") if order_outcomes else ("lock-order", "payment-notice", "issue-ticket")
+    for kind in recovery_kinds:
         for tag, v in (
             ("batch-size", 64),
             ("first-check-delay", "PT5S"),
@@ -70,9 +72,21 @@ def expected_settings(trial, requested_app=None):
         ):
             expected[f"bethere.breaker.{dep}.{tag}"] = v
     expected.update({k: v for k, v in requested_app.items() if k.startswith((consumers.BASE, consumers.ORDINARY, consumers.SPLIT))})
-    expected.update({k: v for k, v in requested_app.items() if k.startswith("bethere.purchase.registration.")})
-    if "bethere.purchase.handoff" in requested_app:
-        expected["bethere.purchase.handoff"] = requested_app["bethere.purchase.handoff"]
+    if order_outcomes:
+        expected.update({
+            "bethere.purchase.handoff": "broker",
+            OUTCOME_SETTING: OUTCOME_STORE,
+            "bethere.purchase.dead-letter.scan-delay": "PT10S",
+            "bethere.purchase.dead-letter.cooldown": "PT1M",
+            "bethere.purchase.dead-letter.rate-per-second": 16,
+            "bethere.purchase.dead-letter.max-rounds": 2,
+            "bethere.purchase.dead-letter.batch-size": 128,
+            "bethere.purchase.delivery.pending-alert-age": "PT1M",
+        })
+    else:
+        expected.update({k: v for k, v in requested_app.items() if k.startswith("bethere.purchase.registration.")})
+        if "bethere.purchase.handoff" in requested_app:
+            expected["bethere.purchase.handoff"] = requested_app["bethere.purchase.handoff"]
     expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
     return expected
 
@@ -81,12 +95,17 @@ def params(s, deployment, runtime):
     settings = deployment.get("settings", {})
     platform = settings.get("platform", {}).get("settings", {})
     channel = settings.get("channel", {}).get("settings", {})
-    for k, v in expected_settings(s.trial, runtime.get("requestedApp")).items():
+    order_outcomes = getattr(s, "order_outcomes", False)
+    for k, v in expected_settings(s.trial, runtime.get("requestedApp"), order_outcomes=order_outcomes).items():
         want = str(v).lower()
         if k.endswith("delay") and want.endswith("s") and not want.startswith("pt"):
             want = "pt" + want
         if str(platform.get(k)).lower() != want:
             s.problem("actual-platform-setting", k, v, platform.get(k))
+    if order_outcomes:
+        obsolete = sorted(k for k in platform if k.startswith(("bethere.purchase.registration.", "bethere.recovery.lock-order.")))
+        if obsolete:
+            s.problem("obsolete-platform-setting", *obsolete)
     for k, v in (
         ("spring.datasource.hikari.maximum-pool-size", runtime.get("requestedMockPoolMaximum", 16)),
         ("spring.datasource.hikari.minimum-idle", 2),
@@ -147,6 +166,10 @@ def environment(s):
         if flush != "SYNC_FLUSH" or runtime.get("brokerFlushDiskType") != flush:
             s.problem("broker-flush-disk-type", flush, runtime.get("brokerFlushDiskType"))
         s.extra["environment"].update(purchaseHandoff="broker", brokerFlushDiskType=flush)
+    if getattr(s, "order_outcomes", False):
+        if runtime.get("outcomeStore") != OUTCOME_STORE:
+            s.problem("missing-runtime-outcome-store", runtime.get("outcomeStore"))
+        s.extra["environment"]["outcomeStore"] = OUTCOME_STORE
     run = s.run
     durations = {
         "deploy": delta_ms(lifecycle.get("deployEnd"), lifecycle.get("deployStart")),
@@ -199,7 +222,7 @@ def environment(s):
             for row, q in consumers.pending(group):
                 s.problem("undrained-broker-queue", name, row["queue"], row["maxOffset"],
                           q.get("localConsumedOffset"), business=True)
-    if settings.get("bethere.purchase.registration.mode") == "adaptive":
+    if not getattr(s, "order_outcomes", False) and settings.get("bethere.purchase.registration.mode") == "adaptive":
         registered = None
         if getattr(s, "broker_handoff", False):
             registered = (rid for rid, row in s.requests.items() if row.get("accepted_at") is not None)

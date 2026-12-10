@@ -49,6 +49,8 @@ bt-002、bt-003 两侧均使用 5% OTel，并在首次查见待支付时付款�
 
 从 thinkpad-server 仓库根目录执行。以下示例各启动独立的 tmux 作业；同一 runner 同时持有一把源码锁。先回收上一作业，再启动下一项。可任选批次或场次。运行器每批构建一次，按排定顺序逐场部署。部署、证据采集或发生器异常会留下退出记录。每场的计量、业务和性能结论见独立报告。
 
+bt-006 跳过锁票首投侧和 bt-001 的 `last-device`、`dual-accepted` 定向夹具使用历史购票申请表或 MySQL 待锁补投。复现这些场次需检出原版本。现行执行入口继续支持支付通知和出票恢复定向场。
+
 ```bash
 # 单笔功能接线
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-007 --kind smoke --trial 1')
@@ -69,20 +71,19 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 
 ### Broker 同步刷盘受理专项
 
-使用实现了 Broker 受理的平台制品，与第 30 场的四写线程配置对照。健康固定侧只选 `bt-002` 正式第 1 场。种子 131701 的冻结购票时间表按步长 2 取样，正式段计划购票 19,511 笔、验票 1,800 次。
+使用现行同步 Broker 受理和订单终态裁决制品，沿用[第 32 场 C1](../../eval/bt-002-admission-rate/bt-002-32.md)的外部资源配置。健康固定侧只选 `bt-002` 正式第 1 场。种子 131701 的冻结购票时间表按步长 2 取样，正式段计划购票 19,511 笔、验票 1,800 次。
 
 ```bash
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh \
   --batch bt-002 --trial 1 --kind formal --platform-cpus 8 --consumer-profile split32 \
   --foreground-pool-max 48 96 32 --lock-order-resources 32 32 \
   --payment-notice-resources 32 32 --issue-ticket-resources 32 32 \
-  --fixed-admission-rate 120 --registration-mode adaptive --registration-workers 4 \
-  --purchase-handoff broker')
+  --fixed-admission-rate 120')
 ```
 
-作业为本场生成独立 Broker 配置并追加 `flushDiskType=SYNC_FLUSH`。运行器从 Broker 管理命令回读生效值，写入 `broker-config.json` 和 `runtime.json`。平台签名密钥只在本场私有状态和平台进程环境中保存。`broker.jsonl` 记录签名申请属性是否存在以及 Broker 留存的 `WAIT` 值。评分检查完整购票申请等待刷盘，纯原号消息不等待。驱动按账号与原号带回响应凭证，HTTP 原件记载是否收到和带回凭证。
+作业为本场生成独立 Broker 同步刷盘配置。从 Broker 管理命令回读生效值，写入 `broker-config.json` 和 `runtime.json`。启动器核对应用回读 `bethere.purchase.handoff=broker` 和 `bethere.purchase.outcome-store=ticket_order` 后再发压。平台签名密钥只保存在本场私有状态和平台进程环境中。`broker.jsonl` 记录签名申请属性是否存在及 Broker 留存的 `WAIT` 值。评分检查完整购票申请等待刷盘、纯原号消息异步发送。驱动按账号和原号带回响应凭证，HTTP 原件记载是否收到和带回凭证。
 
-`metrics.mqAcceptance` 将 Broker 确认、主库合批登记以及发送已确认、未发送和结果未知三种回执分开计量。`originals.mqAcceptedNs` 为平台确认受理时刻，`acceptedCommitNs` 为合批登记提交探针时刻，`acceptedNs` 取快照里的登记时间。消费者可能先于生产端收到确认完成登记，因此确认至登记的时间差允许为负。最终按主库快照、Broker 签名首投和原号 HTTP 回执核对。结果未知的客户端继续按原号 GET，仍未裁决的请求保留在报告中。默认接线沿用 MySQL 受理，旧原件沿用其原有字段和评分。
+`metrics.mqAcceptance` 统计 Broker 确认、未发送、结果未知和成功或失败裁决。`originals.mqAcceptedNs` 为平台确认受理时刻，`lockCommitNs` 和 `failureCommitNs` 取裁决提交探针，`dbDecidedNs` 取订单表的 `lock_decided_at`。消费者可能先于生产端收到确认完成裁决，因此确认至裁决提交的时间差允许为负。逐号核对主库裁决、Broker 签名原件和客户回执，`LOCK_FAILED` 与 `REQUEST_CLOSED` 单独保留。结果未知的客户端继续按原号 GET，仍未裁决的原号和异常恢复台账状态保留在报告。第 32 场及更早原件沿用原有登记统计。
 
 ## 环境、故障与原件
 
@@ -96,8 +97,8 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 | platform.log、services.log、proxy.jsonl、wire-window.json | 每个 HTTP 动作的服务器收件、事务完成、本地拒绝、三类首投及补投、代理实际起止和逐号线端命中 |
 | app-samples.jsonl、host.jsonl、clock.jsonl、queue-progress.jsonl、bucket-waits.jsonl | 250 ms 应用/时钟，1 s 资源、分组队列和渠道池计量，250 ms 平台 InnoDB 行锁等待（旧原件只含每秒库存桶样本） |
 | broker.tsv、broker.jsonl、broker-queues.json | 逐队列从零读到冻结末位点，保存业务键、标签、首投/补投和 Broker 存入时间 |
-| broker-config.json | Broker 受理专项回读的实际刷盘类型 |
-| snapshot/、final-queues.json、otel/ | 两个独立库的只读一致性快照、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
+| broker-config.json | 单 Broker 回读的实际刷盘类型 |
+| snapshot/、final-queues.json、otel/ | 两个独立库的只读一致性快照（含订单裁决与异常恢复状态）、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
 | execution-errors.json、driver.exit、exit.status、sha256.json | 设施异常、真实退出状态和回收文件摘要 |
 
 代理逐帧检查 RocketMQ 标签和来源，付款和回调查原支付号，Redis 新预占使用独立连接。bt-010 在故障窗断开应用通向整库的连接。故障窗和解除时刻由代理记录。bt-005 的丢回执点位于真实 Lua 扣额后。当场的数据库写入和清场作用于运行器新建的专属资源，凭据只存于 WSL 的私有 state 目录。bt-001 的双号跨桶夹具显式结清第一笔仍待锁的 Redis 占用，使同账号第二个号也取得真实 202，随后同步两个锁票事务检验 MySQL 账号唯一约束。

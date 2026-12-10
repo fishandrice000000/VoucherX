@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from bt_job import check_platform_outcome_store, check_synchronous_broker
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE = Path(os.environ.get("BETHERE_STATE_DIR", Path.home() / "voucherx-runner/state/bethere"))
@@ -21,19 +22,22 @@ BASE = f"http://127.0.0.1:{PORT}"
 PROJECT = os.environ.get("BETHERE_SMOKE_PROJECT", "bethere")
 COMPOSE = ["docker", "compose", "-p", PROJECT, "--env-file", str(STATE / ".env")]
 FIXTURE = (RESULT if os.environ.get("BETHERE_SMOKE_FRESH") == "1" else STATE) / "smoke-order.json"
+RECEIPT_HEADER = "X-BeThere-Receipt"
 
 
-def api(method, path, token=None, body=None):
+def api(method, path, token=None, body=None, *, receipt=None):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
+    if receipt:
+        headers[RECEIPT_HEADER] = receipt
     req = Request(BASE + path, headers=headers, method=method,
                   data=None if body is None else json.dumps(body).encode())
     try:
         with urlopen(req, timeout=4) as response:
-            return response.status, json.load(response)
+            return response.status, json.load(response), response.headers.get(RECEIPT_HEADER)
     except HTTPError as error:
-        return error.code, json.load(error)
+        return error.code, json.load(error), None
 
 
 def sql(statement, database_service="mysql"):
@@ -47,9 +51,9 @@ def wait_platform(process):
         if process.poll() is not None:
             raise RuntimeError(f"平台退出 {process.returncode}")
         try:
-            if api("GET", "/actuator/health")[0] == 200:
+            if api("GET", "/actuator/health")[0] == 200 and check_platform_outcome_store(RESULT / "platform.log"):
                 return
-        except (OSError, URLError):
+        except (OSError, URLError, ValueError):
             pass
         time.sleep(0.25)
     raise TimeoutError("平台启动超时")
@@ -68,13 +72,13 @@ def exercise(tokens, platform_pid):
                                "saleWindow": window(12), "admissionWindow": window(24)}}
         FIXTURE.write_text(json.dumps(fixture))
     sql("INSERT INTO organizer VALUES(901,'BeThere smoke') ON DUPLICATE KEY UPDATE id=id")
-    status, published = api("POST", "/api/organizer/sessions", tokens[0], fixture["publish"])
+    status, published, _ = api("POST", "/api/organizer/sessions", tokens[0], fixture["publish"])
     assert status in (200, 201), (status, published)
     session = int(published["sessionId"])
     assert fixture.get("sessionId", session) == session
     fixture["sessionId"] = session
     FIXTURE.write_text(json.dumps(fixture))
-    status, replay = api("POST", "/api/organizer/sessions", tokens[0], fixture["publish"])
+    status, replay, _ = api("POST", "/api/organizer/sessions", tokens[0], fixture["publish"])
     assert status == 200 and replay["sessionId"] == session
     remaining = sql(f"SELECT remaining_quantity FROM inventory_bucket WHERE session_id={session} ORDER BY bucket_no")
     print(json.dumps({"stage": "publish", "sessionId": session, "publishRequestNo": fixture["publish"]["publishRequestNo"],
@@ -83,34 +87,38 @@ def exercise(tokens, platform_pid):
     sql("INSERT INTO audience_account VALUES(902,'BeThere smoke') ON DUPLICATE KEY UPDATE id=id")
     request = fixture["requestId"]
     for _ in range(120):
-        status, accepted = api("POST", f"/api/sessions/{session}/purchase-requests", tokens[1],
-                               {"requestId": request})
+        status, accepted, purchase_receipt = api("POST", f"/api/sessions/{session}/purchase-requests", tokens[1],
+                                                {"requestId": request})
         if status in (200, 202):
             break
         if status != 503:
             raise AssertionError((status, accepted))
         time.sleep(.25)
     assert status in (200, 202), (status, accepted)
-    assert sql(f"SELECT COUNT(*) FROM purchase_request WHERE request_id=UUID_TO_BIN('{request}')") == "1"
+    assert accepted.get("requestId") == request and (status != 202 or purchase_receipt), (status, accepted)
     for _ in range(120):
-        result_code, result = api("GET", f"/api/purchase-requests/{request}", tokens[1])
+        result_code, result, _ = api("GET", f"/api/purchase-requests/{request}", tokens[1], receipt=purchase_receipt)
         if result_code == 200 and result.get("order"):
             break
         time.sleep(.25)
     order = result["order"]
     assert order["priceCents"] == 18000 and order["purchaseRequestId"] == request
+    assert sql(f"SELECT COUNT(*) FROM ticket_order WHERE purchase_request_id=UUID_TO_BIN('{request}') "
+               f"AND id={int(order['id'])} AND session_id={session} AND account_id=902 "
+               "AND lock_decided_at IS NOT NULL AND status NOT IN ('LOCK_FAILED','REQUEST_CLOSED')") == "1"
     assert fixture.get("orderId", order["id"]) == order["id"]
     fixture["orderId"] = order["id"]
     FIXTURE.write_text(json.dumps(fixture))
-    print(json.dumps({"stage": "lock", "submissionStatus": status, "requestId": request, "order": order}))
+    print(json.dumps({"stage": "lock", "submissionStatus": status, "receiptReceived": bool(purchase_receipt),
+                      "requestId": request, "order": order}))
 
     if order["status"] == "AWAITING_PAYMENT":
         assert sql(f"SELECT COUNT(*) FROM ticket_payment WHERE order_id={order['id']}") == "0"
-    pay_status, payment = api("POST", f"/api/orders/{order['id']}/payments", tokens[1],
-                              {"attemptId": fixture["attemptId"]})
+    pay_status, payment, _ = api("POST", f"/api/orders/{order['id']}/payments", tokens[1],
+                                 {"attemptId": fixture["attemptId"]})
     assert pay_status == 200, (pay_status, payment)
     for _ in range(160):
-        _, progress = api("GET", f"/api/purchase-requests/{request}", tokens[1])
+        _, progress, _ = api("GET", f"/api/purchase-requests/{request}", tokens[1], receipt=purchase_receipt)
         if progress["progress"] in ("PAID_PENDING_ISSUE","ISSUED","CHECKED_IN"):
             break
         time.sleep(.25)
@@ -147,6 +155,7 @@ def exercise(tokens, platform_pid):
 
 
 def main():
+    check_synchronous_broker(COMPOSE, RESULT, port=11911)
     tokens = [secrets.token_hex(24), secrets.token_hex(24)]
     credentials = [{"token": tokens[0], "role": "organizer", "organizer-id": 901},
                    {"token": tokens[1], "role": "user", "user-id": 902}]

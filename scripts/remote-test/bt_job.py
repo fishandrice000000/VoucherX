@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
+from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
 from bt_plan import BATCHES, COUNTS, MATRIX, trial_config
 from bt_observe import api
 import bt_consumer_resources as consumers
@@ -280,17 +281,16 @@ def direct_payment(t):
     return t["batch"] in ("bt-002", "bt-003") and t["kind"] != "directed" and t["fault"]["kind"] == "none"
 
 
-def broker_configuration(base, synchronous):
-    config = base.replace("listenPort=11911", "listenPort=32911")
-    if synchronous:
-        config = config.rstrip() + "\nflushDiskType=SYNC_FLUSH\n"
-    return config
+def broker_configuration(base):
+    lines = (line for line in base.splitlines() if line.partition("=")[0].strip() != "flushDiskType")
+    return ("\n".join(lines).replace("listenPort=11911", "listenPort=32911").rstrip()
+            + "\nflushDiskType=SYNC_FLUSH\n")
 
 
-def check_synchronous_broker(compose, raw):
+def check_synchronous_broker(compose, raw, port=32911):
     """从运行中的单 Broker 回读刷盘类型，只保存这项无敏感字段的管理回执。"""
     config = output(*compose, "exec", "-T", "rocketmq-broker", "sh", "mqadmin", "getBrokerConfig",
-                    "-b", "127.0.0.1:32911", timeout=25)
+                    "-b", f"127.0.0.1:{port}", timeout=25)
     values = re.findall(r"^\s*flushDiskType[ \t]*=[ \t]*(\w+)[ \t]*$", config, re.MULTILINE)
     write(raw / "broker-config.json", {"flushDiskType": values[0] if len(values) == 1 else None})
     if values != ["SYNC_FLUSH"]:
@@ -298,24 +298,30 @@ def check_synchronous_broker(compose, raw):
     return values[0]
 
 
+def check_platform_outcome_store(log):
+    with log.open() as source:
+        settings = last_settings(source).get("settings", {})
+    if settings.get(PURCHASE_HANDOFF) != "broker" or settings.get(OUTCOME_SETTING) != OUTCOME_STORE:
+        raise RuntimeError("平台制品未报告同步 Broker 受理及 ticket_order 裁决")
+    return settings[OUTCOME_SETTING]
+
+
+def current_trial(t):
+    """沿用冻结输入和试次安排，清理现行应用不再绑定的历史预算。"""
+    if t["fault"]["kind"] == "skip-lock" or t["case"] in ("last-device", "dual-accepted"):
+        raise ValueError("该历史试次须在原版本运行，其取证依赖独立申请记录或 MySQL 待锁补投")
+    return dict(t, app={key: value for key, value in t["app"].items()
+                        if not key.startswith("bethere.recovery.lock-order.")})
+
+
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
           notice_resources=None, issue_resources=None, lock_resources=None, platform_jar=JAR,
-          fixed_admission_rate=None, registration_mode=None, registration_workers=None, purchase_handoff=None):
+          fixed_admission_rate=None):
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources, issue_resources,
                                          lock_resources=lock_resources)
     requested_app = {**settings, **t["app"]}
     if fixed_admission_rate is not None:
         requested_app["bethere.admission.fixed-rate"] = fixed_admission_rate
-    synchronous = purchase_handoff == "broker"
-    if purchase_handoff is not None:
-        requested_app[PURCHASE_HANDOFF] = purchase_handoff
-    if registration_mode is not None:
-        requested_app.update({
-            "bethere.purchase.registration.mode": registration_mode,
-            "bethere.purchase.registration.workers": 2 if registration_workers is None else registration_workers,
-            "bethere.purchase.registration.max-batch-size": 32,
-            "bethere.purchase.registration.queue-capacity": 256,
-        })
     platform_mysql_limit = 151
     if requested_app[consumers.SPLIT + "split"]:
         platform_mysql_limit = sum(consumers.pool_budgets(requested_app).values()) + 36
@@ -344,7 +350,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     gateway = output(
         "docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"
     )
-    (state / "broker.conf").write_text(broker_configuration((ROOT / "docker/rocketmq/broker.conf").read_text(), synchronous))
+    (state / "broker.conf").write_text(broker_configuration((ROOT / "docker/rocketmq/broker.conf").read_text()))
     (state / "broker.conf").chmod(0o644)
     (state / "mock.env").write_text(f"SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE={MOCK_POOL_MAXIMUM}\nBETHERE_MOCK_OBSERVATION_POOLSAMPLING=true\n")
     otel = raw / "otel"
@@ -420,12 +426,11 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     if t["batch"] == "bt-007":
         props["bethere.eval.reserve-uri"] = "redis://127.0.0.1:26390"
     java_env = dict(env, SPRING_APPLICATION_JSON=json.dumps(props))
-    if synchronous:
-        # 密钥跟随本场私有状态保存，重启时复用。只交给平台进程的环境。
-        secret = state / "purchase-receipt.secret"
-        with secret.open("x") as stream:
-            stream.write(secrets.token_hex(32))
-        java_env[RECEIPT_SECRET] = secret.read_text()
+    # 密钥跟随本场私有状态保存，重启时复用。只交给平台进程的环境。
+    secret = state / "purchase-receipt.secret"
+    with secret.open("x") as stream:
+        stream.write(secrets.token_hex(32))
+    java_env[RECEIPT_SECRET] = secret.read_text()
     jvm = ["-Xms256m", "-Xmx768m", f"-XX:ActiveProcessorCount={platform_cpus}"]
     if use_otel:
         agent = Path.home() / "voucherx-runner/state/opentelemetry-javaagent-2.28.1.jar"
@@ -482,7 +487,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             )
             until(lambda: (raw / "proxy.ready").exists(), proxy)
             queues = wait_topic(compose, raw)
-            flush_disk = check_synchronous_broker(compose, raw) if synchronous else None
+            flush_disk = check_synchronous_broker(compose, raw)
             if use_otel:
                 collector_counters(otel / "before.prom")
             platform = start(
@@ -499,6 +504,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 env=java_env,
             )
             until(lambda: api("health").get("status") == "UP", platform)
+            outcome_store = until(lambda: check_platform_outcome_store(raw / "platform.log"), platform)
             until(lambda: consumers.ready(api("lockdiagnostics?broker=false"), requested_app, broker=False), platform)
             containers = inspect_services(compose, platform_mask)
             if mask(platform.pid) != platform_mask:
@@ -535,9 +541,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 parentMask=mask(os.getpid()),
                 masks={k: v["mask"] for k, v in containers.items()},
                 pids={k: v["pid"] for k, v in containers.items()},
+                outcomeStore=outcome_store,
+                brokerFlushDiskType=flush_disk,
             )
-            if synchronous:
-                runtime["brokerFlushDiskType"] = flush_disk
             for k, pid in [("platform", platform.pid), ("proxy", proxy.pid)]:
                 runtime["masks"][k] = mask(pid)
                 runtime["pids"][k] = pid
@@ -586,7 +592,6 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 "--out",
                 raw,
                 *(["--purchase-inflight", "512", "--payment-inflight", "256"] if consumer_profile in ("isolated32", "split32") else []),
-                *(["--purchase-handoff", "broker"] if synchronous else []),
                 env=env,
             )
             until(lambda: mask(driver.pid) == driver_mask, driver, 5)
@@ -625,7 +630,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             stop(platform)
             if use_otel:
                 attempt("collector", lambda: collector_counters(otel / "after.prom"))
-            attempt("broker", lambda: archive_broker(raw, classes, synchronous=synchronous))
+            attempt("broker", lambda: archive_broker(raw, classes, synchronous=True))
             if proxy.poll() is not None or any(
                 json.loads(s)["event"] == "error" for s in (raw / "proxy.jsonl").open()
             ):
@@ -663,12 +668,6 @@ def main():
     parser.add_argument("--case")
     parser.add_argument("--consumer-profile", choices=consumers.PROFILES)
     parser.add_argument("--platform-cpus", type=int, choices=consumers.PLATFORM_CPU_MASKS, default=4)
-    parser.add_argument("--registration-mode", choices=("single", "adaptive"),
-                        help="bt-002 正式第 1 场的受理事务策略，合批档默认 2 个写线程、每批最多 32、队列 256")
-    parser.add_argument("--registration-workers", type=int, metavar="N",
-                        help="覆盖 adaptive 模式的购票受理写线程数，不改变批大小和购票池上限")
-    parser.add_argument("--purchase-handoff", choices=("mysql", "broker"),
-                        help="bt-002 正式第 1 场的受理承诺点。broker 使用本场单 Broker 同步刷盘")
     parser.add_argument("--fixed-admission-rate", type=int, metavar="TPS",
                         help="bt-002 正式第 1 场的平台固定令牌补充速率，不改变发生器到达计划")
     parser.add_argument("--foreground-pool-max", nargs=3, type=int, metavar=("PURCHASE", "PAYMENT", "CALLBACK"),
@@ -690,17 +689,16 @@ def main():
                                        lock_resources=args.lock_order_resources)
         except ValueError as error:
             parser.error(str(error))
-    if args.registration_workers is not None:
-        if args.registration_mode != "adaptive":
-            parser.error("--registration-workers 仅适用于 --registration-mode adaptive")
-        if not 1 <= args.registration_workers <= 2**31 - 1:
-            parser.error("受理写线程数必须是正的 32 位整数")
     if args.fixed_admission_rate is not None and not 1 <= args.fixed_admission_rate <= 2**31 - 1:
         parser.error("固定入口速率必须是正的 32 位整数")
-    if (args.consumer_profile or args.platform_cpus != 4 or args.registration_mode or args.purchase_handoff
-            or args.fixed_admission_rate is not None) and (
+    if (args.consumer_profile or args.platform_cpus != 4 or args.fixed_admission_rate is not None) and (
             args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
-        parser.error("专项消费、CPU、受理模式和固定入口速率配置用于 bt-002 正式第 1 场")
+        parser.error("专项消费、CPU 和固定入口速率配置用于 bt-002 正式第 1 场")
+    try:
+        trials = range(1, COUNTS[BATCHES.index(args.batch)] + 1) if args.trial == "all" else [int(args.trial)]
+        series = [current_trial(trial_config(args.batch, n, args.kind, args.case)) for n in trials]
+    except ValueError as error:
+        parser.error(str(error))
     out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
     runner = Path.home() / "voucherx-runner"
     if out.parent != runner / "results" or ROOT != runner / "src":
@@ -711,8 +709,6 @@ def main():
         raise KeyboardInterrupt()
 
     signal.signal(signal.SIGTERM, interrupted)
-    trials = range(1, COUNTS[BATCHES.index(args.batch)] + 1) if args.trial == "all" else [int(args.trial)]
-    series = [trial_config(args.batch, n, args.kind, args.case) for n in trials]
     if args.consumer_profile:
         selection = {"profile": args.consumer_profile}
         if args.foreground_pool_max is not None:
@@ -740,9 +736,7 @@ def main():
                       platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
                       lock_resources=args.lock_order_resources, notice_resources=args.payment_notice_resources,
                       issue_resources=args.issue_ticket_resources,
-                      platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
-                      registration_mode=args.registration_mode, registration_workers=args.registration_workers,
-                      purchase_handoff=args.purchase_handoff)
+                      platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate)
                 code = 0
             except Exception as exc:
                 import traceback

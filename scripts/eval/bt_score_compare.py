@@ -105,7 +105,7 @@ def compare(reports):
             continue
         environments = [r["metrics"].get("environment") for r in formal]
         if any(environments):
-            fields = ("artifacts", "masks", "otelRatio", "revision")
+            fields = ("artifacts", "masks", "otelRatio", "revision", "purchaseHandoff", "outcomeStore")
             if any(
                 env is None
                 or environments[0] is None

@@ -88,9 +88,13 @@ def quantiles(metrics, path=()):
 def compact(report, source):
     rows = report["originals"].values()
     stages = defaultdict(Counter)
+    m = report["metrics"]
+    fields = STAGES
+    if m.get("environment", {}).get("outcomeStore") == "ticket_order":
+        fields = tuple("mqAcceptedNs" if field == "acceptedNs" else field for field in STAGES) + ("dbDecidedNs",)
     for row in rows:
         if row.get("phase") is not None:
-            for k in STAGES:
+            for k in fields:
                 stages[row["phase"]][k] += int(row.get(k) is not None)
     traffic = {}
     for name, group in report["traffic"].items():
@@ -106,7 +110,6 @@ def compact(report, source):
         }
         for k in ("measurement", "business")
     }
-    m = report["metrics"]
     lat = m.get("latencyMs", {})
     trial = {k: report["trial"].get(k) for k in META}
     return dict(

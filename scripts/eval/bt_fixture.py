@@ -8,6 +8,7 @@ import os
 import time
 from time import monotonic
 import uuid
+import bt_mock
 from bt_plan import ORGANIZER, accounts, identifier
 
 
@@ -47,6 +48,20 @@ class Stores:
             sql,
         )
 
+    async def mock_status(self):
+        """每次读取时核验该次部署的启动身份。"""
+        return await asyncio.to_thread(bt_mock.request, "status")
+
+    async def mock_snapshot(self):
+        """定向验收在单次读取中核对原渠道账和通知。"""
+        raw = await asyncio.to_thread(bt_mock.request, "snapshot", timeout=30)
+        return bt_mock.ledger(raw)
+
+    async def channel_payments(self, order_ids):
+        wanted = set(map(int, order_ids))
+        snapshot = await self.mock_snapshot()
+        return [r for r in snapshot["channel"] if r["order_id"] in wanted]
+
     async def seed(self, t):
         # 同场只允许空库。账号预置不更改任何业务事实。
         if (
@@ -56,8 +71,9 @@ class Stores:
             != "0"
         ):
             raise ValueError("本场平台库已有夹具")
-        if await self.sql("SELECT COUNT(*) FROM channel_payment", "channel-mysql") != "0":
-            raise ValueError("本场渠道库已有原单")
+        channel = await self.mock_status()
+        if channel["payments"] or channel["attempts"] or channel["sends"]:
+            raise ValueError("本场独立渠道账本已有事实")
         await self.sql(f"INSERT INTO organizer VALUES ({ORGANIZER},'BeThere eval')")
         ids = accounts(t)
         for pos in range(0, len(ids), 2000):

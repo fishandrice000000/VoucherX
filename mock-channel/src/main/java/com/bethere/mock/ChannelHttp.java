@@ -11,13 +11,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
-/** 接受平台按原支付号发出的渠道请求。人工网络故障始终发生在账本事务外。 */
+/** 接受平台按原支付号发出的渠道请求。人工网络故障始终发生在账本锁外。 */
 @RestController
 @RequestMapping("/payments/{p}")
 public class ChannelHttp {
     /** 每次命中故障的原号和故障点。 */
     private static final Logger LOG = LoggerFactory.getLogger(ChannelHttp.class);
-    /** 持久资金裁决。 */
+    /** 进程内资金裁决。 */
     private final ChannelLedger ledger;
     /** 模拟网络和拒付参数。 */
     private final ChannelSettings settings;
@@ -95,7 +95,7 @@ public class ChannelHttp {
         return ledger.refund(p, refund);
     }
 
-    /** 在事务外施加共同网络延时或渠道失联故障。
+    /** 在账本锁外施加共同网络延时或渠道失联故障。
      * @param operation 调用种类
      * @param p 支付单号
      * @param a 付款尝试，可空
@@ -107,7 +107,7 @@ public class ChannelHttp {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         }
         try {
-            Thread.sleep(settings.artificialDelay());
+            Thread.sleep(settings.delay(operation));
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);

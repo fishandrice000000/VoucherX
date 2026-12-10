@@ -12,7 +12,7 @@ public interface ChannelProtocol {
      * @param deadline 原单绝对付款截止
      */
     record Binding(long orderId, long amountCents, BigDecimal deadline) {
-        /** 判断绑定是否在主库支持的有效范围内。
+        /** 判断绑定是否在渠道协议支持的有效范围内。
          * @return 正订单号、正金额和有效截止均满足时为真
          */
         public boolean valid() {
@@ -111,7 +111,7 @@ public interface ChannelProtocol {
 
     /** 校验支付尝试号的 UTF-8 长度，保持精确重放。
      * @param value 客户端原号
-     * @return 非空且可写入数据库时为真
+     * @return 非空且在协议字节预算内时为真
      */
     static boolean validAttempt(String value) {
         return value != null && !value.isBlank() && value.getBytes(StandardCharsets.UTF_8).length <= 128;

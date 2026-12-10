@@ -196,10 +196,9 @@ async def message_recovery(exp, case):
                 break
         await asyncio.sleep(0.03)
     check(proof, ("未在首检前查到故障状态", r["requestId"]))
-    channel = await exp.stores.sql(
-        f"SELECT transaction_id,received_cents FROM channel_payment WHERE order_id={o['id']}", "channel-mysql"
-    )
-    check(channel.endswith("\t18000"), channel)
+    (payment,) = await exp.stores.channel_payments([o["id"]])
+    check(payment["transaction_id"] and payment["received_cents"] == 18000, payment)
+    channel = f"{payment['transaction_id']}\t{payment['received_cents']}"
     tag = "PAYMENT_NOTICE" if case == "notice-recovery" else "ISSUE_TICKET"
     key = proof["noticeId"] if case == "notice-recovery" else str(o["id"])
     retry, ticket = await asyncio.gather(natural_retry(raw, tag, key), state(exp, r, "ISSUED"))
@@ -300,10 +299,12 @@ async def mock_outage(exp, raw, whole):
     def ids(rows):
         return ",".join(str(int(r["expectedOrderId"])) for r in rows)
 
-    paid_q = f"SELECT COUNT(*) FROM channel_payment WHERE order_id IN ({ids(paid)}) AND transaction_id IS NOT NULL AND received_cents=18000"
     platform_q = f"SELECT COUNT(*) FROM ticket_payment WHERE order_id IN ({ids(paid)}) AND transaction_id IS NULL AND possibly_sent=1"
     close_q = f"SELECT COUNT(*) FROM ticket_order WHERE id IN ({ids(close)}) AND status='CLOSE_VERIFYING'"
-    check(await exp.stores.sql(paid_q, "channel-mysql") == str(n), paid_q)
+    paid_originals = await exp.stores.channel_payments(r["expectedOrderId"] for r in paid)
+    check(len(paid_originals) == n and all(
+        r["transaction_id"] and r["received_cents"] == 18000 for r in paid_originals
+    ), paid_originals)
     check(await exp.stores.sql(platform_q) == str(n), platform_q)
     check(await exp.stores.sql(close_q) == str(n), close_q)
     begin = time.time_ns() + 1_000_000_000
@@ -405,14 +406,8 @@ async def mock_outage(exp, raw, whole):
                     and not order.get("ticketId"),
                     (r["requestId"], before, answer),
                 )
-        check(
-            await exp.stores.sql(
-                f"SELECT COUNT(*) FROM channel_payment WHERE order_id IN ({ids(traffic)}) AND transaction_id IS NOT NULL",
-                "channel-mysql",
-            )
-            == "0",
-            "故障窗新单出现渠道收款",
-        )
+        traffic_originals = await exp.stores.channel_payments(r["expectedOrderId"] for r in traffic)
+        check(not any(r["transaction_id"] for r in traffic_originals), "故障窗新单出现渠道收款")
     else:
         normal = await state(exp, healthy[0], "ISSUED")
         normal_source = await exp.stores.sql(
@@ -432,14 +427,17 @@ async def mock_outage(exp, raw, whole):
             f"SELECT confirmation_source FROM ticket_payment WHERE order_id={int(paid[0]['expectedOrderId'])}"
         )
         check(source_kind == "RECONCILE", ("原单没有经查单证实实收", source_kind))
-    # 已收款的迟到回调仍使用 Mock 自身已落库的原通知。
-    source = await exp.stores.sql(
-        f"SELECT n.payload FROM channel_notification n JOIN channel_payment p ON p.payment_id=n.payment_id WHERE p.order_id IN ({ids(paid)})",
-        "channel-mysql",
-    )
-    check(len(source.splitlines()) == n, "渠道原通知数与固定已收组不符")
-    for payload in source.splitlines():
-        replay = await d.control("POST", "/api/payment-notifications", json.loads(payload))
+    # 已收款的迟到回调使用同一实例固化的原通知和精确的渠道时钟值。
+    from decimal import Decimal
+    originals = {r["payment_id"] for r in paid_originals}
+    snapshot = await exp.stores.mock_snapshot()
+    source = [r["payload"] for r in snapshot["callbacks"] if r["payment_id"] in originals]
+    check(len(source) == n, "渠道原通知数与固定已收组不符")
+    for payload in source:
+        statement = payload["statement"]
+        payload = dict(payload, statement={k: str(v) if isinstance(v, Decimal) else v
+                                           for k, v in statement.items()})
+        replay = await d.control("POST", "/api/payment-notifications", payload)
         check(replay["status"] == 204, replay)
     fixture_wire(raw, paid, close, False)
     return extra + [

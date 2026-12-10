@@ -142,12 +142,9 @@ class IdentityCases:
         check(proof["db"]["orders"] == 1 and proof["db"]["tickets"] == expected, proof)
         order = await get(self.e, r, "read-money-proof-" + str(len(self.samples)))
         oid = int(order["body"]["order"]["id"])
-        count = int(
-            await self.e.stores.sql(
-                f"SELECT COUNT(*) FROM channel_payment WHERE order_id={oid} AND transaction_id IS NOT NULL AND received_cents=18000 AND refund_id IS NULL",
-                "channel-mysql",
-            )
-        )
+        payments = await self.e.stores.channel_payments([oid])
+        count = sum(r["transaction_id"] is not None and r["received_cents"] == 18000
+                    and r["refund_id"] is None for r in payments)
         check(count == expected, ("实际收款", oid, count, expected))
         return dict(proof=proof, orderId=oid, channelSuccess=count, buckets=await self.inventory(session))
 

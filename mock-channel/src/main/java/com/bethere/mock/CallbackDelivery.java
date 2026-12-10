@@ -1,178 +1,125 @@
 package com.bethere.mock;
 
 import java.io.IOException;
-import java.net.http.*;
-import java.sql.Types;
-import java.util.List;
-import java.util.stream.Collectors;
-import java.util.concurrent.*;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
-import org.slf4j.*;
-import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.ObjectMapper;
 
-/** 渠道从已提交的通知行领取有限发送次数，HTTP 完成后持久化收悉或下次时间。 */
+/** 从账本的到期队列领取通知，在锁外发送 HTTP 并记录每次实际结果。 */
 @Component
 public class CallbackDelivery {
-    /** 记录每次发送类别、原号与实际结果。 */
+    /** 通知发送的原号、次数和实际结果。 */
     private static final Logger LOG = LoggerFactory.getLogger(CallbackDelivery.class);
-    /** 渠道通知表。 */
-    private final JdbcClient db;
-    /** 仅持有通知行锁到领取事务提交为止，读已提交隔离使付款可同时插入新待办。 */
-    private final TransactionTemplate claimTransaction;
-    /** 每批最多领取的通知数。 */
-    private static final int BATCH_SIZE = 128;
-    /** 生效的回调设置。 */
+    /** 同进程的资金及通知事实。 */
+    private final ChannelLedger ledger;
+    /** 通知 HTTP 的真实发送配置。 */
     private final ChannelSettings settings;
-    /** 带连接超时的 HTTP 客户端。 */
+    /** HTTP 正文编码。 */
+    private final ObjectMapper json;
+    /** 带建连时限的 HTTP 客户端。 */
     private final HttpClient client;
-    /** 网络操作在调度线程外运行。 */
+    /** 每条网络请求使用独立虚拟线程。 */
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-    /** 同一进程最多持有 256 个任务，从领取发送权保留至回调结果写回。 */
-    private final Semaphore slots = new Semaphore(256);
+    /** 同一时刻最多在途的通知数。 */
+    static final int LIMIT = 256;
+    /** 领取前保留并发槽，结果写入后归还。 */
+    private final Semaphore slots = new Semaphore(LIMIT);
+    /** 单线程等待到期队列及并发槽。 */
+    private final Thread dispatcher = Thread.ofVirtual().name("mock-callback-dispatch").unstarted(this::dispatch);
 
-    /** 连接渠道主库并配置 HTTP 建连时限。
-     * @param db 渠道数据库客户端
-     * @param transactions 渠道库事务管理器
-     * @param settings 平台地址及回调预算
+    /** 配置进程内调度、回调地址和超时。
+     * @param ledger 内存渠道账本
+     * @param settings 已校验的配置
+     * @param json HTTP JSON 编码器
      */
-    public CallbackDelivery(JdbcClient db, PlatformTransactionManager transactions, ChannelSettings settings) {
-        this.db = db;
-        this.claimTransaction = new TransactionTemplate(transactions);
-        this.claimTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    public CallbackDelivery(ChannelLedger ledger, ChannelSettings settings, ObjectMapper json) {
+        this.ledger = ledger;
         this.settings = settings;
+        this.json = json;
         this.client = HttpClient.newBuilder().connectTimeout(settings.callback().connectTimeout()).build();
     }
 
-    /**
-     * 一条已经提交的待回调快照。
-     * @param noticeId 原通知号
-     * @param paymentId 支付单号
-     * @param attemptId 该通知对应的付款尝试
-     * @param payload 固化的 JSON
-     * @param sentCount 已领取的发送次数
-     */
-    public record Due(String noticeId, String paymentId, String attemptId, String payload, int sentCount) {
+    /** 在 Spring 完成注入后启动等待到期队列的单线程。 */
+    @PostConstruct
+    void start() {
+        dispatcher.start();
     }
 
-    /** 为本批预留发送槽，提交领取事务后才派发 HTTP。满批且还有容量时立即再领。 */
-    @Scheduled(fixedDelay = 100)
-    public void scan() {
-        while (!executor.isShutdown()) {
-            int limit = Math.min(BATCH_SIZE, slots.availablePermits());
-            if (limit == 0 || !slots.tryAcquire(limit)) {
-                return;
+    /** 逐次保留并发槽并领取一条通知，派发线程在网络完成后归还槽位。 */
+    private void dispatch() {
+        try {
+            while (!Thread.currentThread().isInterrupted()) {
+                slots.acquire();
+                var claimed = ledger.claim();
+                executor.execute(() -> {
+                    try {
+                        deliver(claimed);
+                    } finally {
+                        slots.release();
+                    }
+                });
             }
-            int reserved = limit;
-            try {
-                long start = System.nanoTime();
-                List<Due> batch = claim(limit);
-                if (!batch.isEmpty()) {
-                    LOG.debug("operation=claim size={} limit={} durationMicros={}", batch.size(), limit,
-                            (System.nanoTime() - start) / 1000);
-                }
-                for (Due due : batch) {
-                    executor.execute(() -> {
-                        try {
-                            deliver(due);
-                        } finally {
-                            slots.release();
-                        }
-                    });
-                    reserved--;
-                }
-                if (batch.size() < limit) {
-                    return;
-                }
-            } finally {
-                // 归还空位及未能派发的名额；已提交但未派发的通知按库内时间恢复。
-                slots.release(reserved);
-            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         }
     }
 
-    /** 锁定到期行，按已尝试次数成组更新。每组共用下次恢复时间，最后一次领取后停止自动重试。
-     * @param limit 本次已预留的发送名额
-     * @return 领取事务成功提交的通知及领取前的发送次数
+    /** 发出一次已领取通知，按实际返回值记录结果，失败则触发限次退避。
+     * @param due 已领取的通知及发送编号
      */
-    List<Due> claim(int limit) {
-        var cb = settings.callback();
-        return claimTransaction.execute(tx -> {
-            List<Due> batch = db.sql("""
-                    SELECT notice_id,payment_id,CONVERT(attempt_id USING utf8mb4) AS attempt_id,payload,sent_count
-                      FROM channel_notification FORCE INDEX (ix_callback_due)
-                     WHERE acknowledged=FALSE AND next_send_at<=UTC_TIMESTAMP(6) AND sent_count<:max
-                     ORDER BY next_send_at,notice_id LIMIT :batch FOR UPDATE SKIP LOCKED
-                    """).param("max", cb.maxAttempts()).param("batch", limit).query(Due.class).list();
-            var groups = batch.stream().collect(Collectors.groupingBy(Due::sentCount,
-                    Collectors.mapping(Due::noticeId, Collectors.toList())));
-            for (var group : groups.entrySet()) {
-                int previous = group.getKey();
-                Long waitMicros = null;
-                if (previous + 1 < cb.maxAttempts()) {
-                    waitMicros = cb.callTimeout().plus(cb.retryDelays().get(previous)).toNanos() / 1000;
-                }
-                int updated = db.sql("""
-                        UPDATE channel_notification SET sent_count=sent_count+1,
-                               next_send_at=TIMESTAMPADD(MICROSECOND,:wait,UTC_TIMESTAMP(6))
-                         WHERE notice_id IN (:ids)
-                        """).param("wait", waitMicros, Types.BIGINT).param("ids", group.getValue()).update();
-                if (updated != group.getValue().size()) {
-                    throw new IllegalStateException("渠道回调领取行数与已锁定通知数不同");
-                }
-            }
-            return batch;
-        });
-    }
-
-    /** 发出单次通知，失败时从本次实际结束计时。
-     * @param due 已原子领取本次发送权的记录
-     */
-    void deliver(Due due) {
+    void deliver(ChannelLedger.Delivery due) {
+        var notice = due.notice();
+        var statement = notice.statement();
+        String p = statement.paymentId();
+        String id = notice.noticeId();
         boolean ok = false;
         try {
-            if (settings.faultInjection().hits("DROP_CALLBACK", due.paymentId())
-                    || settings.faultInjection().hits("DROP_CALLBACK", due.noticeId())) {
-                ChannelFaultHit.record("callback", "DROP_CALLBACK", due.paymentId(), due.attemptId(), due.noticeId());
+            if (settings.faultInjection().hits("DROP_CALLBACK", p)
+                    || settings.faultInjection().hits("DROP_CALLBACK", id)) {
+                ChannelFaultHit.record("callback", "DROP_CALLBACK", p, statement.attemptId(), id);
             } else {
                 var http = HttpRequest.newBuilder(settings.callbackUrl()).timeout(settings.callback().callTimeout())
                         .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(due.payload())).build();
+                        .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(notice))).build();
                 long start = System.nanoTime();
                 try {
                     int status = client.send(http, HttpResponse.BodyHandlers.discarding()).statusCode();
                     ok = status >= 200 && status < 300;
                 } finally {
-                    LOG.debug("operation=callback_http notice={} startNanos={} elapsedNanos={}", due.noticeId(),
+                    LOG.debug("operation=callback_http notice={} startNanos={} elapsedNanos={}", id,
                             start, System.nanoTime() - start);
                 }
             }
-        } catch (IOException ex) {
-            LOG.debug("渠道回调连接中断", ex);
+        } catch (IOException | RuntimeException ex) {
+            LOG.debug("渠道回调发送失败", ex);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-        }
-        LOG.info("operation=callback payment={} notice={} try={} acknowledged={}", due.paymentId(), due.noticeId(),
-                due.sentCount() + 1, ok);
-        if (ok) {
-            db.sql("UPDATE channel_notification SET acknowledged=TRUE,next_send_at=NULL WHERE notice_id=?")
-                    .param(due.noticeId()).update();
-        } else if (due.sentCount() + 1 < settings.callback().maxAttempts()) {
-            long micros = settings.callback().retryDelays().get(due.sentCount()).toNanos() / 1000;
-            db.sql("""
-                    UPDATE channel_notification SET next_send_at=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(6))
-                    WHERE notice_id=? AND sent_count=? AND acknowledged=FALSE
-                    """).params(micros, due.noticeId(), due.sentCount() + 1).update();
+        } finally {
+            ledger.complete(due, ok, settings.callback());
+            LOG.info("operation=callback payment={} notice={} try={} acknowledged={}", p, id, due.sentCount(), ok);
         }
     }
 
-    /** 停止本进程正在运行的回调线程。 */
+    /** 停止等候和在途 HTTP。 */
     @PreDestroy
     public void shutdown() {
-        executor.shutdownNow();
+        dispatcher.interrupt();
+        try {
+            dispatcher.join();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } finally {
+            executor.shutdownNow();
+            client.close();
+        }
     }
 }

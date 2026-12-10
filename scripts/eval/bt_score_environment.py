@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from bisect import bisect_right
+import bt_mock
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
 from bt_plan import LEGACY_MATRIX
@@ -106,12 +107,22 @@ def params(s, deployment, runtime):
         obsolete = sorted(k for k in platform if k.startswith(("bethere.purchase.registration.", "bethere.recovery.lock-order.")))
         if obsolete:
             s.problem("obsolete-platform-setting", *obsolete)
-    for k, v in (
-        ("spring.datasource.hikari.maximum-pool-size", runtime.get("requestedMockPoolMaximum", 16)),
-        ("spring.datasource.hikari.minimum-idle", 2),
-    ):
-        if channel.get(k) != v:
-            s.problem("actual-mock-setting", k, v, channel.get(k))
+    if getattr(s, "mock_memory", False):
+        for key, expected in runtime.get("requestedApp", {}).items():
+            if key.startswith(("bethere.payment.executor.", "bethere.payment.merge-prepare",
+                               "bethere.payment.direct-confirm", "bethere.payment.callback.fast-ack")):
+                if str(platform.get(key)).lower() != str(expected).lower():
+                    s.problem("actual-platform-setting", key, expected, platform.get(key))
+        for k, v in bt_mock.expected_settings(runtime.get("requestedMockPayDelay", (None, None))).items():
+            if channel.get(k) != v:
+                s.problem("actual-mock-setting", k, v, channel.get(k))
+    else:
+        for k, v in (
+            ("spring.datasource.hikari.maximum-pool-size", runtime.get("requestedMockPoolMaximum", 16)),
+            ("spring.datasource.hikari.minimum-idle", 2),
+        ):
+            if channel.get(k) != v:
+                s.problem("actual-mock-setting", k, v, channel.get(k))
 
 
 def environment(s):
@@ -125,12 +136,17 @@ def environment(s):
     masks = {
         **dict.fromkeys(consumers.PLATFORM_CPU_ROLES, consumers.PLATFORM_CPU_MASKS[cpu_count]),
         "mock-channel": "20-21",
-        "channel-mysql": "22-23",
         "proxy": "10-11",
         "collector-process": "10-11",
         "driver": "8,12,14,16,18" if s.batch == "bt-010" else "8-9",
     }
     actual = runtime.get("masks", {})
+    if getattr(s, "mock_memory", False):
+        if any(role == "channel-mysql" or mask == "22-23" for role, mask in actual.items()):
+            s.problem("mock-reserved-cpu-mask")
+        audit_mock(s, runtime, deploy)
+    else:
+        masks["channel-mysql"] = "22-23"
     for role, expected in masks.items():
         if actual.get(role) != expected:
             s.problem("actual-cpu-mask", role, expected, actual.get(role))
@@ -234,6 +250,55 @@ def environment(s):
         s.problem("execution-errors", errors)
 
 
+def audit_mock(s, runtime, deploy):
+    opening = runtime.get("containers", {}).get("mock-channel", {})
+    closing = s.file("mock-final-container.json", {})
+    startup = runtime.get("mockStartupStatus", {})
+    logged = deploy.get("settings", {}).get("channel", {})
+    boot, run = runtime.get("mockBootId"), runtime.get("project")
+    if (runtime.get("mockLedgerFormat") != bt_mock.FORMAT or not boot or not run
+            or opening != closing or not opening.get("running") or opening.get("health") != "healthy"
+            or opening.get("restarts") != 0 or not opening.get("containerId")
+            or (startup.get("bootId"), startup.get("runId")) != (boot, run)
+            or any(startup.get(k) != 0 for k in ("payments", "attempts", "sends"))
+            or (logged.get("bootId"), logged.get("runId")) != (boot, run)):
+        s.problem("mock-deployment-identity", boot, run)
+    samples = []
+    for r in s.rows("mock-ledger.jsonl"):
+        if not r.get("error") and (r.get("bootId"), r.get("runId")) != (boot, run):
+            s.problem("mock-sample-identity", r["ns"])
+        if in_window(r["ns"], s.begin, s.end) and "heapUsedBytes" in r:
+            samples.append(r)
+    callbacks = s.channel["callbacks"]
+    s.extra["mockLedger"] = {
+        "runId": run,
+        "bootId": boot,
+        "results": dict(Counter(row["state"] for row in callbacks if "state" in row)),
+        "httpSendAttempts": sum(r["sent_count"] for r in callbacks),
+        "heapUsedBytes": distribution(row["heapUsedBytes"] for row in samples),
+        "inFlightPeak": max((r["callbacks"]["IN_FLIGHT"] for r in samples), default=None),
+        "scheduledPeak": max((r["scheduled"] for r in samples), default=None),
+    }
+    # 用实际渠道收悉与平台通知号关联，区分回调写入与直接收悉。
+    notice_ids = {n["notice_id"] for n in s.platform["notices"]}
+    s.extra["mockLedger"]["ackedWithoutNotice"] = sum(
+        bool(row.get("acknowledged")) and row["notice_id"] not in notice_ids for row in callbacks
+    )
+    execution = defaultdict(list)
+    for row in s.rows("app-samples.jsonl"):
+        if in_window(row["ns"], s.begin, s.end):
+            for meter in row.get("meters", ()):
+                if meter["name"].startswith("bethere.payment.executor."):
+                    tags = tuple(sorted(meter.get("tags", {}).items()))
+                    execution[(meter["name"], meter["statistic"], tags)].append(meter["value"])
+    s.extra["paymentExecutor"] = [
+        {"meter": name, "statistic": statistic, "tags": dict(tags), **distribution(values),
+         "first": values[0], "last": values[-1]}
+        for (name, statistic, tags), values in sorted(execution.items())
+    ]
+
+
+
 def registration_batches(events, begin, end, *, registered=None):
     """提交次数按成功批次事件落窗，跨窗的逐笔回执单独用全场原号核对。"""
     all_batches = events.get("acceptance_batch", [])
@@ -294,9 +359,10 @@ def consumer_windows(s, settings, final, mock_source):
             for name, pool in sample["pools"].items():
                 pools[name].append(pool)
     mock_file = "mock-pool.jsonl" if mock_source == "process" else "channel-connections.jsonl"
-    for row in s.rows(mock_file):
-        if in_window(row["ns"], s.begin, s.end) and "pool" in row:
-            pools["mock"].append(row["pool"])
+    if not getattr(s, "mock_memory", False):
+        for row in s.rows(mock_file):
+            if in_window(row["ns"], s.begin, s.end) and "pool" in row:
+                pools["mock"].append(row["pool"])
     s.extra["connectionPools"] = {k: consumers.pool_summary(v) for k, v in pools.items() if v}
     groups = {}
     for name, samples in windows.items():

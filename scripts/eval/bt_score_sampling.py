@@ -45,10 +45,12 @@ def audit(s, runtime):
         "rocketmq-broker",
         "rocketmq-namesrv",
         "mock-channel",
-        "channel-mysql",
         "platform",
         "proxy",
     }
+
+    if not getattr(s, "mock_memory", False):
+        roles.add("channel-mysql")
 
     def queues(row):
         d = row.get("diagnostics", {})
@@ -71,7 +73,15 @@ def audit(s, runtime):
     def mock_pool(row):
         return {"active", "pending", "acquireCount", "acquireNanos", "timeouts", "max"} <= row.get("pool", {}).keys()
 
-    if runtime.get("mockPoolSource") == "process":
+    if getattr(s, "mock_memory", False):
+        del checks["channel-connections"]
+        checks["mock-ledger"] = (NS, lambda row: (
+            row.get("bootId") == runtime.get("mockBootId") and row.get("runId") == runtime.get("project")
+            and row.get("format") == runtime.get("mockLedgerFormat")
+            and {"heapUsedBytes", "payments", "attempts", "scheduled", "sends", "outstanding", "callbacks", "lastPaidAt"}
+            <= row.keys()
+        ))
+    elif runtime.get("mockPoolSource") == "process":
         checks["mock-pool"] = (NS, mock_pool)
     elif consumers.BASE + "mode" in settings:
         checks["channel-connections"] = (NS, lambda row: row.get("connections") is not None and mock_pool(row))

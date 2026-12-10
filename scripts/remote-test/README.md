@@ -93,10 +93,13 @@ scripts/remote-test/collect.sh "$JOB" 002-capacity-smoke
 [单笔功能冒烟](bethere-smoke.py)通过任务启动器运行，使用票务库的主办方 901 和观众 902，在独立部署目录保存本轮的购票原号及发布配置。
 
 ```bash
+# 从本部署私有 Mock 配置导出控制面凭据，再启动冒烟，默认取 18090。
+# BETHERE_MOCK_OBSERVATION_TOKEN 与容器内 BETHERE_MOCK_OBSERVATIONTOKEN 相同。
+export BETHERE_MOCK_OBSERVATION_TOKEN
 scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-smoke.py
 ```
 
-渠道 Mock 的 Docker 构建上下文为独立 Maven 工程 `mock-channel/`。在 WSL 先打包该工程，再按[票务启动说明](../../README.md)启动专用 MySQL 和 Mock。
+渠道 Mock 的 Docker 构建上下文为独立 Maven 工程 `mock-channel/`。在 WSL 先打包该工程，再按[票务启动说明](../../README.md)启动平台 MySQL 和独立 Mock。
 
 单笔冒烟接受 DIRECT 或 NOTICE 收款来源，独立验证渠道收到回调应答、平台已入库通知最终处理完成及双库交易一致。单笔冒烟先回读 Broker 实际刷盘类型，在 WSL 启动并关闭一次平台 JVM。购票收到 202 时核对凭据，并在原号 GET 带回。重复运行读取同一夹具，重新验证原收款、原票及原验票回执。每次的 `ledger/verification.json` 保存逐笔裁决、资金和库存，`ledger/deployment.json` 保存两端 Flyway 版本、进程实际 CPU 掩码及启动预算。
 
@@ -114,7 +117,7 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 
 单笔冒烟可设 `BETHERE_SMOKE_FRESH=1` 将新原号留在该作业目录，`BETHERE_SMOKE_PROJECT` 指向本次创建的独立票务 Compose 项目。代理的 HTTP 转发线程上限默认 96，生效配置写入 `proxy.ready` 和 `runtime.json`。消费资源与平台 CPU 专项的单场启动参数及采集口径见[消费资源专项](../eval/bethere-experiments.md#消费资源专项)。
 
-专项启用渠道进程内连接池采样，作业从容器日志提取 `mock-pool.jsonl`，与渠道 MySQL 的连接总数分别核验采样覆盖。
+专项每秒从只读控制面采集 `mock-ledger.jsonl`，核验本场启动号、回调状态和堆用量。排空后导出 `channel-memory.json`、`channel-transport.json`、归一化 `channel.json` 及独立时钟边界，随后销毁容器。旧场继续核对 `mock-pool.jsonl` 与渠道 MySQL 的连接数。运行器 `--mock-pay-delay MIN_MS MAX_MS` 可显式设置本轮独立付款模拟延时。
 
 普通池分流专项使用 `--batch bt-002 --trial 1 --kind formal --consumer-profile split32 --platform-cpus 8`。隔离订阅沿用 32/16/16，购票及查询、付款与恢复、HTTP 通知分别使用 24/96/32 个连接，最小空闲 6/12/4。该档合计 220，平台 MySQL 上限 256，启动时从数据库回读。重现历史档用 `--foreground-pool-max 24 48 16`。旧档 isolated32 仍可按原普通池 64 对照。
 

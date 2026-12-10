@@ -3,6 +3,7 @@ package com.bethere.mock;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -11,15 +12,24 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param callback 发送预算与有限重试
  * @param artificialDelay 渠道 HTTP 处理延时
  * @param faultInjection 实验启用的故障及指定原号
+ * @param payDelayMinMillis 付款独立延时下界，毫秒
+ * @param payDelayMaxMillis 付款独立延时上界，毫秒
+ * @param observationRunId 评测分配的运行号
+ * @param observationToken 评测专用凭据，空值关闭
  */
 @ConfigurationProperties("bethere.mock")
 public record ChannelSettings(URI callbackUrl, Callback callback, Duration artificialDelay,
-        FaultInjection faultInjection) {
+        FaultInjection faultInjection, int payDelayMinMillis, int payDelayMaxMillis,
+        String observationRunId, String observationToken) {
     /** 启动前检查目的地址、人工延时与故障选择。
      * @param callbackUrl 平台回调地址
      * @param callback 发送参数
      * @param artificialDelay 处理延时
      * @param faultInjection 故障设置
+     * @param payDelayMinMillis 付款独立延时下界，毫秒
+     * @param payDelayMaxMillis 付款独立延时上界，毫秒
+     * @param observationRunId 控制面运行号
+     * @param observationToken 控制面凭据
      */
     public ChannelSettings {
         if (callbackUrl == null || !List.of("http", "https").contains(callbackUrl.getScheme())
@@ -29,6 +39,26 @@ public record ChannelSettings(URI callbackUrl, Callback callback, Duration artif
         if (artificialDelay == null || artificialDelay.isNegative()) {
             throw new IllegalArgumentException("bethere.mock.artificial-delay 必须非负");
         }
+        if (payDelayMinMillis < 0 || payDelayMaxMillis < payDelayMinMillis) {
+            throw new IllegalArgumentException("付款模拟延时边界须非负且递增");
+        }
+        observationRunId = observationRunId == null ? "" : observationRunId;
+        observationToken = observationToken == null ? "" : observationToken;
+        if (observationToken.isEmpty() != observationRunId.isEmpty()
+                || (!observationToken.isEmpty() && (observationToken.length() < 32 || observationRunId.isBlank()))) {
+            throw new IllegalArgumentException("渠道控制面须成对设置运行号和至少 32 字符的独立凭据");
+        }
+    }
+
+    /** 选择此次命令在裁决前等待的时长，独立付款范围启用时取代共享延时。
+     * @param operation 当前渠道操作
+     * @return 生效的等待时长
+     */
+    Duration delay(String operation) {
+        if ("pay".equals(operation) && payDelayMaxMillis > 0) {
+            return Duration.ofMillis(ThreadLocalRandom.current().nextLong(payDelayMinMillis, 1L + payDelayMaxMillis));
+        }
+        return artificialDelay;
     }
 
     /**

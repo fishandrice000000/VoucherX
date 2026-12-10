@@ -253,7 +253,7 @@ class Experiment:
         """派生付款均已结束。按最后一次实发与渠道最后实收留足观察期，迟到实收延长观察。"""
         last_send = max((r["sentNs"] for r in self.payments.values() if r.get("sentNs")), default=0)
         while True:
-            value = await self.stores.sql("SELECT COALESCE(MAX(paid_at),0) FROM channel_payment", "channel-mysql")
+            value = (await self.stores.mock_status())["lastPaidAt"]
             last_paid = int(Decimal(value) * NS)
             deadline = max(last_send, last_paid) + 60 * NS
             observed = time.time_ns()
@@ -587,9 +587,7 @@ async def execute(args):
             # 读取渠道账本的实际最后到账时刻。新到账可延长观察，HTTP 首次回复时间不参与截止。
             async def observe_payments():
                 while True:
-                    value = await stores.sql(
-                        "SELECT COALESCE(MAX(paid_at),0) FROM channel_payment", "channel-mysql"
-                    )
+                    value = (await stores.mock_status())["lastPaidAt"]
                     exp.last_payment = int(Decimal(value) * NS)
                     if not exp.pending:
                         break

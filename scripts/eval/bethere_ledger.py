@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import time
 
+import bt_mock
+
 
 # 每张表单独导出；渠道清单不使用来自平台的 P 或 O 过滤。
 PLATFORM = {
@@ -109,7 +111,10 @@ def capture(args):
         cmd.extend(["-f", str(args.compose_override)])
     clocks = {}
     migrations = {}
-    for role, service, tables in (("platform", "mysql", OUTCOME_PLATFORM), ("channel", args.channel_service, CHANNEL)):
+    sources = [("platform", "mysql", OUTCOME_PLATFORM)]
+    if args.channel_service:
+        sources.append(("channel", args.channel_service, CHANNEL))
+    for role, service, tables in sources:
         run = cmd + ["exec", "-T", service, "sh", "-ec",
                      'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --unbuffered --batch --raw --skip-column-names --default-character-set=utf8mb4 -u "$MYSQL_USER" "$MYSQL_DATABASE"']
         clocks[role] = sample_db_clock(run)
@@ -129,6 +134,12 @@ def capture(args):
             else:
                 snapshot[key].append(parsed)
         save(dest / (role + ".json"), snapshot)
+    if not args.channel_service:
+        clocks["channel"] = bt_mock.sample_clock()
+        raw, transport = bt_mock.snapshot()
+        save(dest / "channel-memory.json", raw)
+        save(dest / "channel-transport.json", transport)
+        save(dest / "channel.json", bt_mock.ledger(raw))
     save(dest / "clocks.json", clocks)
     ids = subprocess.check_output(cmd + ["ps", "-q"], text=True).split()
     runtime = []
@@ -570,7 +581,7 @@ def main():
     snap.add_argument("--compose-override", type=Path, help="健康吞吐场的附加 Compose 文件")
     snap.add_argument("--compose-file", type=Path, default=Path("compose.yaml"))
     snap.add_argument("--project", default="bethere")
-    snap.add_argument("--channel-service", default="channel-mysql")
+    snap.add_argument("--channel-service", help="仅旧 MySQL 部署采集时指定渠道容器名")
     snap.add_argument("--fault-since", type=datetime.fromisoformat, help="按带时区的 ISO-8601 时刻过滤本场 Mock 故障命中")
     snap.add_argument("--platform-log", type=Path, help="从平台日志及本部署 Mock 的 Docker 日志采集两端生效预算")
     snap.add_argument("--platform-pid", type=int, help="记录 WSL 平台进程实际 CPU 掩码")

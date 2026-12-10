@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,16 +28,26 @@ from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
 from bt_plan import BATCHES, COUNTS, MATRIX, trial_config
 from bt_observe import api
 import bt_consumer_resources as consumers
+import bt_mock
 
 JAR = ROOT / "target/bethere-0.1.0-SNAPSHOT.jar"
 MOCK = ROOT / "mock-channel/target/bethere-mock-channel-0.1.0-SNAPSHOT.jar"
 COMPOSE = HERE / "bt-compose.yaml"
 TOPIC = "BeThere_TicketWork"
-MOCK_POOL_MAXIMUM = 64
+PAYMENT = {
+    "bethere.payment.merge-prepare": True,
+    "bethere.payment.direct-confirm": True,
+    "bethere.payment.callback.fast-ack": True,
+    "bethere.payment.executor.enabled": True,
+    "bethere.payment.executor.concurrency": 128,
+    "bethere.payment.executor.queue-capacity": 64,
+    "bethere.payment.executor.queue-timeout": "PT0.25S",
+    "bethere.payment.executor.response-timeout": "PT3.5S",
+    "bethere.payment.executor.shutdown-timeout": "PT10S",
+}
 PURCHASE_HANDOFF = "bethere.purchase.handoff"
 RECEIPT_SECRET = "BT_PURCHASE_RECEIPT_SECRET"
 MASKS = {
-    "channel-mysql": "22-23",
     "mock-channel": "20-21",
     "collector": "10-11",
 }
@@ -106,7 +117,9 @@ def inspect_services(compose, platform_mask):
         service = row["Config"]["Labels"]["com.docker.compose.service"]
         pid = row["State"]["Pid"]
         result[service] = dict(
-            pid=pid, mask=mask(pid), image=row["Image"], configured=row["HostConfig"]["CpusetCpus"]
+            pid=pid, mask=mask(pid), image=row["Image"], configured=row["HostConfig"]["CpusetCpus"],
+            containerId=row["Id"], restarts=row["RestartCount"], startedAt=row["State"]["StartedAt"],
+            health=row["State"].get("Health", {}).get("Status"), running=row["State"]["Running"],
         )
         if service == "mock-channel":
             result[service]["networkMode"] = row["HostConfig"]["NetworkMode"]
@@ -130,21 +143,6 @@ def drain_queues(raw, platform, settings):
         if platform.poll() is not None or time.monotonic() >= deadline:
             return
         time.sleep(0.25)
-
-
-def archive_mock_pool(raw):
-    """提取渠道进程定时原件，样本时间取自渠道，采集失败行原样参与覆盖验证。"""
-    marker = "BETHERE_MOCK_POOL "
-    count = 0
-    with (raw / "services.log").open() as source, (raw / "mock-pool.jsonl").open("x") as output:
-        for line in source:
-            if marker in line:
-                payload = line.split(marker, 1)[1]
-                json.loads(payload)
-                output.write(payload)
-                count += 1
-    if not count:
-        raise ValueError("渠道未输出进程内连接池样本")
 
 
 def collector_counters(path):
@@ -316,10 +314,10 @@ def current_trial(t):
 
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
           notice_resources=None, issue_resources=None, lock_resources=None, platform_jar=JAR,
-          fixed_admission_rate=None):
+          fixed_admission_rate=None, mock_pay_delay=(0, 0)):
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources, issue_resources,
                                          lock_resources=lock_resources)
-    requested_app = {**settings, **t["app"]}
+    requested_app = {**settings, **PAYMENT, **t["app"]}
     if fixed_admission_rate is not None:
         requested_app["bethere.admission.fixed-rate"] = fixed_admission_rate
     platform_mysql_limit = 151
@@ -343,8 +341,12 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         BT_STATE_DIR=str(state),
         BT_BASE_URL="http://127.0.0.1:28089",
         BT_AUTH_SECRET=secrets.token_hex(32),
+        BT_MOCK_RUN_ID=project,
+        BETHERE_MOCK_OBSERVATION_URL="http://127.0.0.1:28090",
+        BETHERE_MOCK_OBSERVATION_TOKEN=secrets.token_hex(32),
     )
     env.pop(RECEIPT_SECRET, None)
+    env.pop("BT_MOCK_BOOT_ID", None)
     raw.mkdir()
     write(raw / "trial.json", t)
     gateway = output(
@@ -352,7 +354,13 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     )
     (state / "broker.conf").write_text(broker_configuration((ROOT / "docker/rocketmq/broker.conf").read_text()))
     (state / "broker.conf").chmod(0o644)
-    (state / "mock.env").write_text(f"SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE={MOCK_POOL_MAXIMUM}\nBETHERE_MOCK_OBSERVATION_POOLSAMPLING=true\n")
+    mock_settings = {
+        "BETHERE_MOCK_OBSERVATIONRUNID": project,
+        "BETHERE_MOCK_OBSERVATIONTOKEN": env["BETHERE_MOCK_OBSERVATION_TOKEN"],
+        "BETHERE_MOCK_PAYDELAYMINMILLIS": mock_pay_delay[0],
+        "BETHERE_MOCK_PAYDELAYMAXMILLIS": mock_pay_delay[1],
+    }
+    (state / "mock.env").write_text("".join(f"{key}={value}\n" for key, value in mock_settings.items()))
     otel = raw / "otel"
     otel.mkdir()
     config = dict(
@@ -370,8 +378,6 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     for key in (
         "BETHERE_DB_PASSWORD",
         "BETHERE_DB_ROOT_PASSWORD",
-        "BETHERE_CHANNEL_PASSWORD",
-        "BETHERE_CHANNEL_ROOT_PASSWORD",
     ):
         config[key] = secrets.token_hex(24)
     (state / ".env").write_text("".join(f"{k}={v}\n" for k, v in config.items()))
@@ -507,6 +513,30 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             outcome_store = until(lambda: check_platform_outcome_store(raw / "platform.log"), platform)
             until(lambda: consumers.ready(api("lockdiagnostics?broker=false"), requested_app, broker=False), platform)
             containers = inspect_services(compose, platform_mask)
+            initial = until(lambda: bt_mock.request("status", {"runId": project}, env=env))
+            if initial["payments"] or initial["attempts"] or containers["mock-channel"]["restarts"]:
+                raise RuntimeError("本场 Mock 首次读取须来自空账且未重启的进程")
+            try:
+                with urllib.request.urlopen(env["BETHERE_MOCK_OBSERVATION_URL"] + "/internal/mock-ledger/snapshot",
+                                            timeout=3):
+                    raise RuntimeError("Mock 快照可未经认证读取")
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+            env["BT_MOCK_BOOT_ID"] = initial["bootId"]
+            mock_clock_start = bt_mock.sample_clock(env)
+            channel_settings = last_settings(output(*compose, "logs", "--no-color", "--no-log-prefix",
+                                                   "mock-channel").splitlines())
+            with (raw / "platform.log").open() as log:
+                platform_settings = last_settings(log)
+            for key, expected in bt_mock.expected_settings(mock_pay_delay).items():
+                if channel_settings["settings"].get(key) != expected:
+                    raise RuntimeError(f"Mock 实际配置与本场请求不符 {key}")
+            if channel_settings.get("bootId") != initial["bootId"] or channel_settings.get("runId") != project:
+                raise RuntimeError("Mock 启动回执与控制面的身份不符")
+            for key in PAYMENT:
+                if str(platform_settings["settings"].get(key)).lower() != str(requested_app[key]).lower():
+                    raise RuntimeError(f"平台付款实际配置与本场请求不符 {key}")
             if mask(platform.pid) != platform_mask:
                 raise RuntimeError(f"平台进程 CPU 掩码与请求不符，实际 {mask(platform.pid)}，预期 {platform_mask}")
             proxy_ready = json.loads((raw / "proxy.ready").read_text())
@@ -527,14 +557,17 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 consumerProfile=consumer_profile,
                 proxyForwardWorkers=proxy_ready["forwardWorkers"],
                 rowLockIntervalMs=250,
-                mockPoolSource="process",
+                mockLedgerFormat=bt_mock.FORMAT,
+                mockBootId=initial["bootId"],
+                mockStartupStatus=initial,
+                mockClockStart=mock_clock_start,
+                requestedMockPayDelay=list(mock_pay_delay),
                 matrixSize=MATRIX,
                 project=project,
                 revision=output("git", "rev-parse", "HEAD"),
                 queues=queues,
                 jvm=jvm,
                 requestedApp=requested_app,
-                requestedMockPoolMaximum=MOCK_POOL_MAXIMUM,
                 artifacts={p.name: digest(p) for p in (platform_jar, MOCK)},
                 containers=containers,
                 otelRatio=t["otelRatio"],
@@ -604,6 +637,11 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             phase("driverEnd")
             attempt("pacing", lambda: write(raw / "pacing.json", api("lockpacing")))
             attempt("queues", lambda: drain_queues(raw, platform, requested_app))
+
+            def callbacks_drained():
+                return bt_mock.request("status", env=env)["outstanding"] == 0
+
+            attempt("mockDrain", lambda: until(callbacks_drained, timeout=20))
             stop(observer)
             attempt(
                 "snapshot",
@@ -625,8 +663,16 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     raw / "platform.log",
                     "--output",
                     raw / "snapshot",
+                    env=env,
                 ),
             )
+            def record_final_mock():
+                observed = inspect_services(compose, platform_mask)["mock-channel"]
+                write(raw / "mock-final-container.json", observed)
+                if observed != containers["mock-channel"]:
+                    raise RuntimeError("Mock 进程或容器身份在试次期间变化")
+
+            attempt("mockContainer", record_final_mock)
             stop(platform)
             if use_otel:
                 attempt("collector", lambda: collector_counters(otel / "after.prom"))
@@ -639,7 +685,6 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     finally:
         with (raw / "services.log").open("x") as log:
             attempt("serviceLogs", lambda: run(*compose, *profile, "logs", "--no-color", stdout=log))
-        attempt("mockPool", lambda: archive_mock_pool(raw))
         attempt("cleanup", lambda: run(*compose, *profile, "down", "--volumes", "--timeout", "15"))
         phase("cleanupEnd")
         write(raw / "execution-errors.json", errors)
@@ -678,6 +723,8 @@ def main():
                         help="split32 档 MQ 确认收款回调线程数与专池上限")
     parser.add_argument("--issue-ticket-resources", nargs=2, type=int, metavar=("THREADS", "CONNECTIONS"),
                         help="split32 档 MQ 出票回调线程数与专池上限")
+    parser.add_argument("--mock-pay-delay", nargs=2, type=int, default=(0, 0), metavar=("MIN_MS", "MAX_MS"),
+                        help="Mock 付款独立模拟耗时的均匀毫秒范围，默认关闭")
     parser.add_argument("--platform-jar", type=Path, help="使用已冻结的平台 JAR，适合跨默认配置提交的同制品对照")
     parser.add_argument("--build-timestamp", type=int, help="使用基准制品的 Unix 构建时间戳以复现 JAR 哈希")
     args = parser.parse_args()
@@ -689,6 +736,8 @@ def main():
                                        lock_resources=args.lock_order_resources)
         except ValueError as error:
             parser.error(str(error))
+    if not 0 <= args.mock_pay_delay[0] <= args.mock_pay_delay[1] <= 2**31 - 1:
+        parser.error("Mock 付款延时范围必须为非负且递增的 32 位整数")
     if args.fixed_admission_rate is not None and not 1 <= args.fixed_admission_rate <= 2**31 - 1:
         parser.error("固定入口速率必须是正的 32 位整数")
     if (args.consumer_profile or args.platform_cpus != 4 or args.fixed_admission_rate is not None) and (
@@ -736,7 +785,8 @@ def main():
                       platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
                       lock_resources=args.lock_order_resources, notice_resources=args.payment_notice_resources,
                       issue_resources=args.issue_ticket_resources,
-                      platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate)
+                      platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
+                      mock_pay_delay=args.mock_pay_delay)
                 code = 0
             except Exception as exc:
                 import traceback

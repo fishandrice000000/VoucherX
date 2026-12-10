@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在独立部署按原号完成购票、收款、出票、验票及双库核对。"""
+"""在独立部署按原号完成购票、收款、出票、验票及独立渠道核对。"""
 import json
 import os
 import secrets
@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from bt_job import check_platform_outcome_store, check_synchronous_broker
+import bt_mock
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE = Path(os.environ.get("BETHERE_STATE_DIR", Path.home() / "voucherx-runner/state/bethere"))
@@ -40,8 +41,8 @@ def api(method, path, token=None, body=None, *, receipt=None):
         return error.code, json.load(error), None
 
 
-def sql(statement, database_service="mysql"):
-    command = COMPOSE + ["exec", "-T", database_service, "sh", "-ec",
+def sql(statement):
+    command = COMPOSE + ["exec", "-T", "mysql", "sh", "-ec",
                          'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -u "$MYSQL_USER" "$MYSQL_DATABASE"']
     return subprocess.check_output(command, input=statement, text=True, cwd=ROOT).strip()
 
@@ -129,15 +130,19 @@ def exercise(tokens, platform_pid):
     assert source in ("DIRECT", "NOTICE"), source
     # 即使同步回执先确认，也要独立看到渠道收到 204。已入库通知须完成消费。
     for _ in range(80):
-        acknowledged = sql(f"SELECT acknowledged FROM channel_notification WHERE payment_id='{payment['paymentId']}'",
-                           "channel-mysql")
+        snapshot = bt_mock.ledger(bt_mock.request("snapshot"))
+        channel_payments = {p["payment_id"]: p for p in snapshot["channel"]}
+        ids = [r for r in snapshot["callbacks"] if r["payment_id"] == payment["paymentId"]]
+        acknowledged = any(r["acknowledged"] and r["acknowledged_at"] for r in ids)
         notice = sql(f"SELECT status FROM ticket_payment_notice WHERE payment_id='{payment['paymentId']}'")
-        if acknowledged == "1" and (notice == "DONE" or (not notice and source == "DIRECT")):
+        if acknowledged and (notice == "DONE" or (not notice and source == "DIRECT")):
             break
         time.sleep(.25)
     else:
         raise AssertionError((source, acknowledged, notice))
-    channel = sql(f"SELECT transaction_id,received_cents FROM channel_payment WHERE order_id={order['id']}", "channel-mysql")
+    independent = channel_payments[payment["paymentId"]]
+    assert independent["order_id"] == int(order["id"]), independent
+    channel = f"{independent['transaction_id']}\t{independent['received_cents']}"
     assert channel == receipt, (channel, receipt)
     fixture["paymentId"] = payment["paymentId"]
     FIXTURE.write_text(json.dumps(fixture))
@@ -163,6 +168,11 @@ def exercise(tokens, platform_pid):
 
 
 def main():
+    if not os.environ.get("BETHERE_MOCK_OBSERVATION_TOKEN"):
+        raise RuntimeError("从本部署的私有 Mock 配置加载 BETHERE_MOCK_OBSERVATION_TOKEN")
+    os.environ.setdefault("BETHERE_MOCK_OBSERVATION_URL", "http://127.0.0.1:18090")
+    status = bt_mock.request("status")
+    os.environ.update(BT_MOCK_BOOT_ID=status["bootId"], BT_MOCK_RUN_ID=status["runId"])
     check_synchronous_broker(COMPOSE, RESULT, port=11911)
     tokens = [secrets.token_hex(24), secrets.token_hex(24)]
     credentials = [{"token": tokens[0], "role": "organizer", "organizer-id": 901},

@@ -284,7 +284,7 @@ class PaymentObservationTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             stores = AsyncMock()
-            stores.sql.side_effect = ["10", "20", "20"]
+            stores.mock_status.side_effect = [{"lastPaidAt": t} for t in ("10", "20", "20")]
             exp = Experiment(AsyncMock(), stores, trial_config("bt-002", 1), 1, 1, Path(tmp))
             self.addCleanup(exp.witness.close)
             self.addCleanup(exp.outcomes.close)

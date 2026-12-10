@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 import sys
 
+import bt_mock
 from bethere_ledger import (CHANNEL, OUTCOME_PLATFORM, OUTCOME_SETTING, OUTCOME_STORE, PLATFORM, clock_check,
                             outcome_status, payable_orders, verify)
 
@@ -114,6 +115,11 @@ class Round:
         deployment_file = root / "snapshot/deployment.json"
         deployment = read_json(deployment_file) if deployment_file.is_file() else {}
         platform_settings = deployment.get("settings", {}).get("platform", {}).get("settings", {})
+        self.mock_memory = (bool(runtime_data.get("mockLedgerFormat"))
+                            or (root / "snapshot/channel-memory.json").exists()
+                            or deployment.get("settings", {}).get("channel", {}).get("settings", {})
+                            .get("bethere.mock.ledger-format") == bt_mock.FORMAT)
+        self.mock_snapshot_ok = not self.mock_memory
         self.order_outcomes = (runtime_data.get("outcomeStore") == OUTCOME_STORE
                                or platform_settings.get(OUTCOME_SETTING) == OUTCOME_STORE)
         self.broker_handoff = (self.order_outcomes
@@ -180,6 +186,8 @@ class Round:
         self.channels = index(self.channel["channel"], "payment_id")
         self.receipts = index(self.platform["checkins"], "request_no")
         self.clock_ok = self.check_clocks()
+        if self.mock_memory:
+            self.check_mock_evidence(runtime_data)
         self.frozen = [x for x in self.plan if x["phase"] == "formal"]
         self.formal = [x for x in self.calls if x["phase"] == "formal" and x.get("sentNs") is not None]
         self.purchases = [x for x in self.formal if x["action"] == "purchase"]
@@ -190,6 +198,24 @@ class Round:
             for r, events in self.event_by_request.items()
             if events.get("lock_committed")
         }
+
+    def check_mock_evidence(self, runtime):
+        raw = self.file("snapshot/channel-memory.json", {})
+        transport = self.file("snapshot/channel-transport.json", {})
+        end_clock = self.file("snapshot/clocks.json", {}).get("channel", {})
+        try:
+            issues = list(bt_mock.evidence_issues(raw, transport, runtime, end_clock))
+            normalized = bt_mock.ledger(raw)
+            for name, rows in normalized.items():
+                if json.dumps(rows, default=str, sort_keys=True) != json.dumps(
+                    self.channel[name], default=str, sort_keys=True
+                ):
+                    issues.append("snapshot-normalization-" + name)
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            issues = ["snapshot-evidence-incomplete"]
+        for issue in issues:
+            self.problem(issue, "mock-channel")
+        self.mock_snapshot_ok = not issues
 
     def problem(self, code, *ids, business=False):
         (self.incorrect if business else self.invalid).append({"issue": code, "ids": list(ids)})
@@ -231,6 +257,12 @@ class Round:
         ok = bool(
             covers and gaps and len(offsets) == len(points) and max(gaps) <= 10 and clock_check(clocks, 10)
         )
+
+        if self.mock_memory:
+            initial = self.file("runtime.json", {}).get("mockClockStart", {})
+            ok = ok and bool(initial) and all(
+                abs(initial.get(bound, float("inf"))) <= 10 for bound in ("lowMs", "highMs")
+            )
 
         if not ok:
             self.problem("clock-not-calibrated")
@@ -767,7 +799,7 @@ class Round:
         }
 
     def snapshot_complete(self):
-        return not self.missing_tables and all(
+        return self.mock_snapshot_ok and not self.missing_tables and all(
             (self.root / "snapshot" / (name + ".json")).is_file() for name in ("platform", "channel")
         )
 

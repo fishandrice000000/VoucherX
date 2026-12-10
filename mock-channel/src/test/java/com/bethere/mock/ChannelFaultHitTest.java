@@ -35,11 +35,13 @@ class ChannelFaultHitTest {
         assertThatThrownBy(() -> unavailable.read(p)).isInstanceOf(ResponseStatusException.class);
         verify(ledger, never()).query(p);
         unavailable.read(UUID.randomUUID());
-        var callback = new CallbackDelivery(null,
-                mock(org.springframework.transaction.PlatformTransactionManager.class),
-                settings("DROP_CALLBACK", "n1"));
+        var callback = new CallbackDelivery(ledger, settings("DROP_CALLBACK", "n1"),
+                JsonMapper.builder().build());
+        var statement = new ChannelProtocol.Statement(p.toString(), 5, 18000, BigDecimal.TEN, "OPEN", a,
+                "DECLINED", null, null, null, null, null, null);
         try {
-            callback.deliver(new CallbackDelivery.Due("n1", p.toString(), a, "{}", 0));
+            callback.deliver(new ChannelLedger.Delivery(new ChannelProtocol.Notice("n1", statement),
+                    1, "IN_FLIGHT", null, null));
         } finally {
             callback.shutdown();
         }
@@ -67,7 +69,7 @@ class ChannelFaultHitTest {
     private ChannelSettings settings(String mode, String target) {
         var cb = new ChannelSettings.Callback(Duration.ofMillis(100), Duration.ofSeconds(1), 1, List.of());
         return new ChannelSettings(URI.create("http://localhost/callback"), cb, Duration.ZERO,
-                new ChannelSettings.FaultInjection(true, mode, List.of(target)));
+                new ChannelSettings.FaultInjection(true, mode, List.of(target)), 0, 0, "", "");
     }
 
     /** 仅收集完整日志行中的固定标记，原号如含换行必须已在 JSON 内转义。

@@ -5,10 +5,14 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eval"))
+import bt_mock
 
 
 def sample_until(stop, path, interval, read):
@@ -20,7 +24,7 @@ def sample_until(stop, path, interval, read):
                 row = read()
             except Exception as exc:
                 row = {"error": repr(exc)}
-            stream.write(json.dumps(dict(ns=at, endedNs=time.time_ns(), **row), separators=(",", ":")) + "\n")
+            stream.write(json.dumps(dict(ns=at, endedNs=time.time_ns(), **row), separators=(",", ":"), default=str) + "\n")
             due += interval
             if due < time.monotonic():
                 due = time.monotonic()
@@ -94,7 +98,6 @@ def main():
         return json.loads(connection.stdout.readline())
 
     platform = mysql_session("mysql")
-    channel = mysql_session("channel-mysql")
 
     def locks():
         sql = """SELECT JSON_OBJECT('waits', (SELECT COALESCE(JSON_ARRAYAGG(JSON_OBJECT(
@@ -117,10 +120,6 @@ def main():
           'connections',(SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME='Threads_connected'));"""
         return query(platform, sql)
 
-    def channel_connections():
-        return query(channel, """SELECT JSON_OBJECT('connections',VARIABLE_VALUE)
-                     FROM performance_schema.global_status WHERE VARIABLE_NAME='Threads_connected';""")
-
     def clock():
         return {"monoNs": time.monotonic_ns(), "realtimeNs": time.time_ns()}
 
@@ -130,7 +129,7 @@ def main():
         ("clock", 0.25, clock),
         ("queue-progress", 1, lambda: {"diagnostics": api("lockdiagnostics?broker=true")}),
         ("bucket-waits", 0.25, locks),
-        ("channel-connections", 1, channel_connections),
+        ("mock-ledger", 1, lambda: bt_mock.request("status")),
     ]
     threads = [
         threading.Thread(target=sample_until, args=(stop, raw / (name + ".jsonl"), period, fn), daemon=True)
@@ -143,9 +142,8 @@ def main():
         stop.wait()
     finally:
         stop.set()
-        for proc in (platform, channel):
-            proc.stdin.close()
-            proc.wait(timeout=10)
+        platform.stdin.close()
+        platform.wait(timeout=10)
         for thread in threads:
             thread.join(timeout=5)
 

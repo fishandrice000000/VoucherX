@@ -90,18 +90,21 @@ scripts/remote-test/collect.sh "$JOB" 002-capacity-smoke
 
 [票务 JVM 启动器](run-bethere.sh)读取该目录的外部配置，默认监听 18089。首次启动时在私有状态目录创建签名密钥，后续启动复用，并通过平台进程环境传递。
 
-[单笔功能冒烟](bethere-smoke.py)通过任务启动器运行，使用票务库的主办方 901 和观众 902，在独立部署目录保存本轮的购票原号及发布配置。
+[单笔功能冒烟](bethere-smoke.py)通过任务启动器运行，使用票务库的主办方 901 和观众 902，在独立部署目录保存本轮的购票原号及发布配置。先按[控制面说明](../../mock-channel/README.md#评测控制面)启用私有凭据。在任务进程内从部署的 `BETHERE_MOCK_ENV_FILE` 载入相同凭据，默认访问本机 18090。部署另设渠道端口时，在同一私有文件提供 `BETHERE_MOCK_OBSERVATION_URL`。
 
 ```bash
-# 从本部署私有 Mock 配置导出控制面凭据，再启动冒烟，默认取 18090。
-# BETHERE_MOCK_OBSERVATION_TOKEN 与容器内 BETHERE_MOCK_OBSERVATIONTOKEN 相同。
-export BETHERE_MOCK_OBSERVATION_TOKEN
-scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-smoke.py
+mock_env="$HOME/voucherx-runner/state/bethere/mock.env"
+scripts/remote-test/start-job.sh bt-smoke bash -ec '
+  source "$1"
+  export BETHERE_MOCK_OBSERVATION_TOKEN="${BETHERE_MOCK_OBSERVATIONTOKEN:?}"
+  export BETHERE_MOCK_OBSERVATION_URL
+  exec python3 scripts/remote-test/bethere-smoke.py
+' bethere-smoke "$mock_env"
 ```
 
 渠道 Mock 的 Docker 构建上下文为独立 Maven 工程 `mock-channel/`。在 WSL 先打包该工程，再按[票务启动说明](../../README.md)启动平台 MySQL 和独立 Mock。
 
-单笔冒烟接受 DIRECT 或 NOTICE 收款来源，独立验证渠道收到回调应答、平台已入库通知最终处理完成及双库交易一致。单笔冒烟先回读 Broker 实际刷盘类型，在 WSL 启动并关闭一次平台 JVM。购票收到 202 时核对凭据，并在原号 GET 带回。重复运行读取同一夹具，重新验证原收款、原票及原验票回执。每次的 `ledger/verification.json` 保存逐笔裁决、资金和库存，`ledger/deployment.json` 保存两端 Flyway 版本、进程实际 CPU 掩码及启动预算。
+单笔冒烟接受 DIRECT 或 NOTICE 收款来源，独立验证渠道收到回调应答、平台已入库通知最终处理完成及平台和独立渠道交易一致。单笔冒烟先回读 Broker 实际刷盘类型，在 WSL 启动并关闭一次平台 JVM。购票收到 202 时核对凭据，并在原号 GET 带回。同一 Mock 进程内重复运行可复核原收款、原票及验票回执。Mock 重启清空独立账本，须使用新夹具和独立部署。每次的 `ledger/verification.json` 保存逐笔裁决、资金和库存，`ledger/deployment.json` 保存平台 Flyway、渠道启动号、进程实际 CPU 掩码及启动预算。
 
 票务验收结果按独立编号回收。例如 `scripts/remote-test/collect.sh "$JOB" bt-001-checkin bt-001-1` 写入 `eval/bt-001-checkin/raw/bt-001-1/`。回收要求任务日志及实际退出码齐全。只有实际试次产生后才在评测索引登记编号。[票务驱动、采集和逐单核对](../eval/README.md#bethere-购票驱动与账实核对)
 

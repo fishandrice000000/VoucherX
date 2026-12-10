@@ -94,7 +94,7 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 主办方调用 `POST /api/organizer/check-ins`，提交 `{"ticketId":123,"requestNo":"gate-001"}`。成功回执保存原验票号、票号和 `checkedInAt`。终端可用 `GET /api/organizer/check-ins?requestNo=gate-001` 查回本主办方的原回执。原号同票重复提交返回相同回执。
 
-通过 WSL [远程测试入口](scripts/remote-test/README.md)运行单笔冒烟。每个任务目录的 `client/` 保存逐次 HTTP 回执，`ledger/` 保存平台库与渠道库快照、资源配置以及逐原号核对结果。[票务发生器与资金库存复算](scripts/eval/README.md)
+通过 WSL [远程测试入口](scripts/remote-test/README.md)运行单笔冒烟。每个任务目录的 `client/` 保存逐次 HTTP 回执，`ledger/` 保存平台 MySQL 与独立渠道账本快照、资源配置以及逐原号核对结果。[票务发生器与资金库存复算](scripts/eval/README.md)
 
 ## 验证与历史
 

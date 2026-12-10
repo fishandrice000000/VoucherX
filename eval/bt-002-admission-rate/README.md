@@ -67,3 +67,5 @@
 - [bt-002-32](raw/bt-002-32/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T110146Z-5BUUzp`。[RocketMQ 同步持久受理与消费端合批登记](bt-002-32.md)
 
 - [bt-002-33](raw/bt-002-33/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T132446Z-Eo4nhj`。[RocketMQ 同步受理与订单终态裁决](bt-002-33.md)
+
+- [bt-002-34](raw/bt-002-34/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T164511Z-xWoO12`。[付款事务精简与 Mock 内存账本](bt-002-34.md)

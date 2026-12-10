@@ -71,6 +71,8 @@ def expected_settings(trial, requested_app=None):
             expected[f"bethere.breaker.{dep}.{tag}"] = v
     expected.update({k: v for k, v in requested_app.items() if k.startswith((consumers.BASE, consumers.ORDINARY, consumers.SPLIT))})
     expected.update({k: v for k, v in requested_app.items() if k.startswith("bethere.purchase.registration.")})
+    if "bethere.purchase.handoff" in requested_app:
+        expected["bethere.purchase.handoff"] = requested_app["bethere.purchase.handoff"]
     expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
     return expected
 
@@ -140,6 +142,11 @@ def environment(s):
         "jvm": jvm,
         "queues": queues,
     }
+    if getattr(s, "broker_handoff", False):
+        flush = s.file("broker-config.json", {}).get("flushDiskType")
+        if flush != "SYNC_FLUSH" or runtime.get("brokerFlushDiskType") != flush:
+            s.problem("broker-flush-disk-type", flush, runtime.get("brokerFlushDiskType"))
+        s.extra["environment"].update(purchaseHandoff="broker", brokerFlushDiskType=flush)
     run = s.run
     durations = {
         "deploy": delta_ms(lifecycle.get("deployEnd"), lifecycle.get("deployStart")),
@@ -193,7 +200,10 @@ def environment(s):
                 s.problem("undrained-broker-queue", name, row["queue"], row["maxOffset"],
                           q.get("localConsumedOffset"), business=True)
     if settings.get("bethere.purchase.registration.mode") == "adaptive":
-        s.extra["registrationBatches"] = registration_batches(s.event, s.begin, s.end)
+        registered = None
+        if getattr(s, "broker_handoff", False):
+            registered = (rid for rid, row in s.requests.items() if row.get("accepted_at") is not None)
+        s.extra["registrationBatches"] = registration_batches(s.event, s.begin, s.end, registered=registered)
     if consumers.BASE + "mode" in settings:
         consumer_windows(s, settings, final, runtime.get("mockPoolSource"))
     errors = s.file("execution-errors.json", [])
@@ -201,20 +211,21 @@ def environment(s):
         s.problem("execution-errors", errors)
 
 
-def registration_batches(events, begin, end):
+def registration_batches(events, begin, end, *, registered=None):
     """提交次数按成功批次事件落窗，跨窗的逐笔回执单独用全场原号核对。"""
     all_batches = events.get("acceptance_batch", [])
     batches = [row for row in all_batches if in_window(row["atNs"], begin, end)]
     sizes = [len(row["requestIds"]) for row in batches]
     requests = sum(sizes)
-    accepted = Counter(row["requestId"] for row in events.get("accepted", []))
+    accepted_ids = registered if registered is not None else (row["requestId"] for row in events.get("accepted", []))
+    accepted = Counter(accepted_ids)
     batched = Counter(rid for row in all_batches for rid in row["requestIds"])
 
     def summary(durations):
         ms = [value / 1_000_000 for value in durations]
         return dict(distribution(ms), mean=sum(ms) / len(ms) if ms else None)
 
-    return {
+    report = {
         "commits": len(batches),
         "commitsPerSecond": len(batches) * 1_000_000_000 / (end - begin),
         "requests": requests,
@@ -230,6 +241,9 @@ def registration_batches(events, begin, end):
             "repeatedInBatches": batched.total() - len(batched),
         },
     }
+    if registered is not None:
+        report["reconciledAgainst"] = "snapshot/platform.json:requests.accepted_at"
+    return report
 
 
 def consumer_windows(s, settings, final, mock_source):

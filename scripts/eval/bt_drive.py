@@ -108,7 +108,7 @@ async def fixtures(d, stores, t, rows):
 
 
 class Experiment:
-    def __init__(self, d, stores, t, session, version, out):
+    def __init__(self, d, stores, t, session, version, out, *, broker_handoff=False):
         self.d, self.stores, self.t, self.session, self.version, self.out = (
             d,
             stores,
@@ -118,6 +118,7 @@ class Experiment:
             out,
         )
         self.following = {}
+        self.broker_handoff = broker_handoff
         self.unresolved = set()
         self.failures = []
         self.payments = {}
@@ -365,7 +366,11 @@ class Experiment:
             return
         if resp["status"] not in (200, 202) or resp["body"].get("requestId") != rid:
             if not resp["status"] or resp["body"].get("code") == "OUTCOME_UNKNOWN":
-                self.unresolved.add(rid)
+                if self.broker_handoff and not resp.get("omitted"):
+                    # 送出过的未知请求继续按原号只读观察，发现订单时仍按原计划付款一次。
+                    self.follow_once(r, True, received=resp["returnedNs"])
+                else:
+                    self.unresolved.add(rid)
             return
         if batch == "bt-004" and self.t["kind"] != "smoke":
             self.late.append(r)
@@ -449,7 +454,7 @@ async def execute(args):
     try:
         start = time.time_ns()
         session, version = await fixtures(d, stores, t, rows)
-        exp = Experiment(d, stores, t, session, version, out)
+        exp = Experiment(d, stores, t, session, version, out, broker_handoff=args.purchase_handoff == "broker")
         if t["kind"] == "directed":
             from bt_fixture_cases import run_case
 
@@ -684,6 +689,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--purchase-inflight", type=int)
     parser.add_argument("--payment-inflight", type=int)
+    parser.add_argument("--purchase-handoff", choices=("mysql", "broker"), default="mysql")
     args = parser.parse_args()
     if any(n is not None and n < 1 for n in (args.purchase_inflight, args.payment_inflight)):
         parser.error("在途槽位必须大于零")

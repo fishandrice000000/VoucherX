@@ -300,6 +300,70 @@ class RawFixture:
 
 
 class ScoreTest(unittest.TestCase):
+    def test_broker_handoff_scores_confirmation_and_registration_separately(self):
+        from bt_score_handoff import score_handoff
+        from bt_score_environment import registration_batches
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            fixture = RawFixture(path)
+            rid = fixture.rid
+            runtime = path / "runtime.json"
+            write(runtime, dict(json.loads(runtime.read_text()), requestedApp={"bethere.purchase.handoff": "broker"}))
+            write(path / "broker.jsonl", [
+                dict(id=rid, kind="LOCK_ORDER", queue=0, offset=0, storeMs=1000, origin="first",
+                     signedApplication=True, waitStoreMsgOK=True),
+                dict(id=rid, kind="LOCK_ORDER", queue=0, offset=1, storeMs=1001, origin="retry",
+                     signedApplication=False, waitStoreMsgOK=False),
+            ])
+            write(path / "broker-queues.json", [dict(q=q, begin=0, end=2 if q == 0 else 0, read=2 if q == 0 else 0)
+                                                for q in range(8)])
+            score = Round(path)
+            score.calls[0]["receiptReceived"] = True
+            score.event["mq_acceptance"].append(dict(requestId=rid, atNs=NS + 3 * MS, result="CONFIRMED", sendNs=2 * MS))
+            score.event["accepted"][0]["atNs"] = NS + 3 * MS
+            score.event["acceptance_batch"].append(dict(requestIds=[rid], atNs=NS + MS, queueNs=[MS],
+                                                         transactionNs=MS, commitNs=MS, connectionNs=MS))
+            rows = score.stages()
+            score_handoff(score, rows)
+            self.assertEqual([], score.incorrect)
+            self.assertEqual(NS + 3 * MS, rows[rid]["mqAcceptedNs"])
+            self.assertEqual(NS + MS, rows[rid]["acceptedCommitNs"])
+            self.assertEqual(NS, rows[rid]["mqStoredNs"])
+            formal = score.extra["mqAcceptance"]["formalWindow"]
+            self.assertEqual((1, 1, 1), (formal["confirmedOriginals"], formal["registeredOriginals"],
+                                         formal["registeredBeforeConfirmation"]))
+            self.assertEqual(-2, formal["confirmationToRegistrationMs"]["p99"])
+            self.assertEqual({"true": 1, "false": 1}, score.extra["mqAcceptance"]["brokerWaitStoreByTag"]["LOCK_ORDER"])
+            result = registration_batches(score.event, NS, 2 * NS, registered=[rid, "another-registration"])
+            self.assertEqual(1, result["allPhases"]["acceptedOutsideBatches"])
+
+    def test_broker_pending_lookup_cannot_hide_an_unresolved_original(self):
+        from bt_score_handoff import score_handoff
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            fixture = RawFixture(path)
+            rid = fixture.rid
+            runtime = path / "runtime.json"
+            write(runtime, dict(json.loads(runtime.read_text()), requestedApp={"bethere.purchase.handoff": "broker"}))
+            write(path / "broker.jsonl", [])
+            write(path / "broker-queues.json", [dict(q=q, begin=0, end=0, read=0) for q in range(8)])
+            score = Round(path)
+            score.requests.clear()
+            score.orders.clear()
+            score.probe_locks.clear()
+            score.calls[0].update(status=503, body={"code": "OUTCOME_UNKNOWN"})
+            score.calls[1]["body"] = dict(requestId=rid, status="PENDING")
+            score.event["accepted"].clear()
+            score.event_by_request[rid]["accepted"].clear()
+            score.event["mq_acceptance"].append(dict(requestId=rid, atNs=NS + MS, result="CONFIRMATION_UNKNOWN", sendNs=MS))
+            rows = score.stages()
+            self.assertFalse(score.incorrect)
+            score_handoff(score, rows)
+            self.assertEqual([rid], score.extra["mqAcceptance"]["unresolvedUnknownOriginals"])
+            self.assertIn("mq-unresolved-after-drain", {x["issue"] for x in score.incorrect})
+
     def test_healthy_p99_limits_include_boundary_and_keep_legacy_scoring(self):
         with TemporaryDirectory() as d:
             p = Path(d)

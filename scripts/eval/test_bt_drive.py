@@ -13,6 +13,38 @@ from bt_plan import make_row, trial_config
 
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_receipt_round_trip_is_limited_to_the_same_original_and_actor(self):
+        from bt_drive_http import PURCHASE_RECEIPT
+        from unittest.mock import AsyncMock
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"BT_AUTH_SECRET": "offline"}):
+            first = make_row(trial_config("bt-002", 1), "purchase", 0, 0, "formal")
+            rid = first["requestId"]
+            out = Path(tmp)
+            client = Client("http://127.0.0.1", out)
+            self.addCleanup(client.close)
+
+            async def reply(method, path, headers, body, clock, stop):
+                clock["sentNs"] = time.time_ns()
+                if method == "POST":
+                    clock["purchaseReceipt"] = "private-receipt"
+                    return 202, {"requestId": rid}, None
+                return 200, {"requestId": rid}, None
+
+            client.http.request = AsyncMock(side_effect=reply)
+            await client.call(first, "purchase", "POST", "/api/sessions/1/purchase-requests")
+            await client.call(first, "poll-1", "GET", f"/api/purchase-requests/{rid}")
+            await client.call(dict(first, accountId=first["accountId"] + 1), "poll-2", "GET", f"/api/purchase-requests/{rid}")
+            self.assertEqual("private-receipt", client.http.request.await_args_list[1].args[2][PURCHASE_RECEIPT])
+            self.assertNotIn(PURCHASE_RECEIPT, client.http.request.await_args_list[2].args[2])
+            client.events.flush()
+            raw = (out / "http.jsonl").read_text()
+            self.assertNotIn("private-receipt", raw)
+            sent, follow, other = [json.loads(line) for line in raw.splitlines()]
+            self.assertTrue(sent["receiptReceived"])
+            self.assertTrue(follow["receiptSent"])
+            self.assertNotIn("receiptSent", other)
+
     async def test_follow_budget_is_independent_of_regular_and_payment_slots(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = Client("http://127.0.0.1", Path(tmp), slots=256, follow_slots=2)
@@ -98,6 +130,26 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TargetSmokeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_broker_unknown_continues_with_read_only_observation(self):
+        from unittest.mock import AsyncMock, Mock
+        from bt_drive import Experiment
+
+        trial = trial_config("bt-002", 1)
+        row = make_row(trial, "purchase", 0, 0, "formal")
+        with tempfile.TemporaryDirectory() as tmp:
+            client = AsyncMock()
+            client.call.return_value = {"status": 503, "body": {"code": "OUTCOME_UNKNOWN"}, "returnedNs": 8}
+            exp = Experiment(client, AsyncMock(), trial, 1, 1, Path(tmp), broker_handoff=True)
+            try:
+                exp.follow_once = Mock()
+                await exp.step(row, 0, None)
+                client.call.assert_awaited_once()
+                exp.follow_once.assert_called_once_with(row, True, received=8)
+                self.assertFalse(exp.unresolved)
+            finally:
+                exp.witness.close()
+                exp.outcomes.close()
+
     async def test_only_real_202_and_independent_pending_state_enable_eight_repeats(self):
         from unittest.mock import AsyncMock
         from bt_drive import Experiment

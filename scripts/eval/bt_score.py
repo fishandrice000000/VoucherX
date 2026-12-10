@@ -85,6 +85,10 @@ def first(rows, key):
     return min((r[key] for r in rows if r.get(key) is not None), default=None)
 
 
+def accepted_original(row):
+    return row["acceptedNs"] is not None or row.get("mqAcceptedNs") is not None
+
+
 def identity(row):
     return row["actionId"]
 
@@ -104,6 +108,9 @@ class Round:
         self.extra = {}
         self.trial = read_json(root / "trial.json")
         self.batch = self.trial["batch"]
+        runtime = root / "runtime.json"
+        self.broker_handoff = (runtime.is_file()
+                               and read_json(runtime).get("requestedApp", {}).get("bethere.purchase.handoff") == "broker")
         self.poll_after_payment = self.trial["load"].get("pollAfterPayment", True)
         directed = self.trial["kind"] == "directed"
         self.case = self.file("client/case.json", {}) if directed else {}
@@ -314,6 +321,10 @@ class Round:
 
     def stages(self):
         stages = {}
+        if self.broker_handoff:
+            from bt_score_handoff import registration_commit_times
+
+            registration = registration_commit_times(self.event["acceptance_batch"])
         confirms = group(self.event["payment_confirmed"], "orderId")
         issues = group(self.event["ticket_issued"], "orderId")
         notices = index(self.platform["notices"], "notice_id")
@@ -398,7 +409,9 @@ class Round:
                     seen_lock = c["returnedNs"]
                 if seen_ticket is None and got.get("ticketId") is not None:
                     seen_ticket = c["returnedNs"]
-            if not request and get:
+            if not request and any(
+                not self.broker_handoff or body(c).get("status") != "PENDING" or body(c).get("order") for c in get
+            ):
                 self.problem("visible-original-without-durable-request", rid, business=True)
             commits = self.probe_locks.get(rid, [])
             if len(commits) > 1:
@@ -441,7 +454,7 @@ class Round:
                 "ticketId": ticket.get("id"),
                 "sentNs": send,
                 "acceptedNs": db_ns(request.get("accepted_at")),
-                "acceptedCommitNs": age,
+                "acceptedCommitNs": registration.get(rid) if self.broker_handoff else age,
                 "lockCommitNs": commit.get("atNs"),
                 "lockTxnMs": txn_ms,
                 "dbLockedNs": db_ns(order.get("locked_at")),
@@ -457,12 +470,14 @@ class Round:
                 "requestStatus": request.get("status"),
                 "orderStatus": order.get("status"),
             }
+            if self.broker_handoff:
+                stages[rid]["mqAcceptedNs"] = age
         return stages
 
     def performance(self, stages):
         purchase_ids = set(x["requestId"] for x in self.purchases)
         accepted = {
-            rid: r for rid, r in stages.items() if rid in purchase_ids and r["acceptedNs"] is not None
+            rid: r for rid, r in stages.items() if rid in purchase_ids and accepted_original(r)
         }
         healthy = self.trial["kind"] in ("formal", "rerun", "prerun") and (
             self.batch in ("bt-003", "bt-004")
@@ -496,7 +511,7 @@ class Round:
             for p in self.channel["channel"]
             if p.get("paid_at") is not None and self.clock_ok and db_ns(p["paid_at"]) >= self.stop
         ]
-        late = {rid: r for rid, r in stages.items() if r["acceptedNs"] is not None and rid in self.new_plan}
+        late = {rid: r for rid, r in stages.items() if accepted_original(r) and rid in self.new_plan}
         unresolved = sorted(k for k, r in late.items() if r["dbDecidedNs"] is None)
         missing_commit = sorted(
             k for k, r in late.items() if r["orderId"] is not None and not r["lockCommitNs"]
@@ -682,6 +697,10 @@ class Round:
         from bt_score_environment import environment
 
         environment(self)
+        if self.broker_handoff:
+            from bt_score_handoff import score_handoff
+
+            score_handoff(self, rows)
         batch_metrics(self, rows)
         if (
             self.batch == "bt-009"

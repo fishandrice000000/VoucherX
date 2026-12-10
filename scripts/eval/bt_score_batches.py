@@ -5,7 +5,7 @@ from datetime import datetime
 from collections import Counter, defaultdict
 
 from bt_plan import arrivals, frozen
-from bt_score import MS, NS, body, db_ns, delta_ms, distribution, first, group, in_window, lane as action_lane
+from bt_score import MS, NS, accepted_original, body, db_ns, delta_ms, distribution, first, group, in_window, lane as action_lane
 
 
 def check_arrivals(s):
@@ -348,7 +348,7 @@ def lock_window(s, stages, start, end):
     arrivals_in = {
         rid: r
         for rid, r in stages.items()
-        if in_window(r["sentNs"], start, end) and r["acceptedNs"] is not None
+        if in_window(r["sentNs"], start, end) and accepted_original(r)
     }
     user = {
         key: distribution(

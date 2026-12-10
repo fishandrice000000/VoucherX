@@ -67,6 +67,23 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 
 预跑、定向、正式和补跑均在部署完成后静置 60 秒，让 Broker 的消费者完成首次拉取的准备。任务标识用启动命令的标准输出保存。SSH 断开时用 `ssh voucherx-runner 'tmux list-sessions'` 查看，重新连接同一个任务。状态命令读取 `task.log` 尾部和真实 `exit.status`。源码锁占用时新作业退出 75。WSL 停机后的恢复见[远程执行说明](../remote-test/README.md)。
 
+### Broker 同步刷盘受理专项
+
+使用实现了 Broker 受理的平台制品，与第 30 场的四写线程配置对照。健康固定侧只选 `bt-002` 正式第 1 场。种子 131701 的冻结购票时间表按步长 2 取样，正式段计划购票 19,511 笔、验票 1,800 次。
+
+```bash
+JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh \
+  --batch bt-002 --trial 1 --kind formal --platform-cpus 8 --consumer-profile split32 \
+  --foreground-pool-max 48 96 32 --lock-order-resources 32 32 \
+  --payment-notice-resources 32 32 --issue-ticket-resources 32 32 \
+  --fixed-admission-rate 120 --registration-mode adaptive --registration-workers 4 \
+  --purchase-handoff broker')
+```
+
+作业为本场生成独立 Broker 配置并追加 `flushDiskType=SYNC_FLUSH`。运行器从 Broker 管理命令回读生效值，写入 `broker-config.json` 和 `runtime.json`。平台签名密钥只在本场私有状态和平台进程环境中保存。`broker.jsonl` 记录签名申请属性是否存在以及 Broker 留存的 `WAIT` 值。评分检查完整购票申请等待刷盘，纯原号消息不等待。驱动按账号与原号带回响应凭证，HTTP 原件记载是否收到和带回凭证。
+
+`metrics.mqAcceptance` 将 Broker 确认、主库合批登记以及发送已确认、未发送和结果未知三种回执分开计量。`originals.mqAcceptedNs` 为平台确认受理时刻，`acceptedCommitNs` 为合批登记提交探针时刻，`acceptedNs` 取快照里的登记时间。消费者可能先于生产端收到确认完成登记，因此确认至登记的时间差允许为负。最终按主库快照、Broker 签名首投和原号 HTTP 回执核对。结果未知的客户端继续按原号 GET，仍未裁决的请求保留在报告中。默认接线沿用 MySQL 受理，旧原件沿用其原有字段和评分。
+
 ## 环境、故障与原件
 
 每场运行器生成随机项目名和私有凭据文件。部署端口由[实验 Compose](../remote-test/bt-compose.yaml)和[作业入口](../remote-test/bt_job.py)定义。平台 JVM 默认使用 256/768 MiB、4 个处理器；平台/平台库/Redis/MQ 绑定 4–7，驱动 8–9，采集和代理 10–11，Mock 20–21、渠道库 22–23。bt-010 四个发流进程各用 8、12、14、16 中的一个核，每进程 64 在途，CPU 18 校准回包。平台共享 18 个消费线程，普通池 32–40、验票池 0–4、渠道池 2–64。每场在 `runtime.json` 的 `requestedApp` 记录消费线程数和普通池上限，并与实际启动值核对。旧归档缺少这两个键时按 18 和 40 复算。共用业务主题的读写各 8 条队列。采集使用实际容器进程和 JVM 掩码、JVM flags、平台和渠道实际绑定配置。渠道池请求上限写入 `runtime.json`，评分按回执核对，早期未记录该项的归档按 16 个连接复算。
@@ -79,6 +96,7 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 | platform.log、services.log、proxy.jsonl、wire-window.json | 每个 HTTP 动作的服务器收件、事务完成、本地拒绝、三类首投及补投、代理实际起止和逐号线端命中 |
 | app-samples.jsonl、host.jsonl、clock.jsonl、queue-progress.jsonl、bucket-waits.jsonl | 250 ms 应用/时钟，1 s 资源、分组队列和渠道池计量，250 ms 平台 InnoDB 行锁等待（旧原件只含每秒库存桶样本） |
 | broker.tsv、broker.jsonl、broker-queues.json | 逐队列从零读到冻结末位点，保存业务键、标签、首投/补投和 Broker 存入时间 |
+| broker-config.json | Broker 受理专项回读的实际刷盘类型 |
 | snapshot/、final-queues.json、otel/ | 两个独立库的只读一致性快照、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
 | execution-errors.json、driver.exit、exit.status、sha256.json | 设施异常、真实退出状态和回收文件摘要 |
 

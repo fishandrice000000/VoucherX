@@ -48,7 +48,7 @@ class ConsumerProfileSelection(unittest.TestCase):
             out.mkdir(parents=True)
             args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "split32",
                     "--platform-cpus", "8", "--lock-order-resources", "48", "48", "--fixed-admission-rate", "150",
-                    "--registration-mode", "adaptive", "--registration-workers", "4"]
+                    "--registration-mode", "adaptive", "--registration-workers", "4", "--purchase-handoff", "broker"]
             with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
                   patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
                   patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
@@ -65,6 +65,16 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
             self.assertEqual("adaptive", trial.call_args.kwargs["registration_mode"])
             self.assertEqual(4, trial.call_args.kwargs["registration_workers"])
+            self.assertEqual("broker", trial.call_args.kwargs["purchase_handoff"])
+
+    def test_broker_handoff_only_supports_first_formal_trial(self):
+        import sys
+        import bt_job
+        for number, kind in (("2", "formal"), ("all", "formal"), ("1", "prerun")):
+            argv = ["bt_job", "--batch", "bt-002", "--trial", number, "--kind", kind, "--purchase-handoff", "broker"]
+            with self.subTest(argv=argv), patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
+                bt_job.main()
+            self.assertEqual(2, exc.exception.code)
 
     def test_registration_workers_require_adaptive_first_formal_trial_and_positive_integer(self):
         import sys
@@ -104,6 +114,47 @@ class ChannelPoolArchive(unittest.TestCase):
 
 
 class TopicReadiness(unittest.TestCase):
+    def test_raw_queue_evidence_preserves_wait_flags_and_accepts_legacy_rows(self):
+        import json
+        from bt_job import archive_broker
+
+        for synchronous in (False, True):
+            with self.subTest(synchronous=synchronous), tempfile.TemporaryDirectory() as tmp:
+                raw = Path(tmp)
+                suffix = "\tapplication\ttrue" if synchronous else ""
+
+                def pull(*args, stdout, **kwargs):
+                    stdout.write("QUEUE\t0\t0\t1\n")
+                    stdout.write(f"MESSAGE\t0\t0\t11\toriginal\tLOCK_ORDER\tfirst{suffix}\n")
+                    for queue in range(1, 8):
+                        stdout.write(f"QUEUE\t{queue}\t0\t0\n")
+                    stdout.write("END\t8\n")
+
+                with patch("bt_job.run", side_effect=pull):
+                    archive_broker(raw, raw, synchronous=synchronous)
+                message = json.loads((raw / "broker.jsonl").read_text())
+                self.assertEqual(synchronous, "waitStoreMsgOK" in message)
+                self.assertEqual(synchronous, message.get("signedApplication", False))
+                self.assertEqual(synchronous, message.get("waitStoreMsgOK", False))
+
+    def test_only_broker_handoff_changes_flush_and_readback_must_confirm_it(self):
+        import json
+        from bt_job import broker_configuration, check_synchronous_broker
+        base = "listenPort=11911\n"
+        self.assertEqual("listenPort=32911\n", broker_configuration(base, False))
+        self.assertEqual("listenPort=32911\nflushDiskType=SYNC_FLUSH\n", broker_configuration(base, True))
+        for actual, expected in (("flushDiskType   =  SYNC_FLUSH", "SYNC_FLUSH"),
+                                 ("flushDiskType = ASYNC_FLUSH", None),
+                                 ("flushDiskType = SYNC_FLUSH\nflushDiskType = ASYNC_FLUSH", None)):
+            with self.subTest(actual=actual), tempfile.TemporaryDirectory() as tmp, patch("bt_job.output", return_value=actual):
+                raw = Path(tmp)
+                if expected:
+                    self.assertEqual(expected, check_synchronous_broker(["docker", "compose"], raw))
+                    self.assertEqual({"flushDiskType": expected}, json.loads((raw / "broker-config.json").read_text()))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "SYNC_FLUSH"):
+                        check_synchronous_broker(["docker", "compose"], raw)
+
     def test_cold_admin_and_route_can_recover(self):
         def result(code, output=""):
             return subprocess.CompletedProcess([], code, stdout=output)

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from bt_plan import ORGANIZER, actor_token
 
 token = functools.lru_cache(maxsize=65536)(actor_token)
+PURCHASE_RECEIPT = "X-BeThere-Receipt"
 
 
 class Http:
@@ -66,6 +67,8 @@ class Http:
                 result = json.loads(raw) if raw else {}
             except (UnicodeDecodeError, ValueError):
                 result = {"raw": raw.decode(errors="replace")}
+            if status == 202 and (receipt := fields.get(PURCHASE_RECEIPT.lower())):
+                clock["purchaseReceipt"] = receipt
             return status, result, fields.get("x-bethere-received-at")
         except BaseException:
             writer.close()
@@ -95,6 +98,7 @@ class Client:
         if follow_slots is not None:
             self.slot["follow"] = asyncio.Semaphore(follow_slots)
         self.get_locks = {}
+        self.purchase_receipts = {}
         self.counters = collections.Counter()
         self.ctl = 0
         self.out = out
@@ -149,6 +153,11 @@ class Client:
             "X-BeThere-Action-Id": identity,
             **(headers or {}),
         }
+        receipt_key = (target, row["requestId"])
+        original_get = method == "GET" and path == f"/api/purchase-requests/{row['requestId']}"
+        receipt_to_send = self.purchase_receipts.get(receipt_key) if original_get else None
+        if receipt_to_send:
+            headers[PURCHASE_RECEIPT] = receipt_to_send
         lock = (
             self.get_locks.setdefault(row["requestId"], asyncio.Lock())
             if method == "GET" and path.startswith("/api/purchase-requests/")
@@ -187,6 +196,13 @@ class Client:
                 omitted=clock["sentNs"] is None,
                 connectionFailed=clock["sentNs"] is None and not reply.get("omitted"),
             )
+            if (status == 202 and method == "POST" and path.endswith("/purchase-requests")
+                    and isinstance(reply, dict) and reply.get("requestId") == row["requestId"]
+                    and (receipt := clock.get("purchaseReceipt"))):
+                self.purchase_receipts[receipt_key] = receipt
+                result["receiptReceived"] = True
+            if receipt_to_send and clock["sentNs"] is not None:
+                result["receiptSent"] = True
             log(self.events, result)
             return result
 

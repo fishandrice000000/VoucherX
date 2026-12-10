@@ -15,7 +15,7 @@ def expected_settings(trial, requested_app=None):
         "spring.datasource.hikari.minimum-idle": 32,
         "bethere.check-in.datasource.hikari.maximum-pool-size": 4,
         "bethere.check-in.datasource.hikari.minimum-idle": 0,
-        "bethere.admission.fixed-rate": 210,
+        "bethere.admission.fixed-rate": requested_app.get("bethere.admission.fixed-rate", 210),
         "bethere.admission.initial-rate": 200,
         "bethere.admission.minimum-rate": 10,
         "bethere.admission.maximum-rate": 300,

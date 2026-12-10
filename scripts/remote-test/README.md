@@ -123,3 +123,5 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 搭配 `--payment-notice-resources 24 24 --issue-ticket-resources 24 24` 可把收款和出票各设为 24 个线程和 24 个连接，沿用两池最小空闲 5。相对收款 32、出票 16，总预算相同。跨应用版本复测时可用 `--platform-jar PATH` 指定已校验的平台制品，`runtime.json` 记录实际运行的两份 JAR 摘要。
 
 锁票组也可用 `--lock-order-resources 48 48` 覆盖线程数与连接上限。三个消费组均为 48/48、前台三池为 48/96/32 时，含验票池的总上限为 324，平台 MySQL 上限为 360。消费池最小空闲依次为 10/5/5。
+
+在 bt-002 正式第 1 场追加 `--fixed-admission-rate 150`，只把平台每秒补充的令牌数改为 150。省略时沿用 210。该参数不改变令牌桶容量、积压保护、冻结输入和试次矩阵。请求值写入 `runtime.json` 的 `requestedApp`，评分时与平台实际值核对。

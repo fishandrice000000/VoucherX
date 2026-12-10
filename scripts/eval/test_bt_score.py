@@ -21,6 +21,15 @@ def write(path, data):
 
 
 class ConsumerResources(unittest.TestCase):
+    def test_fixed_admission_rate_uses_the_requested_deployment_without_changing_the_plan(self):
+        from bt_score_environment import expected_settings
+        key = "bethere.admission.fixed-rate"
+        frozen = trial_config("bt-002", 1)
+        self.assertEqual(150, expected_settings(frozen, {key: 150})[key])
+        self.assertEqual(210, expected_settings(frozen)[key])
+        self.assertEqual("500", expected_settings(trial_config("bt-003", 1))[key])
+        self.assertNotIn(key, frozen["app"])
+
     def test_isolated_groups_and_filtered_queue_tails(self):
         from bt_consumer_resources import profile_settings, ready, pending, subscriptions, pools_ready
         settings = profile_settings("isolated")

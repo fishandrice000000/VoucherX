@@ -47,7 +47,7 @@ class ConsumerProfileSelection(unittest.TestCase):
             out = runner / "results/example"
             out.mkdir(parents=True)
             args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "split32",
-                    "--platform-cpus", "8", "--lock-order-resources", "48", "48"]
+                    "--platform-cpus", "8", "--lock-order-resources", "48", "48", "--fixed-admission-rate", "150"]
             with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
                   patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
                   patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
@@ -61,6 +61,16 @@ class ConsumerProfileSelection(unittest.TestCase):
             profile = json.loads((out / "consumer-profile.json").read_text())
             self.assertEqual([48, 48], profile["lockOrderResources"])
             self.assertEqual(8, trial.call_args.kwargs["platform_cpus"])
+            self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
+
+    def test_fixed_rate_rejects_invalid_values_and_other_trials_before_deploy(self):
+        import sys
+        import bt_job
+        for number, rate in (("1", "0"), ("1", "-1"), ("1", "2147483648"), ("2", "150"), ("all", "150")):
+            argv = ["bt_job", "--batch", "bt-002", "--trial", number, "--fixed-admission-rate", rate]
+            with self.subTest(argv=argv), patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
+                bt_job.main()
+            self.assertEqual(2, exc.exception.code)
 
 
 class ChannelPoolArchive(unittest.TestCase):

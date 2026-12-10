@@ -25,7 +25,9 @@
 
 恒定负载以 `R` 表示正式新购票/s。除校准外，两个 45 秒预热子窗依次为 `0.5R`、`0.75R`，正式 180 或 300 秒，60 秒低谷为 `0.4R`。真实栈校准使用两个 10 秒预热子窗，倍率相同。每个子窗从其起点按有理偏移计算，写入整数微秒。摸底、细化和长稳态使用固定令牌补充 500/s。300/s 长稳态正式和低谷共 97,200 笔新购票，预热用独立库存。过载时热门场的正式库存上界采用固定令牌预算含 100 令牌容量，另加实际低谷全部计划到达。
 
-无效测量单独编号，下一次仍选同阶段和速率。有效业务失败和独立证实的库存、资金、重复履约等错误进入 `safety-stop`。`next` 保留每一步的当前边界和结果。`C` 来自三场长稳态通过，`normal` 和 `overload` 各自保留通过或失败。
+无效测量单独编号，下一次仍选同阶段和速率。库存、资金、重复履约及其他业务错误进入 `safety-stop`。从已复核参照启动的独立系列可以单列 `payment-overload`。该判定要求计量有效、业务问题原号集合完全相等，且每个原号只有一次付款 HTTP 503 `PAYMENT_BUSY`，与实际执行器队满或排队超时计数吻合。受理和锁票证据完整，拒绝原号停在待付款，平台和渠道均无对应支付、尝试、实收、确认、票或退款。其余订单完成账实核对，队列和 Outbox 全部排空。
+
+`payment-overload` 保留原评分中的业务失败和各项性能判定，选场时按失败处理。300/s 真实栈短校准发生此类失败时，进入 150/s 摸底。摸底、细化和长稳态按失败收窄边界或降档。工作点和过载均独立记录失败。`next` 保留当前边界和结果，`C` 仍来自三场独立长稳态全通过。
 
 ## 计量和判分
 
@@ -61,6 +63,21 @@ python3 -B scripts/remote-test/bt_capacity.py collect
 
 `freeze` 持久化当前选场及 Git 版本。重复 `launch` 使用同一冻结身份查找 WSL 原作业。中断 SSH 后先读 `status`，可用 `tmux attach -t <作业名>` 检查任务日志。WSL 重启使 tmux 和退出回执缺失时，`collect` 回收仍在的文件并保留退出状态为空。正常结束回收实际作业、逐场和驱动退出码，在同盘临时目录核对每个文件 SHA-256 后发布原件。`collect` 按原件离线重算并与当场的逐号和精简评分比较，通过校验后写入本地检查点。`next` 给出下一场，再按冻结、启动、状态、回收的顺序执行。`retry-reference` 只用于已归档的参照有效性能失败。
 
+### 从已复核参照开始独立系列
+
+现场已获得有效参照且确认业务失败仅来自执行前付款拒绝时，可用原件作为独立系列的起点。先执行只读复核，再指定新状态目录和未占用编号初始化。复核逐文件验证 SHA-256、退出码和冻结试次，要求离线重算与当场评分一致，再逐号验证拒绝、库存、资金和排空。独立检查点保留原任务、原件摘要、计量及原失败判定；新系列首场为 `calibration`。WSL 使用参照归档所用 Git 版本的构建时间重建两个 JAR，部署前同时核对归档中的两个 SHA-256。新系列记录其当前执行版本和制品来源版本。
+
+```bash
+reference=eval/bt-000-capacity-baseline/raw/bt-000-003
+capacity_state="$HOME/.local/state/bethere-capacity-reviewed-003"
+python3 -B scripts/remote-test/bt_capacity.py review-reference "$reference"
+python3 -B scripts/remote-test/bt_capacity.py --state "$capacity_state" init \
+  --reviewed-reference "$reference" --first-number 4
+python3 -B scripts/remote-test/bt_capacity.py --state "$capacity_state" next
+```
+
+后续 `freeze`、`launch`、`status`、`stop`、`collect` 继续传入同一个 `--state`。
+
 需停止当前异常场时，使用 `python3 -B scripts/remote-test/bt_capacity.py stop`。它按冻结身份核对属于本场的 WSL 任务进程，发送终止信号由任务清场并写退出码。待状态结束后使用 `collect` 保留原件。
 
 使用新输出目录独立复算。`decision.json` 列出回执、证据缺项、当次评分和业务、计量、性能结论，完整评分在 `report.json`。
@@ -70,4 +87,4 @@ python3 -B scripts/remote-test/bt_capacity.py recount \
   eval/bt-000-capacity-baseline/raw/bt-000-001 --output tmp/bt-capacity-recount/bt-000-001
 ```
 
-[负载、序列与评分离线回归](test_bt_capacity.py)和 [归档、幂等与判定离线回归](../remote-test/test_bt_capacity_archive.py)覆盖失败、无效和边界反例。[WSL 离线入口](../remote-test/verify-bt-facilities.sh)包括这些回归及现有基线矩阵回归。
+[负载、序列与评分离线回归](test_bt_capacity.py)、[付款拒绝复核](test_bt_capacity_review.py)和 [归档、幂等与判定离线回归](../remote-test/test_bt_capacity_archive.py)覆盖失败、无效和边界反例。[WSL 离线入口](../remote-test/verify-bt-facilities.sh)包括这些回归及现有基线矩阵回归。

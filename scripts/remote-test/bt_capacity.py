@@ -24,6 +24,7 @@ RUNNER = Path.home() / "voucherx-runner"
 STATE = Path.home() / ".local/state/bethere-capacity"
 sys.path.insert(0, str(EVAL))
 from bt_archive import remote, transfer_manifest, verify_transfer
+from bt_capacity_review import payment_overload
 from bt_capacity_sequence import next_trial
 import bt_job
 from bt_plan import CAPACITY_ARCHIVE, CAPACITY_VERSION, validate_capacity_trial
@@ -88,6 +89,14 @@ def identity(descriptor):
             or not re.fullmatch(r"[a-f0-9]{40}", descriptor["revision"])):
         raise ValueError("基线来源格式无效")
     number = descriptor["trial"]["capacity"]["number"]
+    if "reviewedReference" in descriptor:
+        review = descriptor["reviewedReference"]
+        if (type(review["buildTimestamp"]) is not int or review["buildTimestamp"] <= 0
+                or type(review["number"]) is not int or not 1 <= review["number"] < number
+                or set(review["artifacts"]) != {PLATFORM, MOCK}
+                or any(not re.fullmatch(r"[a-f0-9]{64}", v) for v in review["artifacts"].values())
+                or descriptor["trial"]["capacity"]["stage"] == "reference"):
+            raise ValueError("复核参照的制品、时间或归档编号无效")
     digest = sha256(serialized(descriptor).encode()).hexdigest()[:16]
     return f"btc-{series}-{number:04}-{digest}"
 
@@ -133,10 +142,16 @@ def worker(operation, descriptor):
         series.mkdir(exist_ok=True)
         with TemporaryDirectory(dir=work) as temp:
             classes = Path(temp)
-            jar = bt_job.freeze_build(classes)
+            review = descriptor.get("reviewedReference")
+            jar = bt_job.freeze_build(classes, build_timestamp=review["buildTimestamp"] if review else None)
             artifacts = {p.name: bt_job.digest(p) for p in (jar, bt_job.MOCK)}
             build = dict(revision=descriptor["revision"], artifacts=artifacts)
+            if review:
+                build["buildTimestamp"] = review["buildTimestamp"]
+                build["artifactSourceRevision"] = review["revision"]
             write(out / "build.json", build)
+            if review and artifacts != review["artifacts"]:
+                raise ValueError("重建的平台或 Mock JAR 摘要与复核参照不同，尚未部署")
             pin = series / "artifacts.json"
             if not pin.exists():
                 write(pin, build)
@@ -282,6 +297,10 @@ def dependencies_match(folder, descriptor, receipt):
             or build.get("revision") != descriptor["revision"] or runtime.get("revision") != descriptor["revision"]
             or runtime.get("artifacts") != artifacts):
         problems.append("build-artifacts-unverified")
+    review = descriptor.get("reviewedReference")
+    if review and (artifacts != review["artifacts"] or build.get("buildTimestamp") != review["buildTimestamp"]
+                   or build.get("artifactSourceRevision") != review["revision"]):
+        problems.append("reviewed-reference-build-mismatch")
     for name in ("exit.status", "driver.exit"):
         path = raw / name
         if not path.is_file() or path.read_text().strip() != "0":
@@ -334,8 +353,44 @@ def recount(folder, output):
             issues.append(path.name + "-not-reproduced")
     result = dict(trial=descriptor["trial"], source=str(folder), job=receipt["job"], exit=receipt["exit"],
                   artifacts=artifacts, evidenceIssues=issues, summary=summary, verdict=verdict(summary, issues))
+    if (descriptor.get("reviewedReference") and result["verdict"] == "safety-fail" and not issues
+            and summary["measurement"] is True and not summary["provenSafetyIssues"]):
+        proof = payment_overload(raw, descriptor["trial"])
+        if proof:
+            result.update(verdict="payment-overload", paymentOverload=proof)
     write(output / "decision.json", result)
     return result
+
+
+def review_reference(folder):
+    """对独立编号的历史参照重验回执和当场评分，冻结失败事实与原制品。"""
+    folder = folder.resolve(strict=True)
+    if folder.parent != RAW.resolve() or not re.fullmatch(r"bt-000-[0-9]+", folder.name):
+        raise ValueError("必须选择独立基线原件目录")
+    with TemporaryDirectory() as temp:
+        result = recount(folder, Path(temp) / "recount")
+    origin = read(folder / ORIGIN)["descriptor"]
+    summary = result["summary"]
+    if (result["evidenceIssues"] or result["trial"]["capacity"]["stage"] != "reference"
+            or folder != archive_for(origin) or result["verdict"] != "safety-fail"
+            or summary["measurement"] is not True or summary["business"] is not False
+            or summary["performance"]["verdict"] != "fail" or summary["provenSafetyIssues"]):
+        raise ValueError("参照归档的场型、计量或旧判定不符合独立起点")
+    proof = payment_overload(folder / ROUND, origin["trial"])
+    if not proof:
+        raise ValueError("参照无法证明业务失败仅由执行前付款拒绝造成")
+    # 在本机已核实的 Git 对象上读取历史构建时间，WSL 仅使用冻结的数值和摘要。
+    commit, timestamp = subprocess.check_output(
+        ["git", "show", "-s", "--format=%H %ct", origin["revision"]], cwd=ROOT, text=True,
+    ).split()
+    if commit != origin["revision"]:
+        raise ValueError("参照制品的构建版本不存在")
+    return dict(number=origin["trial"]["capacity"]["number"], source=str(folder),
+                sourceReceiptSha256=bt_job.digest(folder / RECEIPT),
+                sourceReportSha256=bt_job.digest(folder / ROUND / "report.json"), job=result["job"],
+                revision=commit, buildTimestamp=int(timestamp), artifacts=result["artifacts"],
+                sourceVerdict=result["verdict"], measurement=True, business=False, performance="fail",
+                paymentOverload=proof)
 
 
 def index_result(folder, decision):
@@ -357,15 +412,27 @@ def local(args):
                 raise ValueError("已有基线检查点或首个编号无效")
             info = dict(version=CAPACITY_VERSION, revision=revision(clean=True), series=secrets.token_hex(6),
                         firstNumber=args.first_number, history=[], pending=None, artifacts=None)
+            if args.reviewed_reference:
+                if args.state.resolve() == STATE.resolve():
+                    raise ValueError("复核参照必须使用显式的独立 --state 目录")
+                review = review_reference(args.reviewed_reference)
+                if (args.first_number <= review["number"]
+                        or (RAW / f"bt-000-{args.first_number:03}").exists()):
+                    raise ValueError("新系列首号必须大于参照原件号且尚未归档")
+                info.update(reviewedReference=review, artifacts=review["artifacts"])
             write(state, info)
             return info
         info = read(state)
         if info["version"] != CAPACITY_VERSION:
             raise ValueError("基线检查点版本错误")
-        proposed = next_trial(info["history"], info["firstNumber"])
+        review = info.get("reviewedReference")
+        proposed = next_trial(info["history"], info["firstNumber"], reviewed_reference=bool(review))
         pending = info["pending"]
         if args.command == "next":
-            return dict(proposed, pending=pending, revision=info["revision"], artifacts=info["artifacts"])
+            result = dict(proposed, pending=pending, revision=info["revision"], artifacts=info["artifacts"])
+            if review:
+                result["reviewedReference"] = review
+            return result
         if args.command == "retry-reference":
             if proposed["status"] != "reference-stop" or pending is not None:
                 raise ValueError("当前没有可手动重测的有效 reference 性能失败")
@@ -378,6 +445,8 @@ def local(args):
                 if t is None:
                     raise ValueError(f"当前没有可冻结的试次 {proposed['status']}")
                 pending = dict(trial=t, series=info["series"], revision=info["revision"], version=CAPACITY_VERSION)
+                if review:
+                    pending["reviewedReference"] = review
                 if archive_for(pending).exists():
                     raise ValueError("子批次编号已归档，先核对基线检查点")
                 write(args.state / (identity(pending) + ".json"), pending)
@@ -388,7 +457,8 @@ def local(args):
             completed = info["history"][-1]
             path = args.state / "reports" / Path(completed["source"]).name / "decision.json"
             return dict(decision=str(path), verdict=completed["verdict"], next=proposed, alreadyArchived=True)
-        if pending is None or pending["trial"] != proposed["trial"]:
+        if (pending is None or pending["trial"] != proposed["trial"]
+                or pending.get("reviewedReference") != review):
             raise ValueError("请先冻结当前试次")
         if args.command == "launch":
             if archive_for(pending).exists():
@@ -418,7 +488,7 @@ def local(args):
         info["pending"] = None
         write(state, info)
         return dict(decision=str(dest / "decision.json"), verdict=decision["verdict"],
-                    next=next_trial(info["history"], info["firstNumber"]))
+                    next=next_trial(info["history"], info["firstNumber"], reviewed_reference=bool(review)))
 
 
 def main():
@@ -427,6 +497,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
     init.add_argument("--first-number", type=int, default=1)
+    init.add_argument("--reviewed-reference", type=Path)
+    review = commands.add_parser("review-reference", help="只读复核已归档的参照失败")
+    review.add_argument("directory", type=Path)
     for name in ("next", "freeze", "launch", "status", "stop", "collect", "retry-reference"):
         commands.add_parser(name)
     check = commands.add_parser("recount")
@@ -446,6 +519,8 @@ def main():
         result = worker(args.operation, args.descriptor)
     elif args.command == "recount":
         result = recount(args.directory.resolve(strict=True), args.output)
+    elif args.command == "review-reference":
+        result = review_reference(args.directory)
     else:
         result = local(args)
     print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -211,3 +211,5 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 ## BeThere 性能基线
 
 [性能基线操作手册](bethere-capacity-baseline.md)列出参照、短校准、容量边界、五分钟长稳态、工作点和过载。入口见[冻结输入](bt_plan.py)、[选场规则](bt_capacity_sequence.py)、[容量驱动](bt_capacity_drive.py)、[容量评分](bt_capacity_score.py)和[单场运行与复算](../remote-test/bt_capacity.py)。
+
+[付款拒绝证据复核](bt_capacity_review.py)核对执行器、逐号账实和排空，用于从已归档的参照开启独立系列并保留失败判定。

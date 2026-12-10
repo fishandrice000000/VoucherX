@@ -113,6 +113,34 @@ class CapacityArchiveTest(unittest.TestCase):
             launch.assert_not_called()
             self.assertEqual(job, json.loads((work / ORIGIN).read_text())["job"])
 
+    def test_reviewed_artifact_mismatch_aborts_before_deployment(self):
+        from bt_capacity import worker
+
+        plan = descriptor()
+        plan["trial"] = capacity_trial("calibration", 300, 4)
+        proof = dict(number=3, revision="e" * 40, buildTimestamp=1796938714,
+                     artifacts={PLATFORM: "c" * 64, MOCK: "d" * 64})
+        plan["reviewedReference"] = proof
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp)
+            src = runner / "src"
+            src.mkdir()
+            (runner / ".source-replica").touch()
+            job = identity(plan) + "-20261211T000000Z-aBcDeF"
+            work = runner / "results" / job
+            work.mkdir(parents=True)
+            with (patch("bt_capacity.ROOT", src), patch("bt_capacity.RUNNER", runner),
+                  patch("bt_capacity.revision", return_value=plan["revision"]),
+                  patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(work)),
+                  patch("bt_capacity.bt_job.freeze_build", return_value=Path(PLATFORM)) as build,
+                  patch("bt_capacity.bt_job.digest", return_value="f" * 64),
+                  patch("bt_capacity.bt_job.record_round") as deploy):
+                with self.assertRaisesRegex(ValueError, "尚未部署"):
+                    worker("execute", plan)
+            self.assertEqual(proof["buildTimestamp"], build.call_args.kwargs["build_timestamp"])
+            self.assertEqual(proof["revision"], json.loads((work / "build.json").read_text())["artifactSourceRevision"])
+            deploy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

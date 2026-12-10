@@ -3,9 +3,10 @@
 from bt_plan import CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, capacity_trial, working_rate
 
 
-def next_trial(history, first_number=1):
+def next_trial(history, first_number=1, *, reviewed_reference=False):
     """按顺序重放检查点，保留无效轮、边界抖动与长稳态失败。"""
-    stage, rate, candidate = "reference", 150, None
+    stage, rate = ("calibration", 300) if reviewed_reference else ("reference", 150)
+    candidate = None
     lower = upper = None
     stable_passes = 0
     status = "ready"
@@ -19,7 +20,8 @@ def next_trial(history, first_number=1):
         if verdict == "safety-fail":
             status = "safety-stop"
             continue
-        if verdict not in ("pass", "performance-fail"):
+        known = ("pass", "performance-fail", "payment-overload") if reviewed_reference else ("pass", "performance-fail")
+        if verdict not in known:
             raise ValueError(f"未知试次判定 {verdict}")
         passed = verdict == "pass"
         if stage == "reference":

@@ -19,7 +19,6 @@ import com.bethere.messaging.ConsumerDataSource;
 import com.bethere.order.lock.LockDeliveryProperties;
 import com.bethere.payment.PaymentSettings;
 import com.bethere.purchase.PurchaseProcessingProperties;
-import com.bethere.purchase.RegistrationSettings;
 import com.bethere.reservation.RedisPurchaseProperties;
 import com.bethere.session.PublicationInventorySettings;
 import com.zaxxer.hikari.HikariDataSource;
@@ -52,13 +51,15 @@ public class PlatformRuntimeSettings {
         var redis = app.getBean(RedisPurchaseProperties.class);
         var mq = app.getBean(LockDeliveryProperties.class);
         var processing = app.getBean(PurchaseProcessingProperties.class);
-        out.put("bethere.purchase.handoff",
-                app.getBean(com.bethere.purchase.PurchaseHandoff.class).broker() ? "broker" : "mysql");
-        var registration = app.getBean(RegistrationSettings.class);
-        out.put("bethere.purchase.registration.mode", registration.mode().name().toLowerCase(Locale.ROOT));
-        out.put("bethere.purchase.registration.workers", registration.workers());
-        out.put("bethere.purchase.registration.max-batch-size", registration.maxBatchSize());
-        out.put("bethere.purchase.registration.queue-capacity", registration.queueCapacity());
+        out.put("bethere.purchase.handoff", "broker");
+        out.put("bethere.purchase.outcome-store", "ticket_order");
+        var recovery = app.getBean(com.bethere.order.lock.DeadLetterSettings.class);
+        out.put("bethere.purchase.dead-letter.scan-delay", recovery.scanDelay());
+        out.put("bethere.purchase.dead-letter.cooldown", recovery.cooldown());
+        out.put("bethere.purchase.dead-letter.rate-per-second", recovery.ratePerSecond());
+        out.put("bethere.purchase.dead-letter.max-rounds", recovery.maxRounds());
+        out.put("bethere.purchase.dead-letter.batch-size", recovery.batchSize());
+        out.put("bethere.purchase.delivery.pending-alert-age", mq.pendingAlertAge());
         var inventory = app.getBean(PublicationInventorySettings.class);
         var payment = app.getBean(PaymentSettings.class);
         var ordinary = app.getBean(DataSource.class).unwrap(HikariDataSource.class);
@@ -138,11 +139,6 @@ public class PlatformRuntimeSettings {
         out.put("bethere.reservation.scan-delay",
                 bind.bind("bethere.purchase.inspection-scan-delay", Duration.class).get());
         out.put("bethere.reservation.batch-size", bind.bind("bethere.purchase.inspection-batch", Integer.class).get());
-        out.put("bethere.recovery.lock-order.first-check-delay", processing.firstCheckDelay());
-        out.put("bethere.recovery.lock-order.batch-size", mq.retryBatch());
-        out.put("bethere.recovery.lock-order.scan-delay",
-                bind.bind("bethere.purchase.delivery.scan-delay", Duration.class).get());
-        out.put("bethere.recovery.lock-order.retry-interval", mq.retryInterval());
         for (String group : new String[] { "order.close", "refund", "recovery.payment-notice",
                 "recovery.issue-ticket" }) {
             String prefix = "bethere." + group + ".";

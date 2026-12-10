@@ -38,6 +38,7 @@ import org.testcontainers.mysql.MySQLContainer;
         "bethere.database.ordinary.payment.maximum-pool-size=1", "bethere.database.ordinary.callback.minimum-idle=0",
         "bethere.database.ordinary.callback.maximum-pool-size=1", "bethere.background.lock-order.maximum-pool-size=1",
         "bethere.background.lock-order.minimum-idle=0",
+        "bethere.purchase.receipt-secret=fixture-integration-isolation-secret-32",
         "bethere.background.payment-notice.maximum-pool-size=1", "bethere.background.payment-notice.minimum-idle=0",
         "bethere.background.issue-ticket.maximum-pool-size=1", "bethere.background.issue-ticket.minimum-idle=0" })
 class ConsumerIsolationIT {
@@ -45,6 +46,12 @@ class ConsumerIsolationIT {
     @Container
     static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.0")
             .withCommand("--log-bin-trust-function-creators=1");
+    /** 测试签名器与消费端使用同一密钥。 */
+    @Autowired
+    com.bethere.purchase.PurchaseHandoff signer;
+    /** 记录测试消息原号和实际场次的关联。 */
+    private final java.util.Map<String, Long> holds = new java.util.HashMap<>();
+
     /** 真实 SDK 监听器调用的分派入口。 */
     @Autowired
     RocketMqLockConsumer consumer;
@@ -73,6 +80,47 @@ class ConsumerIsolationIT {
     /** 渠道回调 HTTP 入口。 */
     @Autowired
     PaymentNotifications notices;
+
+    /** 多次重建观察器模拟重启和重复死信。两次恢复均须有新死信，第三次转人工，错误签名单独留证。 */
+    @Test
+    void retainsRecoveryRoundsAcrossReaderRestarts() {
+        var sender = org.mockito.Mockito.mock(OrderLockProducer.class);
+        var outcomes = org.mockito.Mockito.mock(com.bethere.purchase.PurchaseRequestMapper.class);
+        var limits = new DeadLetterSettings(java.time.Duration.ofSeconds(10), java.time.Duration.ofMinutes(1), 16, 2,
+                128);
+        var request = UUID.randomUUID();
+        var original = new OrderLockMessage(request);
+        var hold = new com.bethere.reservation.PurchaseReservation(100, 1, 3, request);
+        String signed = signer.encode(hold, java.time.Instant.now(), "a".repeat(40));
+        org.mockito.Mockito.when(sender.redrive(org.mockito.ArgumentMatchers.eq(original),
+                org.mockito.ArgumentMatchers.eq(signed), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(OrderLockProducer.SendResult.CONFIRMED);
+        int[] rounds = { 0, 0, 1, 2, 0 };
+        for (int i = 0; i < rounds.length; i++) {
+            var worker = new LockDeadLetters(settings, delivery, limits, signer,
+                    org.springframework.jdbc.core.simple.JdbcClient.create(jdbc), outcomes, sender);
+            var message = new MessageExt();
+            message.setTags("LOCK_ORDER");
+            message.setQueueOffset(i);
+            message.setMsgId("test-" + i);
+            message.setBody(request.toString().getBytes(StandardCharsets.UTF_8));
+            message.putUserProperty(com.bethere.purchase.PurchaseHandoff.APPLICATION, i == 4 ? signed + "x" : signed);
+            message.putUserProperty("BT_RECOVERY_ROUND", Integer.toString(rounds[i]));
+            worker.register(message);
+            worker.processDue();
+            if (i == 0) {
+                org.mockito.Mockito.verifyNoInteractions(sender);
+            }
+            jdbc.update("UPDATE lock_dead_letter SET due_at=UTC_TIMESTAMP(6) WHERE state='WAITING'");
+            worker.processDue();
+            worker.processDue();
+        }
+        org.mockito.Mockito.verify(sender).redrive(original, signed, 1);
+        org.mockito.Mockito.verify(sender).redrive(original, signed, 2);
+        org.mockito.Mockito.verifyNoMoreInteractions(sender);
+        assertThat(jdbc.queryForList("SELECT state FROM lock_dead_letter ORDER BY queue_offset", String.class))
+                .containsExactly("SENT", "DUPLICATE", "SENT", "MANUAL", "MANUAL");
+    }
 
     /**
      * 将平台默认连接定向到本类的 Testcontainers 数据库。
@@ -153,12 +201,8 @@ class ConsumerIsolationIT {
                     sessionId, "p-" + sessionId);
             jdbc.update("INSERT INTO inventory_bucket VALUES(?,0,1)", sessionId);
             String request = UUID.randomUUID().toString();
-            jdbc.update(
-                    """
-                            INSERT INTO purchase_request(request_id,session_id,account_id,reservation_version,arrived_at,accepted_at,status,next_retry_at)
-                            VALUES(UUID_TO_BIN(?),?,1,1,UNIX_TIMESTAMP(),UNIX_TIMESTAMP(),'PENDING',UNIX_TIMESTAMP()+300)
-                            """,
-                    request, sessionId);
+            holds.put(request, sessionId);
+            jdbc.update("UPDATE ticket_session SET redis_server_id=? WHERE id=?", "a".repeat(40), sessionId);
             assertThat(send("ISSUE_TICKET", "LOCK_ORDER", request))
                     .isEqualTo(ConsumeConcurrentlyStatus.RECONSUME_LATER);
             assertThat(send("LOCK_ORDER", "LOCK_ORDER", request)).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
@@ -263,6 +307,11 @@ class ConsumerIsolationIT {
     private ConsumeConcurrentlyStatus send(String groupTag, String messageTag, String id) {
         var message = new MessageExt();
         message.setTags(messageTag);
+        if ("LOCK_ORDER".equals(messageTag)) {
+            var hold = new com.bethere.reservation.PurchaseReservation(holds.get(id), 1, 1, UUID.fromString(id));
+            message.putUserProperty(com.bethere.purchase.PurchaseHandoff.APPLICATION,
+                    signer.encode(hold, java.time.Instant.now(), "a".repeat(40)));
+        }
         message.setBody(id.getBytes(StandardCharsets.UTF_8));
         return consumer.dispatch(settings.subscriptions(delivery).stream().filter(s -> s.tag().equals(groupTag))
                 .findFirst().orElseThrow(), message);

@@ -1,7 +1,9 @@
 package com.bethere.order.lock;
 
+import com.bethere.purchase.PurchaseHandoff.Application;
+
 /**
- * RocketMQ 的消费入口。首次与重复消息在借普通池连接前共用锁票并发名额，释放数据库资源后依据主库终态决定结清与确认。
+ * RocketMQ 的消费入口。首次与重复消息由当前订阅控制回调并发，释放数据库资源后依据主库终态决定结清与确认。
  */
 public interface OrderLockConsumer {
 
@@ -11,7 +13,7 @@ public interface OrderLockConsumer {
      * @param message Broker 此次交付的锁票消息
      * @return 确认本次消费或要求 Broker 重投
      */
-    Acknowledgement consume(OrderLockMessage message);
+    Acknowledgement consume(Application message);
 
     /**
      * 适配器应返回给 RocketMQ 的消费意见。

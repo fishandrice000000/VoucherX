@@ -42,8 +42,6 @@ public final class PurchaseEntryIndex {
     private final PurchaseFilterRebuildProperties rebuildConfig;
     /** 本人待锁票 GET 的回填期限。 */
     private final PendingCacheSettings pendingCache;
-    /** 完整消息可能晚于主库扫描登记，失去原占用目录后不能相信位图阴性。 */
-    private final boolean broker;
     /** Redis 脚本认领和续约均使用此毫秒数字串。 */
     private final String leaseMillis;
     /** 同一 JVM 的等待者共用的本次任务。 */
@@ -59,12 +57,10 @@ public final class PurchaseEntryIndex {
      * @param properties Redis 通信参数
      * @param pendingCache 待锁票缓存过期配置
      * @param rebuildConfig 前台等待与后台重建参数
-     * @param handoff 首次受理持久化策略
      */
     PurchaseEntryIndex(LuaReservationStore store, PurchaseRequestMapper requests, TicketSessionMapper sessions,
             RedisPurchaseProperties properties, PurchaseFilterRebuildProperties rebuildConfig,
-            PendingCacheSettings pendingCache, com.bethere.purchase.PurchaseHandoff handoff) {
-        this.broker = handoff.broker();
+            PendingCacheSettings pendingCache) {
         this.pendingCache = pendingCache;
         this.store = store;
         this.requests = requests;
@@ -152,7 +148,7 @@ public final class PurchaseEntryIndex {
     }
 
     /**
-     * 主库暂未登记时按本人原号查找持久化确认，未确认的预占只能答复结果未知。
+     * 尚无订单裁决时按本人原号查找持久化确认，未确认的预占只能答复结果未知。
      * @param user 认证账号
      * @param request 原申请号
      * @return 本人已确认的场次，无本人占用时为空
@@ -383,7 +379,7 @@ public final class PurchaseEntryIndex {
             }
             after = page.getLast();
         } while (true);
-        boolean recovering = broker && sessions.hasUnboundPausedSession();
+        boolean recovering = sessions.hasUnboundPausedSession();
         return "OK".equals(store.call("index-publish", owner, server, recovering ? "RECOVERING" : "READY"));
     }
 

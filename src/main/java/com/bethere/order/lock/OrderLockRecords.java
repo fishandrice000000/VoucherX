@@ -1,5 +1,7 @@
 package com.bethere.order.lock;
 
+import com.bethere.purchase.PurchaseHandoff.Application;
+
 import java.util.Optional;
 import java.util.UUID;
 
@@ -8,7 +10,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import com.bethere.purchase.PurchaseRequest;
-import com.bethere.purchase.PurchaseStatus;
 import com.bethere.order.TicketOrder;
 import com.bethere.order.TicketOrderMapper;
 import com.bethere.order.lock.OrderLockResult.Failed;
@@ -28,7 +29,7 @@ final class OrderLockRecords {
     private final TicketOrderMapper tickets;
 
     /**
-     * 使用普通池的购票订单 Mapper 核对成功事实。
+     * 使用当前路由的订单 Mapper 核对成功事实。
      *
      * @param tickets 购票订单 Mapper
      */
@@ -37,20 +38,27 @@ final class OrderLockRecords {
     }
 
     /**
-     * 读到待处理行时交给锁票流程，其余状态在原号上裁决。
+     * 尚无裁决时交给锁票流程，其余状态在原号上裁决。
      *
-     * @param requestId 锁票调用提供的全局号
-     * @param purchase 当前事务读到的申请行，查无时为空
-     * @return 已有终态或不能继续处理的原因，只有待处理时返回空
+     * @param application 已验签的完整消息
+     * @param purchase 当前事务读到的订单裁决，查无时为空
+     * @return 已有终态或不能继续处理的原因，未裁决时返回空
      */
-    Optional<OrderLockResult> readKnown(UUID requestId, PurchaseRequest purchase) {
-        PurchaseStatus status = purchase == null ? PurchaseStatus.CLOSED : purchase.status();
-        return switch (status) {
-            case PENDING -> Optional.empty();
+    Optional<OrderLockResult> readKnown(Application application, PurchaseRequest purchase) {
+        if (purchase == null) {
+            return Optional.empty();
+        }
+        UUID requestId = application.hold().requestId();
+        if (!purchase.reservation().equals(application.hold()) || !application.arrived().equals(purchase.arrivedAt())) {
+            LOGGER.atError().addKeyValue("purchase_request_id", requestId).log("原消息与已保存裁决归属或到达时间不符");
+            return Optional.of(Retry.INVALID_REQUEST);
+        }
+        return switch (purchase.status()) {
+            case PENDING -> Optional.of(Retry.PRIMARY_UNAVAILABLE);
             case SUCCEEDED -> Optional.of(readLocked(purchase));
             case FAILED -> Optional.of(new Failed(purchase.reservation(), purchase.failureReason(), false));
             case CLOSED -> {
-                LOGGER.atWarn().addKeyValue("purchase_request_id", requestId).log("锁票申请不存在或已在受理前关闭");
+                LOGGER.atWarn().addKeyValue("purchase_request_id", requestId).log("历史申请已在受理前关闭");
                 yield Optional.of(Retry.INVALID_REQUEST);
             }
         };

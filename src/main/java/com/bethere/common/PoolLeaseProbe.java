@@ -281,18 +281,15 @@ public final class PoolLeaseProbe {
      */
     private static Stage classify() {
         return CALLS.walk(frames -> frames.map(frame -> switch (frame.getClassName()) {
-            case "com.bethere.purchase.MySqlPurchaseRegistrationService" ->
-                frame.getMethodName().equals("replay") ? Stage.PURCHASE_READ : Stage.PURCHASE_WRITE;
             case "com.bethere.purchase.MySqlPurchaseQueryService",
                     "com.bethere.purchase.DefaultPurchaseSubmissionService" ->
                 Stage.PURCHASE_READ;
             case "com.bethere.order.lock.MySqlOrderLockTransaction" -> Stage.LOCK_WRITE;
             case "com.bethere.order.lock.MySqlOrderLockService" ->
                 frame.getMethodName().equals("readPositiveBuckets") ? Stage.CANDIDATES : Stage.LOCK_PREPARE;
-            case "com.bethere.admission.DefaultPurchaseRateControl",
-                    "com.bethere.order.lock.PendingPurchaseAgeMonitor" ->
+            case "com.bethere.admission.DefaultPurchaseRateControl" ->
                 Stage.BACKLOG_SAMPLE;
-            case "com.bethere.order.lock.MySqlPendingPurchaseRetryJob" -> Stage.RETRY;
+            case "com.bethere.order.lock.LockDeadLetters" -> Stage.RETRY;
             case "com.bethere.reservation.DefaultReservationInspectionJob" -> Stage.INSPECTION;
             case "com.bethere.session.InitialSessionEntry", "com.bethere.session.ZeroQuotaReview",
                     "com.bethere.audit.MySqlSessionAuditJob" ->

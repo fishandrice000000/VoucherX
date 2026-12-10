@@ -21,7 +21,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.handler.MappedInterceptor;
 
-import com.bethere.session.TicketSessionMapper;
 import com.bethere.common.PurchaseEntryProbe;
 import com.bethere.common.PoolLeaseProbe;
 import com.bethere.http.RequestArrivalFilter;
@@ -29,7 +28,6 @@ import com.bethere.identity.DevelopmentCredentials;
 import com.bethere.identity.DevelopmentCredentials.Credential;
 import com.bethere.identity.DevelopmentCredentials.Role;
 import com.bethere.identity.PublicationAuthenticationConfig;
-import com.bethere.reservation.PurchaseReservation;
 import com.zaxxer.hikari.HikariDataSource;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -45,12 +43,12 @@ final class PurchaseEntryObservationTest {
     }
 
     /**
-     * 以同一账号执行两个采样请求和一个未采样请求，检查索引候选数、身份、读连接边界和提交归属。
+     * 以同一账号执行两个采样请求和一个未采样请求，检查索引候选数、身份、读连接边界且没有登记提交。
      * @throws Exception 内存过滤器、事务代理或测试夹具初始化失败
      */
     @Test
     @SuppressWarnings("unchecked")
-    void capturesOnlySampledPurchaseWrites() throws Exception {
+    void capturesOnlySampledReadsWithoutRegistrationCommit() throws Exception {
         var ctor = PoolLeaseProbe.class.getDeclaredConstructor(boolean.class, boolean.class);
         ctor.setAccessible(true);
         var pool = ctor.newInstance(true, false);
@@ -65,10 +63,6 @@ final class PurchaseEntryObservationTest {
             var tx = new DataSourceTransactionManager(observed);
             var mapper = mock(PurchaseRequestMapper.class);
             var reader = new MySqlPurchaseQueryService(mapper, null, tx);
-            var writer = new MySqlPurchaseRegistrationService(mock(TicketSessionMapper.class), mapper, reader, null,
-                    null,
-                    null, tx, new RegistrationSettings(RegistrationSettings.Mode.SINGLE, 1, 1, 1),
-                    java.util.Optional.empty(), new PurchaseHandoff("mysql", ""));
             var filter = new RequestArrivalFilter(Clock.systemUTC());
             ReflectionTestUtils.setField(filter, "purchaseEntryDetails", true);
             var env = new MockEnvironment();
@@ -97,8 +91,7 @@ final class PurchaseEntryObservationTest {
                         assertEquals(2L, request.getAttribute(PurchaseController.USER_ID));
                         PoolLeaseProbe.withRequest(id, () -> {
                             assertTrue(assertDoesNotThrow(() -> reader.findForSubmission(2, 1, id)).isEmpty());
-                            return writer.accept(new SubmitPurchaseCommand(2, 1, id, Instant.now(), false),
-                                    new PurchaseReservation(1, 1, 2, id), "fake");
+                            return true;
                         });
                         Object probe = request.getAttribute(PurchaseEntryProbe.class.getName());
                         assertEquals(sampled, probe != null);
@@ -115,12 +108,7 @@ final class PurchaseEntryObservationTest {
             var seconds = (Map<?, Map<?, ?>>) details.get("seconds");
             var retained = seconds.values().stream().flatMap(s -> ((List<Map<?, ?>>) s.get("samples")).stream())
                     .filter(s -> s.containsKey("entryTrace")).toList();
-            assertEquals(List.of(ids.get(0).toString(), ids.get(2).toString()),
-                    retained.stream().map(s -> s.get("requestId")).toList());
-            for (var row : retained) {
-                assertEquals("PURCHASE_WRITE", row.get("stage").toString());
-                assertEquals(row.get("requestId").toString().replace("-", ""), row.get("entryTrace"));
-            }
+            assertTrue(retained.isEmpty());
         } finally {
             ReflectionTestUtils.invokeMethod(pool, "disable");
         }

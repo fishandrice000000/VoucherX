@@ -53,9 +53,7 @@ final class SessionScanSettingsTest {
         when(sessions.scanForRecovery(2, 2))
                 .thenReturn(exact ? List.of(session(3), session(4)) : List.of(session(3)));
         when(sessions.scanForRecovery(4, 2)).thenReturn(List.of());
-        var handoff = new com.bethere.purchase.PurchaseHandoff("mysql", "");
-        var job = new InitialSessionEntry(sessions, requests, versions, Clock.systemUTC(), redis, zero, manager, 2,
-                handoff);
+        var job = new InitialSessionEntry(sessions, requests, versions, Clock.systemUTC(), redis, zero, manager, 2);
 
         job.scanPublished();
         job.scanPublished();
@@ -76,7 +74,7 @@ final class SessionScanSettingsTest {
         }
         ordered.verify(sessions).scanForRecovery(0, 2);
         assertThatThrownBy(() -> new InitialSessionEntry(
-                sessions, requests, versions, Clock.systemUTC(), redis, zero, manager, 0, handoff))
+                sessions, requests, versions, Clock.systemUTC(), redis, zero, manager, 0))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

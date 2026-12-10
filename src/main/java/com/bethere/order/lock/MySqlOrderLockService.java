@@ -1,5 +1,7 @@
 package com.bethere.order.lock;
 
+import com.bethere.purchase.PurchaseHandoff.Application;
+
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -110,27 +112,32 @@ final class MySqlOrderLockService implements OrderLockService {
     /**
      * 先读取原号状态。待处理时按预算尝试库存桶，已有终态则查回原单或原失败原因。
      *
-     * @param purchaseRequestId 已受理申请的全局号
+     * @param application 已受理申请的全局号
      * @return 可确认的锁票终态或需交给后续重试的原因
      */
     @Override
-    public OrderLockResult lockTicket(UUID purchaseRequestId) {
+    public OrderLockResult lockTicket(Application application) {
+        UUID purchaseRequestId = application.hold().requestId();
         if (experiment != null) {
+            if (identityFixture != null) {
+                identityFixture.observe(application.hold());
+            }
             experiment.waitLock(purchaseRequestId);
         }
-        return com.bethere.common.PoolLeaseProbe.withRequest(purchaseRequestId, () -> lockObserved(purchaseRequestId));
+        return com.bethere.common.PoolLeaseProbe.withRequest(purchaseRequestId, () -> lockObserved(application));
     }
 
     /**
-     * 用普通池完成锁票准备和建单，并记录最终业务结果。
-     * @param purchaseRequestId 当前消息的原申请号
+     * 使用锁票池分别完成准备和单桶尝试，并记录最终业务结果。
+     * @param application 当前消息的原申请号
      * @return 已确认终态或后续重试原因
      */
-    private OrderLockResult lockObserved(UUID purchaseRequestId) {
+    private OrderLockResult lockObserved(Application application) {
+        UUID purchaseRequestId = application.hold().requestId();
         OrderLockResult result;
         try {
-            Preparation plan = reads.execute(status -> prepare(purchaseRequestId));
-            result = plan.known() != null ? plan.known() : lockFromStock(plan.reservation(), plan.bucketCount());
+            Preparation plan = reads.execute(status -> prepare(application));
+            result = plan.known() != null ? plan.known() : lockFromStock(application, plan.bucketCount());
         } catch (DataAccessException | TransactionException failure) {
             LOGGER.atWarn().addKeyValue("purchase_request_id", purchaseRequestId).setCause(failure)
                     .log("锁票未取得可信主库视图，保留原号重试");
@@ -149,32 +156,34 @@ final class MySqlOrderLockService implements OrderLockService {
     /**
      * 在一个主库快照内读原申请、核实终态或取固定桶数。
      *
-     * @param requestId 原申请号
+     * @param application 已验签的原占用及首次到达时间
      * @return 已知结果，或本次选桶需要的固定数据
      */
-    private Preparation prepare(UUID requestId) {
-        PurchaseRequest purchase = requests.findById(requestId).orElse(null);
-        Optional<OrderLockResult> known = records.readKnown(requestId, purchase);
+    private Preparation prepare(Application application) {
+        UUID requestId = application.hold().requestId();
+        PurchaseRequest purchase = requests.findById(application.hold().requestId()).orElse(null);
+        Optional<OrderLockResult> known = records.readKnown(application, purchase);
         if (known.isPresent()) {
-            return new Preparation(null, 0, known.orElseThrow());
+            return new Preparation(0, known.orElseThrow());
         }
-        PurchaseReservation reservation = purchase.reservation();
+        PurchaseReservation reservation = application.hold();
         TicketSession session = sessions.findById(reservation.sessionId()).orElse(null);
         if (session == null) {
             LOGGER.atError().addKeyValue("purchase_request_id", requestId).log("待处理申请的场次无法核实");
-            return new Preparation(null, 0, Retry.PRIMARY_UNAVAILABLE);
+            return new Preparation(0, Retry.PRIMARY_UNAVAILABLE);
         }
-        return new Preparation(reservation, session.configuration().bucketCount(), null);
+        return new Preparation(session.configuration().bucketCount(), null);
     }
 
     /**
      * 预算为一时先从主库正余额候选中选桶，有余额的首桶优先。尝试未扣到时重新读取候选，包括预算耗尽时的售罄复核。
      *
-     * @param reservation 申请绑定的原用户及场次
+     * @param application 完整申请及原始资格
      * @param bucketCount 该场次配置的分桶数
      * @return 锁票结果、场次级失败或稍后重试的原因
      */
-    private OrderLockResult lockFromStock(PurchaseReservation reservation, int bucketCount) {
+    private OrderLockResult lockFromStock(Application application, int bucketCount) {
+        PurchaseReservation reservation = application.hold();
         UUID requestId = reservation.requestId();
         int firstBucket = bucketPlan.firstBucket(reservation.userId(), bucketCount);
         if (identityFixture != null) {
@@ -185,14 +194,14 @@ final class MySqlOrderLockService implements OrderLockService {
         if (remainingAttempts == 1) {
             List<Integer> candidates = readPositiveBuckets(reservation.sessionId());
             if (candidates.isEmpty()) {
-                return transactions.finishIfSoldOut(requestId);
+                return transactions.finishIfSoldOut(application);
             }
             if (!candidates.contains(firstBucket)) {
                 firstAttempt = bucketPlan.orderCandidates(firstBucket, bucketCount, candidates).getFirst();
             }
         }
 
-        Optional<OrderLockResult> first = transactions.tryBucket(requestId, firstAttempt);
+        Optional<OrderLockResult> first = transactions.tryBucket(application, firstAttempt);
         if (first.isPresent()) {
             return first.orElseThrow();
         }
@@ -201,7 +210,7 @@ final class MySqlOrderLockService implements OrderLockService {
         while (true) {
             List<Integer> candidates = readPositiveBuckets(reservation.sessionId());
             if (candidates.isEmpty()) {
-                return transactions.finishIfSoldOut(requestId);
+                return transactions.finishIfSoldOut(application);
             }
             if (remainingAttempts == 0) {
                 return Retry.CONTENTION;
@@ -211,7 +220,7 @@ final class MySqlOrderLockService implements OrderLockService {
                     break;
                 }
                 remainingAttempts--;
-                Optional<OrderLockResult> attempt = transactions.tryBucket(requestId, bucketNo);
+                Optional<OrderLockResult> attempt = transactions.tryBucket(application, bucketNo);
                 if (attempt.isPresent()) {
                     return attempt.orElseThrow();
                 }
@@ -236,6 +245,6 @@ final class MySqlOrderLockService implements OrderLockService {
      * @param bucketCount 需要选桶时使用的固定桶数
      * @param known 已知结果，待处理且可选桶时为空
      */
-    private record Preparation(PurchaseReservation reservation, int bucketCount, OrderLockResult known) {
+    private record Preparation(int bucketCount, OrderLockResult known) {
     }
 }

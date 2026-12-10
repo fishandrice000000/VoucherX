@@ -9,7 +9,7 @@ import com.bethere.order.OrderPaymentWindow;
 import com.bethere.order.lock.LockDeliveryProperties;
 import com.bethere.payment.PaymentSettings;
 import com.bethere.purchase.PurchaseProcessingProperties;
-import com.bethere.purchase.RegistrationSettings;
+import com.bethere.order.lock.DeadLetterSettings;
 import com.bethere.reservation.RedisPurchaseProperties;
 import com.bethere.reservation.PendingCacheSettings;
 import com.bethere.session.PublicationInventorySettings;
@@ -32,7 +32,7 @@ class PlatformRuntimeSettingsTest {
         var env = new MockEnvironment().withProperty("bethere.purchase.redis.tokens-per-second", "75")
                 .withProperty("bethere.background.mode", "shared")
                 .withProperty("bethere.purchase.delivery.consumer-concurrency", "3")
-                .withProperty("bethere.purchase.delivery.retry-batch", "17")
+                .withProperty("bethere.purchase.dead-letter.batch-size", "17")
                 .withProperty("bethere.lookup.pending-cache.max-jitter", "1777ms")
                 .withProperty("bethere.breaker.new-payment.cooldown", "7s")
                 .withProperty("bethere.redis.uri", "redis://private-key@private-address:6379")
@@ -53,10 +53,8 @@ class PlatformRuntimeSettingsTest {
                 .thenReturn(bind.bindOrCreate("bethere.purchase.delivery", LockDeliveryProperties.class));
         when(app.getBean(PendingCacheSettings.class))
                 .thenReturn(bind.bindOrCreate("bethere.lookup.pending-cache", PendingCacheSettings.class));
-        when(app.getBean(com.bethere.purchase.PurchaseHandoff.class))
-                .thenReturn(new com.bethere.purchase.PurchaseHandoff("broker", "private-receipt-secret".repeat(2)));
-        when(app.getBean(RegistrationSettings.class))
-                .thenReturn(bind.bindOrCreate("bethere.purchase.registration", RegistrationSettings.class));
+        when(app.getBean(DeadLetterSettings.class))
+                .thenReturn(bind.bindOrCreate("bethere.purchase.dead-letter", DeadLetterSettings.class));
         when(app.getBean(PurchaseProcessingProperties.class))
                 .thenReturn(bind.bindOrCreate("bethere.purchase", PurchaseProcessingProperties.class));
         when(app.getBean(PublicationInventorySettings.class))
@@ -84,14 +82,12 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.lookup.pending-cache.max-jitter").asString()).isEqualTo("PT1.777S");
             assertThat(values.get("bethere.lookup.pending-cache.base-ttl").asString()).isEqualTo("PT5S");
             assertThat(values.get("bethere.background.concurrency").asInt()).isEqualTo(3);
-            assertThat(values.get("bethere.recovery.lock-order.batch-size").asInt()).isEqualTo(17);
+            assertThat(values.get("bethere.purchase.dead-letter.batch-size").asInt()).isEqualTo(17);
             assertThat(values.get("bethere.breaker.new-payment.cooldown").asString()).isEqualTo("PT7S");
             assertThat(values.get("bethere.recovery.issue-ticket.first-check-delay").asString()).isEqualTo("PT5S");
             assertThat(values.get("bethere.payment.reconcile.concurrency").asInt()).isEqualTo(4);
-            assertThat(values.get("bethere.purchase.registration.mode").asString()).isEqualTo("single");
-            assertThat(values.get("bethere.purchase.registration.workers").asInt()).isEqualTo(2);
-            assertThat(values.get("bethere.purchase.registration.max-batch-size").asInt()).isEqualTo(32);
-            assertThat(values.get("bethere.purchase.registration.queue-capacity").asInt()).isEqualTo(256);
+            assertThat(values.get("bethere.purchase.outcome-store").asString()).isEqualTo("ticket_order");
+            assertThat(values.get("bethere.purchase.dead-letter.max-rounds").asInt()).isEqualTo(2);
             assertThat(values.get("spring.datasource.hikari.maximum-pool-size").asInt()).isEqualTo(29);
         }
     }

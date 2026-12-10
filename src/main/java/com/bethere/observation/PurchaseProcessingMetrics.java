@@ -11,7 +11,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
-import com.bethere.purchase.PurchaseRegistrationService.Registered;
 import com.bethere.order.lock.OrderLockResult.Failed;
 import com.bethere.order.lock.OrderLockResult.Locked;
 import com.bethere.order.lock.OrderLockResult.Terminal;
@@ -25,11 +24,8 @@ public final class PurchaseProcessingMetrics {
     /** 记录该进程观察到的已提交结果。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(PurchaseProcessingMetrics.class);
 
-    /** 当前进程确认首次受理的次数。 */
-    private final LongAdder firstAcceptances = new LongAdder();
-
-    /** 当前进程查回受理或永久关闭记录的次数。 */
-    private final LongAdder acceptanceReplays = new LongAdder();
+    /** 当前进程收到受理发送确认的次数。 */
+    private final LongAdder confirmedSends = new LongAdder();
 
     /** 当前进程确认首次写入锁票终态的次数。 */
     private final LongAdder firstCompletions = new LongAdder();
@@ -60,29 +56,21 @@ public final class PurchaseProcessingMetrics {
     }
 
     /**
-     * 在事务结束后记录首次受理确认或原号查回。
-     *
-     * @param accepted 已确认提交或查回的申请事实
-     * @param arrivedAt 本次调用的入口到达时刻
+     * 记录实际获得同步刷盘确认的次数。未知后重发可多计，精确原号数由评测按原号去重。
+     * @param requestId 申请原号
+     * @param arrivedAt 首次到达时间
      */
-    public void recordAcceptance(Registered accepted, Instant arrivedAt) {
+    public void recordAcceptance(UUID requestId, Instant arrivedAt) {
         Instant confirmedAt = clock.instant();
-        UUID requestId = accepted.purchase().requestId();
         var event = LOGGER.atInfo().addKeyValue("event", "purchase_acceptance_confirmed")
-                .addKeyValue("purchase_request_id", requestId).addKeyValue("confirmed_at", confirmedAt)
-                .addKeyValue("first_acceptance", accepted.firstAcceptance())
-                .addKeyValue("status", accepted.purchase().status());
-        if (accepted.firstAcceptance()) {
-            firstAcceptances.increment();
-            rememberConfirmation(requestId, confirmedAt);
-            metrics.recordPurchase(TicketMetrics.PurchaseEvent.FIRST_ACCEPTANCE);
-            Duration elapsed = Duration.between(arrivedAt, confirmedAt);
-            if (!elapsed.isNegative()) {
-                event.addKeyValue("acceptance_elapsed_nanos", elapsed.toNanos());
-                metrics.recordAcceptance(elapsed);
-            }
-        } else {
-            acceptanceReplays.increment();
+                .addKeyValue("purchase_request_id", requestId).addKeyValue("confirmed_at", confirmedAt);
+        confirmedSends.increment();
+        rememberConfirmation(requestId, confirmedAt);
+        metrics.recordPurchase(TicketMetrics.PurchaseEvent.FIRST_ACCEPTANCE);
+        Duration elapsed = Duration.between(arrivedAt, confirmedAt);
+        if (!elapsed.isNegative()) {
+            event.addKeyValue("acceptance_elapsed_nanos", elapsed.toNanos());
+            metrics.recordAcceptance(elapsed);
         }
         event.log("已核实购票受理");
     }
@@ -150,20 +138,19 @@ public final class PurchaseProcessingMetrics {
      * @return 当前进程的受理、锁票和两类重放计数
      */
     public Totals totals() {
-        return new Totals(firstAcceptances.sum(), acceptanceReplays.sum(), firstCompletions.sum(), firstLocks.sum(),
+        return new Totals(confirmedSends.sum(), firstCompletions.sum(), firstLocks.sum(),
                 lockReplays.sum());
     }
 
     /**
      * 当前应用进程已记录的受理和锁票次数。
      *
-     * @param firstAcceptances 首次受理确认次数
-     * @param acceptanceReplays 按原号查回受理事实次数
+     * @param confirmedSends 同步发送确认次数，同号未知后重发可能重复
      * @param firstCompletions 首次确认写入锁票终态次数
      * @param firstLocks 首次确认成功建成待支付订单的次数
      * @param lockReplays 查回已有锁票终态次数
      */
-    public record Totals(long firstAcceptances, long acceptanceReplays, long firstCompletions, long firstLocks,
+    public record Totals(long confirmedSends, long firstCompletions, long firstLocks,
             long lockReplays) {
     }
 }

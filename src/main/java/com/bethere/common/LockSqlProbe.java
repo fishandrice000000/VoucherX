@@ -39,14 +39,12 @@ final class LockSqlProbe {
         }
         String text = sql.strip().replaceAll("\\s+", " ");
         String operation;
-        if (preparation && text.contains(" FROM purchase_request ")) {
+        if (preparation && text.contains(" FROM ticket_order ")) {
             operation = "read_purchase";
         } else if (preparation && text.contains(" FROM ticket_session ")) {
             operation = "read_session";
         } else if (!preparation && text.startsWith("INSERT INTO ticket_order")) {
             operation = "insert_ticket";
-        } else if (!preparation && text.startsWith("UPDATE purchase_request SET status = 'SUCCEEDED'")) {
-            operation = "complete_purchase";
         } else {
             return statement;
         }

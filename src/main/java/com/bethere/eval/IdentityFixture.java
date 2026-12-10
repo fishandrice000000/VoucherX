@@ -9,7 +9,7 @@ import java.util.concurrent.TimeUnit;
 import com.bethere.checkin.CheckInCommand;
 import com.bethere.common.ResultUnavailableException;
 import com.bethere.purchase.PurchaseRequestMapper;
-import com.bethere.purchase.PurchaseStatus;
+import com.bethere.reservation.PurchaseReservation;
 import com.bethere.reservation.RedisReservationStore;
 import com.bethere.reservation.RedisReservationVersionStore;
 import com.bethere.session.SessionVersion;
@@ -73,6 +73,19 @@ public final class IdentityFixture {
         }
     }
 
+    /** 仅记录定向双扣用例实际抵达消费端的完整申请。 */
+    private final java.util.concurrent.ConcurrentMap<UUID, PurchaseReservation> delivered = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * 在消费闸门前记录原占用，供定向请求模拟误释放。
+     * @param hold 已验签的真实占用
+     */
+    public void observe(PurchaseReservation hold) {
+        if (races.containsKey(hold.requestId())) {
+            delivered.putIfAbsent(hold.requestId(), hold);
+        }
+    }
+
     /**
      * 在已受理但未建单的第一笔原号模拟丢失其入口占用，用相同账号实际再提交并受理第二笔。
      * @param id 已登记竞争组的第一笔原号
@@ -82,11 +95,11 @@ public final class IdentityFixture {
     @PostMapping("/dual/{id}/retire")
     boolean retire(@PathVariable UUID id) throws ResultUnavailableException {
         Race race = races.get(id);
-        var purchase = requests.findById(id).orElseThrow();
-        if (race == null || !race.first().equals(id) || purchase.status() != PurchaseStatus.PENDING) {
+        var hold = delivered.get(id);
+        if (race == null || !race.first().equals(id) || hold == null || requests.findById(id).isPresent()) {
             throw new IllegalStateException("未命中已登记的第一笔待锁原号");
         }
-        boolean released = reservations.settleIfHeld(purchase.reservation(), RedisReservationStore.Settlement.CLOSED);
+        boolean released = reservations.settleIfHeld(hold, RedisReservationStore.Settlement.CLOSED);
         probe.event("dual_retire", "requestId", id, "released", released);
         return released;
     }

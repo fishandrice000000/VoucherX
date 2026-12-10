@@ -254,7 +254,7 @@ public final class ExperimentProbe {
         }
         String compact = sql.strip().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
         String table = compact.contains(" from ticket_session ") ? "ticket_session"
-                : compact.contains(" from purchase_request ") ? "purchase_request" : "detail";
+                : compact.contains(" from ticket_order ") ? "ticket_order" : "detail";
         event("entry_sql", "actionId", http.get() == null ? null : http.get().actionId(), "requestId", step.id(),
                 "reason", step.reason(), "statement", table);
     }

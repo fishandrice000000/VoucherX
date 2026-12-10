@@ -48,7 +48,7 @@ import com.bethere.session.PublishSessionCommand;
 import com.bethere.session.PublishSessionResult.Published;
 import com.bethere.session.StockBucketMapper;
 import com.bethere.session.TimeWindow;
-import com.bethere.purchase.PurchaseRegistrationService.Registered;
+import com.bethere.purchase.PurchaseHandoff.Application;
 import com.bethere.order.TicketOrderMapper;
 import com.bethere.order.lock.OrderLockResult;
 import com.bethere.order.lock.OrderLockResult.Failed;
@@ -107,9 +107,8 @@ final class OrderLockIT {
     @Autowired
     private SessionPublicationService publications;
 
-    /** 写入可信预占的正式受理服务。 */
-    @Autowired
-    private PurchaseRegistrationService registration;
+    /** 测试模拟已经验签的消息，首次裁决前主库没有申请记录。 */
+    private final java.util.Map<UUID, Application> messages = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** 按号读取已提交的申请状态。 */
     @Autowired
@@ -157,7 +156,7 @@ final class OrderLockIT {
         probe.clear();
         dataSource.faultOnNextTransaction(null);
         jdbc.update("DELETE FROM ticket_order");
-        jdbc.update("DELETE FROM purchase_request");
+        messages.clear();
         jdbc.update("DELETE FROM inventory_bucket");
         jdbc.update("DELETE FROM ticket_session");
         jdbc.update("DELETE FROM audience_account");
@@ -177,20 +176,20 @@ final class OrderLockIT {
         long sessionId = publishOpen(10, 3, WINDOW_END);
         PurchaseReservation reservation = pending(sessionId, 100);
         UUID requestId = reservation.requestId();
-        Instant acceptedAt = row(requestId).acceptedAt();
+        assertThat(requests.findById(requestId)).isEmpty();
         var before = metrics.totals();
 
-        List<OrderLockResult> replies = race(() -> locks.lockTicket(requestId),
-                () -> locks.lockTicket(requestId));
+        List<OrderLockResult> replies = race(() -> locks.lockTicket(messages.get(requestId)),
+                () -> locks.lockTicket(messages.get(requestId)));
         Locked first = replies.stream().map(Locked.class::cast).filter(Locked::firstCompletion).findFirst()
                 .orElseThrow();
         Locked replay = new Locked(reservation, first.orderId(), false);
         assertThat(replies).containsExactlyInAnyOrder(first, replay);
-        assertThat(locks.lockTicket(requestId)).isEqualTo(replay);
+        assertThat(locks.lockTicket(messages.get(requestId))).isEqualTo(replay);
         assertThat(queries.findForUser(100, requestId).orElseThrow().order().id()).isEqualTo(first.orderId());
         assertThat(row(requestId).status()).isEqualTo(PurchaseStatus.SUCCEEDED);
-        assertThat(row(requestId).acceptedAt()).isEqualTo(acceptedAt);
-        assertThat(row(requestId).nextRetryAt()).isNull();
+        assertThat(row(requestId).arrivedAt()).isEqualTo(ARRIVED_AT);
+
         assertThat(metrics.totals().firstCompletions() - before.firstCompletions()).isEqualTo(1);
         assertThat(metrics.totals().firstLocks() - before.firstLocks()).isEqualTo(1);
         assertThat(metrics.totals().lockReplays() - before.lockReplays()).isEqualTo(2);
@@ -316,13 +315,13 @@ final class OrderLockIT {
         PurchaseReservation right = pending(sessionId, 102);
         assertThat(bucketBalances(sessionId)).containsExactly(0L, 1L);
 
-        List<OrderLockResult> replies = race(() -> locks.lockTicket(left.requestId()),
-                () -> locks.lockTicket(right.requestId()));
+        List<OrderLockResult> replies = race(() -> locks.lockTicket(messages.get(left.requestId())),
+                () -> locks.lockTicket(messages.get(right.requestId())));
         Locked winner = replies.stream().filter(Locked.class::isInstance).map(Locked.class::cast).findFirst()
                 .orElseThrow();
         PurchaseReservation loser = winner.reservation().equals(left) ? right : left;
         assertThat(replies).containsExactlyInAnyOrder(winner, new Failed(loser, PurchaseFailureReason.SOLD_OUT, true));
-        assertThat(locks.lockTicket(loser.requestId()))
+        assertThat(locks.lockTicket(messages.get(loser.requestId())))
                 .isEqualTo(new Failed(loser, PurchaseFailureReason.SOLD_OUT, false));
         assertThat(bucketBalances(sessionId)).containsExactly(0L, 0L);
         assertConservation(sessionId, 2);
@@ -346,13 +345,13 @@ final class OrderLockIT {
             return result;
         });
         try {
-            assertThat(locks.lockTicket(racing.requestId())).isEqualTo(Retry.CONTENTION);
-            assertThat(row(racing.requestId()).status()).isEqualTo(PurchaseStatus.PENDING);
+            assertThat(locks.lockTicket(messages.get(racing.requestId()))).isEqualTo(Retry.CONTENTION);
+            assertThat(requests.findById(racing.requestId())).isEmpty();
             assertThat(bucketBalances(sessionId)).containsExactly(0L, 0L, 1L);
         } finally {
             probe.clear();
         }
-        assertThat(locks.lockTicket(racing.requestId())).isInstanceOf(Locked.class);
+        assertThat(locks.lockTicket(messages.get(racing.requestId()))).isInstanceOf(Locked.class);
         assertConservation(sessionId, 3);
     }
 
@@ -407,14 +406,14 @@ final class OrderLockIT {
             PurchaseReservation last = pending(sessionId, 102);
             AtomicInteger debitAttempts = countDebitAttempts();
 
-            assertThat(singleAttemptLocks.lockTicket(first.requestId())).isInstanceOf(Locked.class);
+            assertThat(singleAttemptLocks.lockTicket(messages.get(first.requestId()))).isInstanceOf(Locked.class);
             assertThat(debitAttempts.get()).isEqualTo(1);
             assertThat(bucketBalances(sessionId)).containsExactly(0L, 1L);
 
-            OrderLockResult result = singleAttemptLocks.lockTicket(last.requestId());
+            OrderLockResult result = singleAttemptLocks.lockTicket(messages.get(last.requestId()));
             assertThat(result).isInstanceOfSatisfying(Locked.class, lock -> {
                 assertThat(lock.firstCompletion()).isTrue();
-                assertThat(singleAttemptLocks.lockTicket(last.requestId()))
+                assertThat(singleAttemptLocks.lockTicket(messages.get(last.requestId())))
                         .isEqualTo(new Locked(last, lock.orderId(), false));
                 assertThat(tickets.findByPurchaseRequest(last.requestId()).orElseThrow().id())
                         .isEqualTo(lock.orderId());
@@ -449,7 +448,7 @@ final class OrderLockIT {
                     }
                     return snapshot;
                 });
-                result = singleAttemptLocks.lockTicket(request.requestId());
+                result = singleAttemptLocks.lockTicket(messages.get(request.requestId()));
             }
             assertThat(debitAttempts.get()).isEqualTo(1);
             assertThat(snapshotReads.get()).isEqualTo(2);
@@ -460,9 +459,9 @@ final class OrderLockIT {
                 assertThat(bucketBalances(sessionId)).containsExactly(0L, 0L);
             } else {
                 assertThat(result).isEqualTo(Retry.CONTENTION);
-                assertThat(row(request.requestId()).status()).isEqualTo(PurchaseStatus.PENDING);
+                assertThat(requests.findById(request.requestId())).isEmpty();
                 assertThat(bucketBalances(sessionId)).containsExactly(0L, 0L, 1L);
-                assertThat(singleAttemptLocks.lockTicket(request.requestId())).isInstanceOf(Locked.class);
+                assertThat(singleAttemptLocks.lockTicket(messages.get(request.requestId()))).isInstanceOf(Locked.class);
                 assertThat(debitAttempts.get()).isEqualTo(2);
                 assertConservation(sessionId, 3);
             }
@@ -487,7 +486,7 @@ final class OrderLockIT {
     }
 
     /**
-     * 锁票线程先等申请行锁，取锁时 MySQL 时钟已跨过截止，库存保持未扣状态。
+     * 锁票线程先等场次行锁，取锁时 MySQL 时钟已跨过截止，库存保持未扣状态。
      *
      * @throws Exception 无法取得隔离连接、协调锁等待或读到锁票结果
      */
@@ -498,9 +497,10 @@ final class OrderLockIT {
         PurchaseReservation reservation = pending(sessionId, 100);
         try (var workers = Executors.newVirtualThreadPerTaskExecutor(); Connection holder = independentConnection()) {
             holder.setAutoCommit(false);
-            lockPurchase(holder, reservation.requestId());
-            Future<OrderLockResult> result = workers.submit(() -> locks.lockTicket(reservation.requestId()));
-            awaitStatement("purchase_request", "for update");
+            lockSession(holder, sessionId);
+            Future<OrderLockResult> result = workers
+                    .submit(() -> locks.lockTicket(messages.get(reservation.requestId())));
+            awaitStatement("ticket_session", "for share");
             assertThat(databaseTime()).isBefore(cutoff);
             awaitCutoff(cutoff);
             holder.rollback();
@@ -526,7 +526,8 @@ final class OrderLockIT {
         try (var workers = Executors.newVirtualThreadPerTaskExecutor(); Connection holder = independentConnection()) {
             holder.setAutoCommit(false);
             lockBucket(holder, sessionId);
-            Future<OrderLockResult> result = workers.submit(() -> locks.lockTicket(reservation.requestId()));
+            Future<OrderLockResult> result = workers
+                    .submit(() -> locks.lockTicket(messages.get(reservation.requestId())));
             awaitStatement("update inventory_bucket", "remaining_quantity");
             assertThat(databaseTime()).isBefore(cutoff);
             awaitCutoff(cutoff);
@@ -535,7 +536,7 @@ final class OrderLockIT {
                     .isEqualTo(new Failed(reservation, PurchaseFailureReason.PAYMENT_WINDOW_TOO_SHORT, true));
         }
         assertThat(tickets.findByPurchaseRequest(reservation.requestId())).isEmpty();
-        assertThat(locks.lockTicket(reservation.requestId()))
+        assertThat(locks.lockTicket(messages.get(reservation.requestId())))
                 .isEqualTo(new Failed(reservation, PurchaseFailureReason.PAYMENT_WINDOW_TOO_SHORT, false));
         assertThat(bucketBalances(sessionId)).containsExactly(1L);
         assertConservation(sessionId, 0);
@@ -549,12 +550,12 @@ final class OrderLockIT {
         long sessionId = publishOpen(1, 1,
                 new TimeWindow(WINDOW_START, Instant.parse("2026-02-01T00:00:00Z")),
                 new TimeWindow(Instant.parse("2099-01-01T00:00:00Z"), WINDOW_END));
-        assertThat(locks.lockTicket(pending(sessionId, 100).requestId())).isInstanceOf(Locked.class);
+        assertThat(locks.lockTicket(messages.get(pending(sessionId, 100).requestId()))).isInstanceOf(Locked.class);
         PurchaseReservation repeatUser = pending(sessionId, 100);
-        assertThat(locks.lockTicket(repeatUser.requestId()))
+        assertThat(locks.lockTicket(messages.get(repeatUser.requestId())))
                 .isEqualTo(new Failed(repeatUser, PurchaseFailureReason.ALREADY_ORDERED, true));
         PurchaseReservation anotherUser = pending(sessionId, 101);
-        assertThat(locks.lockTicket(anotherUser.requestId()))
+        assertThat(locks.lockTicket(messages.get(anotherUser.requestId())))
                 .isEqualTo(new Failed(anotherUser, PurchaseFailureReason.SOLD_OUT, true));
         assertConservation(sessionId, 1);
     }
@@ -565,19 +566,16 @@ final class OrderLockIT {
     @Test
     void keepsInvalidAndUnverifiableMessagesOutOfTicketWrites() {
         long sessionId = publishOpen(1, 1, WINDOW_END);
-        assertThat(locks.lockTicket(UUID.randomUUID())).isEqualTo(Retry.INVALID_REQUEST);
-        UUID closed = UUID.randomUUID();
-        jdbc.update("""
-                INSERT INTO purchase_request
-                  (request_id, session_id, account_id, reservation_version, status, completed_at)
-                VALUES (UUID_TO_BIN(?), ?, 100, 1, 'CLOSED', UNIX_TIMESTAMP())
-                """, closed.toString(), sessionId);
-        assertThat(locks.lockTicket(closed)).isEqualTo(Retry.INVALID_REQUEST);
-        PurchaseReservation inconsistent = pending(sessionId, 100);
-        requests.markSucceeded(inconsistent.requestId());
-        assertThat(locks.lockTicket(inconsistent.requestId())).isEqualTo(Retry.PRIMARY_UNAVAILABLE);
-        assertThat(bucketBalances(sessionId)).containsExactly(1L);
-        assertConservation(sessionId, 0);
+        var known = pending(sessionId, 100);
+        assertThat(locks.lockTicket(messages.get(known.requestId()))).isInstanceOf(Locked.class);
+        var wrong = new PurchaseReservation(sessionId, 1, 101, known.requestId());
+        assertThat(locks.lockTicket(new Application(wrong, ARRIVED_AT, REDIS_SERVER_ID)))
+                .isEqualTo(Retry.INVALID_REQUEST);
+        var stale = pending(sessionId, 102);
+        jdbc.update("UPDATE ticket_session SET reservation_version=2 WHERE id=?", sessionId);
+        assertThat(locks.lockTicket(messages.get(stale.requestId()))).isEqualTo(Retry.INVALID_REQUEST);
+        assertThat(requests.findById(stale.requestId())).isEmpty();
+        assertConservation(sessionId, 1);
     }
 
     /**
@@ -586,24 +584,24 @@ final class OrderLockIT {
     @Test
     void neverWritesSoldOutWhenInventoryReadFails() {
         long sessionId = publishOpen(1, 1, WINDOW_END);
-        assertThat(locks.lockTicket(pending(sessionId, 100).requestId())).isInstanceOf(Locked.class);
+        assertThat(locks.lockTicket(messages.get(pending(sessionId, 100).requestId()))).isInstanceOf(Locked.class);
         PurchaseReservation pending = pending(sessionId, 101);
         probe.on(StockBucketMapper.class, "findPositiveBuckets", operation -> {
             throw new DataAccessResourceFailureException("test could not read inventory");
         });
         try {
-            assertThat(locks.lockTicket(pending.requestId())).isEqualTo(Retry.PRIMARY_UNAVAILABLE);
-            assertThat(row(pending.requestId()).status()).isEqualTo(PurchaseStatus.PENDING);
+            assertThat(locks.lockTicket(messages.get(pending.requestId()))).isEqualTo(Retry.PRIMARY_UNAVAILABLE);
+            assertThat(requests.findById(pending.requestId())).isEmpty();
         } finally {
             probe.clear();
         }
-        assertThat(locks.lockTicket(pending.requestId()))
+        assertThat(locks.lockTicket(messages.get(pending.requestId())))
                 .isEqualTo(new Failed(pending, PurchaseFailureReason.SOLD_OUT, true));
         assertConservation(sessionId, 1);
     }
 
     /**
-     * 真正的库存桶锁等待超时先于语句时限，结束整笔尝试。库存锁仍未释放时可从另一连接取得申请锁。
+     * 真正的库存桶锁等待超时先于语句时限，结束整笔尝试。库存锁仍未释放时可从另一连接取得场次锁。
      *
      * @throws Exception 独立连接或锁票等待出现测试故障
      */
@@ -617,17 +615,17 @@ final class OrderLockIT {
             holder.setAutoCommit(false);
             checker.setAutoCommit(false);
             lockBucket(holder, sessionId);
-            Future<OrderLockResult> result = workers.submit(() -> locks.lockTicket(pending.requestId()));
+            Future<OrderLockResult> result = workers.submit(() -> locks.lockTicket(messages.get(pending.requestId())));
             awaitStatement("update inventory_bucket", "remaining_quantity");
             assertThat(result.get(10, TimeUnit.SECONDS)).isEqualTo(Retry.CONTENTION);
-            lockPurchase(checker, pending.requestId());
+            lockSession(checker, sessionId);
             checker.rollback();
-            assertThat(row(pending.requestId()).status()).isEqualTo(PurchaseStatus.PENDING);
+            assertThat(requests.findById(pending.requestId())).isEmpty();
             assertThat(bucketBalances(sessionId)).containsExactly(1L);
             assertConservation(sessionId, 0);
             holder.rollback();
         }
-        assertThat(locks.lockTicket(pending.requestId())).isInstanceOf(Locked.class);
+        assertThat(locks.lockTicket(messages.get(pending.requestId()))).isInstanceOf(Locked.class);
         assertConservation(sessionId, 1);
     }
 
@@ -641,37 +639,40 @@ final class OrderLockIT {
         PurchaseReservation rolledBack = pending(sessionId, 101);
 
         dataSource.faultOnNextTransaction(Fault.COMMITTED_WITHOUT_ACK);
-        assertThat(locks.lockTicket(committed.requestId())).isEqualTo(Retry.COMMIT_UNKNOWN);
+        assertThat(locks.lockTicket(messages.get(committed.requestId()))).isEqualTo(Retry.COMMIT_UNKNOWN);
         long committedTicket = tickets.findByPurchaseRequest(committed.requestId()).orElseThrow().id();
-        assertThat(locks.lockTicket(committed.requestId()))
+        assertThat(locks.lockTicket(messages.get(committed.requestId())))
                 .isEqualTo(new Locked(committed, committedTicket, false));
         assertConservation(sessionId, 1);
 
         dataSource.faultOnNextTransaction(Fault.ROLLED_BACK_WITHOUT_ACK);
-        assertThat(locks.lockTicket(rolledBack.requestId())).isEqualTo(Retry.COMMIT_UNKNOWN);
-        assertThat(row(rolledBack.requestId()).status()).isEqualTo(PurchaseStatus.PENDING);
+        assertThat(locks.lockTicket(messages.get(rolledBack.requestId()))).isEqualTo(Retry.COMMIT_UNKNOWN);
+        assertThat(requests.findById(rolledBack.requestId())).isEmpty();
         assertConservation(sessionId, 1);
-        assertThat(((Locked) locks.lockTicket(rolledBack.requestId())).firstCompletion()).isTrue();
+        assertThat(((Locked) locks.lockTicket(messages.get(rolledBack.requestId()))).firstCompletion()).isTrue();
         assertConservation(sessionId, 2);
     }
 
     /**
-     * 模拟成功状态的条件更新未命中，证明已经执行的扣桶与插券均不会提交。
+     * 模拟插单后数据库请求异常，证明已经执行的扣桶与插券均不会提交。
      */
     @Test
-    void rollsBackNewTicketAndStockIfPendingTransitionDoesNotMatch() {
+    void rollsBackNewTicketAndStockOnInsertError() {
         long sessionId = publishOpen(1, 1, WINDOW_END);
         PurchaseReservation pending = pending(sessionId, 100);
-        probe.on(PurchaseRequestMapper.class, "markSucceeded", operation -> 0);
+        probe.on(TicketOrderMapper.class, "insertIfPayable", operation -> {
+            operation.proceed();
+            throw new org.springframework.dao.CannotAcquireLockException("插单后中断");
+        });
         try {
-            assertThat(locks.lockTicket(pending.requestId())).isEqualTo(Retry.CONTENTION);
-            assertThat(row(pending.requestId()).status()).isEqualTo(PurchaseStatus.PENDING);
+            assertThat(locks.lockTicket(messages.get(pending.requestId()))).isEqualTo(Retry.CONTENTION);
+            assertThat(requests.findById(pending.requestId())).isEmpty();
             assertThat(tickets.findByPurchaseRequest(pending.requestId())).isEmpty();
             assertThat(bucketBalances(sessionId)).containsExactly(1L);
         } finally {
             probe.clear();
         }
-        assertThat(locks.lockTicket(pending.requestId())).isInstanceOf(Locked.class);
+        assertThat(locks.lockTicket(messages.get(pending.requestId()))).isInstanceOf(Locked.class);
         assertConservation(sessionId, 1);
     }
 
@@ -708,7 +709,7 @@ final class OrderLockIT {
     }
 
     /**
-     * 构造一笔可信预占并令受理事务实际提交待处理行。
+     * 构造一笔带原始到达时间和实例的完整申请。
      *
      * @param sessionId 已开放场次编号
      * @param userId 本次受理对应的用户
@@ -717,9 +718,7 @@ final class OrderLockIT {
     private PurchaseReservation pending(long sessionId, long userId) {
         UUID requestId = UUID.randomUUID();
         PurchaseReservation reservation = new PurchaseReservation(sessionId, 1, userId, requestId);
-        assertThat(registration.accept(new SubmitPurchaseCommand(userId, sessionId, requestId, ARRIVED_AT, false),
-                reservation, REDIS_SERVER_ID)).isEqualTo(new Registered(
-                        new PurchaseDetails(requestId, sessionId, PurchaseStatus.PENDING, null, null, null), true));
+        messages.put(requestId, new Application(reservation, ARRIVED_AT, REDIS_SERVER_ID));
         return reservation;
     }
 
@@ -731,7 +730,7 @@ final class OrderLockIT {
      * @return 实际事务返回的结果
      */
     private OrderLockResult transact(PurchaseReservation reservation, int bucketNo) {
-        return transactions.tryBucket(reservation.requestId(), bucketNo).orElseThrow();
+        return transactions.tryBucket(messages.get(reservation.requestId()), bucketNo).orElseThrow();
     }
 
     /**
@@ -767,7 +766,7 @@ final class OrderLockIT {
                 """
                         SELECT a.total_quantity AS total,
                                (SELECT SUM(b.remaining_quantity) FROM inventory_bucket b WHERE b.session_id = a.id) AS remaining,
-                               (SELECT COUNT(*) FROM ticket_order c WHERE c.session_id = a.id) AS issued
+                               (SELECT COUNT(*) FROM ticket_order c WHERE c.session_id = a.id AND c.source_bucket_no IS NOT NULL) AS issued
                         FROM ticket_session a
                         WHERE a.id = ?
                         """,
@@ -813,16 +812,15 @@ final class OrderLockIT {
     }
 
     /**
-     * 在测试事务中立即锁住指定申请，锁已被意外持有时由 MySQL 报错。
-     *
-     * @param connection 持锁方已经打开事务的独立连接
-     * @param requestId 本次需要控制的原号
-     * @throws SQLException 锁定读取未完成或申请被其他事务锁住
+     * 在独立事务持有场次排他锁，验证锁票的共享锁和超时回滚。
+     * @param connection 独立会话
+     * @param sessionId 待锁的场次
+     * @throws SQLException 场次不存在或无法取得锁
      */
-    private void lockPurchase(Connection connection, UUID requestId) throws SQLException {
+    private void lockSession(Connection connection, long sessionId) throws SQLException {
         try (var statement = connection.prepareStatement(
-                "SELECT request_id FROM purchase_request WHERE request_id = UUID_TO_BIN(?) FOR UPDATE NOWAIT")) {
-            statement.setString(1, requestId.toString());
+                "SELECT id FROM ticket_session WHERE id=? FOR UPDATE NOWAIT")) {
+            statement.setLong(1, sessionId);
             try (var rows = statement.executeQuery()) {
                 assertThat(rows.next()).isTrue();
             }

@@ -1,12 +1,15 @@
 package com.bethere.order.lock;
 
+import com.bethere.purchase.PurchaseHandoff.Application;
+
 import com.bethere.order.OrderPaymentWindow;
 import java.math.BigDecimal;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BiFunction;
+import com.bethere.session.TicketSessionMapper;
+import com.bethere.session.SessionEntryState;
 import org.springframework.transaction.TransactionStatus;
 
 import org.slf4j.Logger;
@@ -23,7 +26,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 import com.baomidou.mybatisplus.core.incrementer.DefaultIdentifierGenerator;
 import com.bethere.session.StockBucketMapper;
 import com.bethere.purchase.PurchaseFailureReason;
-import com.bethere.purchase.PurchaseRequest;
 import com.bethere.purchase.PurchaseRequestMapper;
 import com.bethere.common.MySqlFailures;
 import com.bethere.order.TicketOrder;
@@ -37,7 +39,7 @@ import com.bethere.observation.PurchasePipelineMetrics.OperationalEvent;
 import com.bethere.reservation.PurchaseReservation;
 
 /**
- * 一次普通池事务只锁一笔申请、尝试扣一个桶。扣桶、建单和写成功一起提交，冲突后退出事务再复查。
+ * 每次在场次共享锁下尝试一个桶。扣桶与唯一原号订单一起提交，冲突后退出事务再复查。
  */
 @Service
 @EnableConfigurationProperties(OrderPaymentWindow.class)
@@ -59,7 +61,9 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     /** 同一用户每场最多一笔有效订单的 MySQL 索引名。 */
     private static final String LIMIT_KEY = "uk_ticket_order_session_user";
 
-    /** 负责申请行锁与待处理到终态的修改。 */
+    /** 共享锁使换版等待本次裁决提交或回滚。 */
+    private final TicketSessionMapper sessions;
+    /** 按原号查回已提交的业务结果。 */
     private final PurchaseRequestMapper requests;
 
     /** 执行目标桶的正余额条件扣减。 */
@@ -77,7 +81,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     /** 生成本进程的新订单编号。 */
     private final DefaultIdentifierGenerator identifiers = DefaultIdentifierGenerator.getInstance();
 
-    /** 为每次尝试与回滚后复查开启独立普通池事务。 */
+    /** 为每次尝试与回滚后复查开启独立锁票路由事务。 */
     private final TransactionTemplate writes;
 
     /** 已明确识别的 MySQL 锁故障计数。 */
@@ -86,19 +90,21 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     /**
      * 装配一次锁票尝试共享的主库事务及 SQL 操作。
      *
+     * @param sessions 场次版本及售票窗口
      * @param requests 申请 Mapper
      * @param buckets 库存桶 Mapper
      * @param tickets 购票订单 Mapper
      * @param records 已有锁票结果核实组件
-     * @param manager 管理普通池的事务管理器
+     * @param manager 管理当前锁票数据源的事务管理器
      * @param metrics 锁故障计量入口
      * @param window 新订单的完整付款窗口
      */
-    MySqlOrderLockTransaction(PurchaseRequestMapper requests, StockBucketMapper buckets,
+    MySqlOrderLockTransaction(TicketSessionMapper sessions, PurchaseRequestMapper requests, StockBucketMapper buckets,
             TicketOrderMapper tickets, OrderLockRecords records, PlatformTransactionManager manager,
             PurchasePipelineMetrics metrics, OrderPaymentWindow window) {
         this.paymentWindow = window.seconds();
         this.requests = requests;
+        this.sessions = sessions;
         this.buckets = buckets;
         this.tickets = tickets;
         this.records = records;
@@ -109,42 +115,36 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     }
 
     /**
-     * 在申请锁下验证资格并尝试目标桶，成功时一起提交扣桶、建单与终态。
+     * 在场次共享锁下验证资格并尝试目标桶，成功时一起提交扣桶、建单与终态。
      *
-     * @param purchaseRequestId 消费者持有的原申请号
+     * @param application 消费者持有的原申请号
      * @param bucketNo 调用方选择的目标桶号
      * @return 已知终态或重试结果，合法扣减未命中时为空
      */
     @Override
-    public Optional<OrderLockResult> tryBucket(UUID purchaseRequestId, int bucketNo) {
-        return execute(purchaseRequestId, (reservation, tx) -> tryDebit(reservation, bucketNo, tx), true, bucketNo);
+    public Optional<OrderLockResult> tryBucket(Application application, int bucketNo) {
+        return execute(application, bucketNo);
     }
 
     /**
-     * 在调用方核实整场场次无库存后，锁申请重新走终态、时间和账号购票资格判定。
+     * 在调用方核实整场场次无库存后，复核原消息后重新走终态、时间和账号购票资格判定。
      *
-     * @param purchaseRequestId 与场次级售罄证据对应的原申请号
+     * @param application 与场次级售罄证据对应的原申请号
      * @return 已确认终态或需要重试的原因
      */
     @Override
-    public OrderLockResult finishIfSoldOut(UUID purchaseRequestId) {
-        return execute(purchaseRequestId,
-                (reservation, tx) -> Optional.of(fail(reservation, PurchaseFailureReason.SOLD_OUT, null)),
-                true, -1).orElseThrow();
+    public OrderLockResult finishIfSoldOut(Application application) {
+        return execute(application, -1).orElseThrow();
     }
 
     /**
-     * 运行一次短事务。唯一键或状态竞争已回滚时重新锁申请，获取可以确认的业务结论。
-     *
-     * @param requestId 当前锁票申请号
-     * @param onEligible 申请仍待处理且通过资格判断时执行的操作
-     * @param bucketNo 成功建单所扣桶号，售罄裁决传负一
-     * @param allowRecheck 本次发生状态或唯一键竞争时是否还可在新事务复查一次
-     * @return 提交后才能返回的尝试结果
+     * 执行一次单桶扣减或售罄裁决。同一原号唯一键冲突后必须结束败方事务，再查已提交结果。
+     * @param application 已验签的完整申请
+     * @param bucketNo 候选桶号，负一表示已经复核全场无票
+     * @return 已有结果、新裁决、重试或本桶未命中
      */
-    private Optional<OrderLockResult> execute(UUID requestId,
-            BiFunction<PurchaseReservation, TransactionStatus, Optional<OrderLockResult>> onEligible,
-            boolean allowRecheck, int bucketNo) {
+    private Optional<OrderLockResult> execute(Application application, int bucketNo) {
+        UUID requestId = application.hold().requestId();
         AtomicBoolean readyToCommit = new AtomicBoolean();
         var begin = experiment == null ? null : new long[1];
         try {
@@ -153,7 +153,7 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
                     begin[0] = System.nanoTime();
                     experiment.event("lock_tx_start", "requestId", requestId, "txn", begin[0]);
                 }
-                Optional<OrderLockResult> result = decide(requestId, onEligible, status);
+                Optional<OrderLockResult> result = decide(application, bucketNo, status);
                 readyToCommit.set(result.orElse(null) instanceof Terminal terminal && terminal.firstCompletion());
                 return result;
             });
@@ -177,13 +177,9 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
             }
             boolean uniqueConflict = failure instanceof DuplicateKeyException duplicate
                     && MySqlFailures.isDuplicateKey(duplicate, SOURCE_KEY);
-            if (uniqueConflict || failure instanceof StateChanged) {
-                LOGGER.atDebug().addKeyValue("purchase_request_id", requestId).setCause(failure)
-                        .log("锁票竞争已回滚，重新核实原号和原订单");
-                if (allowRecheck) {
-                    return execute(requestId, (ignored, tx) -> Optional.of(Retry.CONTENTION), false, bucketNo);
-                }
-                return Optional.of(Retry.CONTENTION);
+            if (uniqueConflict) {
+                return writes.execute(status -> Optional.of(records.readKnown(application,
+                        requests.findById(requestId).orElse(null)).orElse(Retry.CONTENTION)));
             }
             if (MySqlFailures.isContention(failure)) {
                 metrics.recordEvent(OperationalEvent.LOCK_LOCK_FAILURE);
@@ -204,49 +200,54 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
     }
 
     /**
-     * 先锁申请、查终态，再按独立 SQL 的主库时间、账号购票资格和后续操作依次裁决。
-     *
-     * @param requestId 要锁住并复核的申请号
-     * @param onEligible 资格有效时要执行的单桶尝试、售罄或竞争复查
-     * @param tx 持有当前申请行锁的事务
-     * @return 可确认结果或继续选桶所需的空结果
+     * 共享锁下核对版本和原售票时刻。已撤销基线的暂停场次允许同版签名申请继续履约。
+     * @param application 已验签的原申请
+     * @param bucketNo 本次候选桶，售罄复核时为负数
+     * @param tx 本次业务写事务
+     * @return 已确认结果、重试原因或尚需换桶
      */
-    private Optional<OrderLockResult> decide(UUID requestId,
-            BiFunction<PurchaseReservation, TransactionStatus, Optional<OrderLockResult>> onEligible,
-            TransactionStatus tx) {
-        PurchaseRequest purchase = requests.lockById(requestId).orElse(null);
-        Optional<OrderLockResult> known = records.readKnown(requestId, purchase);
-        if (known.isPresent()) {
-            return known;
+    private Optional<OrderLockResult> decide(Application application, int bucketNo, TransactionStatus tx) {
+        PurchaseReservation reservation = application.hold();
+        UUID requestId = reservation.requestId();
+        var entry = sessions.findForShare(reservation.sessionId()).orElse(null);
+        if (entry == null || entry.reservationVersion() != reservation.reservationVersion()
+                || entry.entryState() == SessionEntryState.REBUILDING
+                || !(application.server().equals(entry.redisServerId())
+                        || entry.redisServerId() == null
+                                && entry.entryState() == SessionEntryState.PAUSED_FOR_INSPECTION)
+                || application.arrived().isBefore(entry.saleWindow().start())
+                || !application.arrived().isBefore(entry.saleWindow().end())) {
+            // 换版与本次试扣交错时，旧原号只可查回，不得跨版本首次扣减。
+            return Optional.of(records.readKnown(application, requests.findById(requestId).orElse(null))
+                    .orElse(Retry.INVALID_REQUEST));
         }
-        PurchaseReservation reservation = purchase.reservation();
-        // 申请锁可能等到入场截止后。拿到锁后另起一条 SQL 取时，本次扣桶资格以这次复核为准。
         Optional<TicketOrder> owned = tickets.findForUser(reservation.sessionId(), reservation.userId());
         if (owned.isPresent()) {
             if (owned.orElseThrow().purchaseRequestId().equals(requestId)) {
-                LOGGER.atError().addKeyValue("purchase_request_id", requestId)
-                        .log("待处理申请已关联同号来源订单，主库事实需要核实");
-                return Optional.of(Retry.PRIMARY_UNAVAILABLE);
+                return Optional.of(records.readKnown(application, requests.findById(requestId).orElse(null))
+                        .orElse(Retry.CONTENTION));
             }
             return Optional.of(
-                    fail(reservation, PurchaseFailureReason.ALREADY_ORDERED, owned.orElseThrow().purchaseRequestId()));
+                    fail(application, PurchaseFailureReason.ALREADY_ORDERED, owned.orElseThrow().purchaseRequestId()));
         }
         if (!tickets.hasPaymentWindow(reservation.sessionId(), paymentWindow)) {
-            return Optional.of(fail(reservation, PurchaseFailureReason.PAYMENT_WINDOW_TOO_SHORT, null));
+            return Optional.of(fail(application, PurchaseFailureReason.PAYMENT_WINDOW_TOO_SHORT, null));
         }
-        return onEligible.apply(reservation, tx);
+        return bucketNo < 0 ? Optional.of(fail(application, PurchaseFailureReason.SOLD_OUT, null))
+                : tryDebit(application, bucketNo, tx);
     }
 
     /**
-     * 条件更新一个桶，扣到库存后创建购票订单并写申请成功。任何写入异常交给事务执行器回滚。
+     * 条件更新一个桶，扣到库存后创建唯一原号订单。任何写入异常交给事务执行器回滚。
      *
-     * @param reservation 持有申请锁且已通过资格检查的原预占
+     * @param application 通过资格检查的完整申请
      * @param bucketNo 当前尝试的目标桶号
-     * @param tx 已取得申请行锁的事务
+     * @param tx 已取得场次共享锁的事务
      * @return 本次成功候选，或目标桶余额不足时为空
      */
-    private Optional<OrderLockResult> tryDebit(PurchaseReservation reservation, int bucketNo, TransactionStatus tx) {
-        // 申请锁在保存点之前取得。败方撤销本次扣桶与建单后，仍独占原申请直至裁决提交。
+    private Optional<OrderLockResult> tryDebit(Application application, int bucketNo, TransactionStatus tx) {
+        var reservation = application.hold();
+        // 保存点用于限购败方撤销本次扣减，同号冲突则回滚整个事务。
         Object beforeDebit = tx.createSavepoint();
         long start = experiment == null ? 0 : System.nanoTime();
         int changed = buckets.decrementIfAvailable(reservation.sessionId(), bucketNo);
@@ -263,9 +264,9 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
         long orderId = identifiers.nextId(reservation);
         // 条件扣桶可能等到付款临界线之后。用新的主库语句裁决，未建单时回滚本次扣桶。
         try {
-            if (tickets.insertIfPayable(orderId, reservation, bucketNo, paymentWindow) != 1) {
+            if (tickets.insertIfPayable(orderId, reservation, application.arrived(), bucketNo, paymentWindow) != 1) {
                 tx.rollbackToSavepoint(beforeDebit);
-                return Optional.of(fail(reservation, PurchaseFailureReason.PAYMENT_WINDOW_TOO_SHORT, null));
+                return Optional.of(fail(application, PurchaseFailureReason.PAYMENT_WINDOW_TOO_SHORT, null));
             }
         } catch (DuplicateKeyException duplicate) {
             if (!MySqlFailures.isDuplicateKey(duplicate, LIMIT_KEY)) {
@@ -276,39 +277,24 @@ final class MySqlOrderLockTransaction implements OrderLockTransaction {
             UUID winner = tickets.winnerAtConflict(reservation.sessionId(), reservation.userId()).orElseThrow(
                     () -> new IllegalStateException("限购键冲突后无法确认胜方订单", duplicate));
             tx.rollbackToSavepoint(beforeDebit);
-            return Optional.of(fail(reservation, PurchaseFailureReason.ALREADY_ORDERED, winner));
-        }
-        if (requests.markSucceeded(reservation.requestId()) != 1) {
-            throw new StateChanged();
+            return Optional.of(fail(application, PurchaseFailureReason.ALREADY_ORDERED, winner));
         }
         return Optional.of(new Locked(reservation, orderId, true));
     }
 
     /**
-     * 在持申请锁的事务内把待处理行转为已确认的业务失败候选。
-     *
-     * @param reservation 本次锁票的原预占
-     * @param reason 主库按优先级复核得到的终结原因
-     * @param winner 已占同场资格的胜方原号，仅已购失败时填写
-     * @return 事务提交后可作为终态的记录
+     * 在本事务写入唯一的失败记录，不占同场购票资格且没有可返还的桶。
+     * @param application 原始申请
+     * @param reason 确定的业务失败原因
+     * @param winner 限购冲突的胜方原号，其他情况为空
+     * @return 提交确认后可返回的业务失败
      */
-    private Failed fail(PurchaseReservation reservation, PurchaseFailureReason reason, UUID winner) {
-        if (requests.markFailed(reservation.requestId(), reason, winner) != 1) {
-            throw new StateChanged();
+    private Failed fail(Application application, PurchaseFailureReason reason, UUID winner) {
+        var reservation = application.hold();
+        if (tickets.insertFailure(identifiers.nextId(reservation), reservation, application.arrived(), reason,
+                winner) != 1) {
+            throw new IllegalStateException("未写入原号失败结果");
         }
         return new Failed(reservation, reason, true);
-    }
-
-    /**
-     * 锁票终态的条件更新未命中。异常沿事务回调边界传播，确保本次写入全部回滚。
-     */
-    @SuppressWarnings("serial")
-    private static final class StateChanged extends RuntimeException {
-
-        /**
-         * 标记本次锁票终态未能从待处理状态转换。
-         */
-        private StateChanged() {
-        }
     }
 }

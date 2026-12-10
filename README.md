@@ -44,7 +44,7 @@ bethere.dev-auth.credentials[1].user-id=102
 
 各池均可设置 `minimum-idle`、`maximum-pool-size`。三路消费分别设置 `concurrency`。同制品切为 `bethere.background.mode=shared` 后，只启用原通配组 G 和普通池，验票继续独立。共享线程默认 18，普通池默认 32 / 40。共享扩容在外部配置另设 `bethere.background.concurrency=32` 和 `spring.datasource.hikari.maximum-pool-size=56`。实际池预算见启动日志 `BETHERE_RUNTIME_SETTINGS`，SDK 的各组线程及标签见 `lock_consumer_started`。
 
-G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一主题注册 G-lock-order、G-payment-notice 和 G-issue-ticket，分别订阅 LOCK_ORDER、PAYMENT_NOTICE 和 ISSUE_TICKET。切换或回退前记录旧组每队列位点、在途回调和三类待办，暂停新购票放量，等待在途完成并停止旧模式的全部实例。以新配置重启，核实各组订阅、队列分配及池预算，确认原号补投持续推进后恢复放量。各组续用自己的位点，新组从 Broker 保留区间起点读取。旧组重试及死信按旧组核对；空窗遗留的申请、通知和已付款订单由主库巡检分别按原号补投。
+G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一主题注册 G-lock-order、G-payment-notice 和 G-issue-ticket，分别订阅 LOCK_ORDER、PAYMENT_NOTICE 和 ISSUE_TICKET。切换或回退前记录旧组每队列位点、在途回调和三类待办，暂停新购票放量，等待在途完成并停止旧模式的全部实例。以新配置重启，核实各组订阅、队列分配及池预算，确认原号补投持续推进后恢复放量。各组续用自己的位点，新组从 Broker 保留区间起点读取。切换前必须排清旧组重试及死信，旧组的恢复记录随旧组单独核对。支付通知和待出票订单仍由主库巡检补投。
 
 ## 场次发布
 
@@ -60,21 +60,20 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 先在票务库创建 `audience_account` 并给开发凭据配置 `role=user` 和 `user-id`。平台使用 `bethere.redis.uri` 和 `bethere.mq.nameserver` 连接本部署。观众以 Bearer 凭据提交 `POST /api/sessions/{sessionId}/purchase-requests`，正文为 `{"requestId":"<首次发送前保存的 UUIDv4>"}`。收到 202 后按原号调用 `GET /api/purchase-requests/{requestId}`。锁票后可从 `order` 取得原单、来源桶、成交价和绝对付款截止。默认付款窗口为 10 分钟。入口按已受理待锁的积压调速，部署参数 `bethere.admission.mode=fixed` 可切换为固定速率。
 
-### 单 Broker 同步受理试验
+### 单 Broker 同步受理和订单裁决
 
-默认 `bethere.purchase.handoff=mysql`，申请在主库提交后答复。试验档先为单 Broker 设置 `flushDiskType=SYNC_FLUSH` 并重启，在平台环境提供至少 32 字节的高熵 `BT_PURCHASE_RECEIPT_SECRET`，同一部署重启沿用密钥。平台配置如下。
+购票使用单 Broker 和固定签名密钥。[Broker 配置](docker/rocketmq/broker.conf)启用 `SYNC_FLUSH`。修改已有部署后须重启 Broker。平台启动时核对一台主 Broker 的实际刷盘设置，日志中应有 `flushDiskType=SYNC_FLUSH` 和 `BETHERE_RUNTIME_SETTINGS`。启动脚本首次生成独立的 `$state/purchase-receipt.secret`，重启和灾备时保留同一密钥。也可通过 `BT_PURCHASE_RECEIPT_SECRET` 提供至少 32 字节的独立高熵值。运行期保持拓扑、密钥和刷盘设置稳定。
 
-```properties
-bethere.purchase.handoff=broker
-bethere.purchase.registration.mode=adaptive
-bethere.purchase.registration.workers=4
-```
+1. Redis 预占记录原号、账号、场次、版本和首次到达时间。LOCK_ORDER 用原号做消息体和 Key，`BT_APPLICATION` 绑定完整申请和 Redis 实例。仅购票消息等待 Broker 刷盘确认。确认后答复 202，保存响应头 `X-BeThere-Receipt`，GET 时在同名请求头带回。202 证明受理，锁票以查出的订单为准。发送超时当次仅核实 Redis，无确认返回 503 `OUTCOME_UNKNOWN`，保留原号。
+2. 锁票组验签后先用只读事务查终态和桶数，再按桶尝试写事务。成功在同一事务扣桶和建单。确定性业务失败写入同表的 `LOCK_FAILED`，查询返回失败原因，不占购票资格。技术错误回滚并交 MQ 重试。原号唯一索引防止重复扣库存，终态提交后才能 ACK。
+3. GET 只读。原占用尚未确认时，原号重提或 Redis 巡检可以补送同一签名申请。已确认超过 60 秒仍无结果只告警。AIMD 和固定限流硬保护查询全局未结清占用，包括尚未获得刷盘确认的占用和已裁决待结清的短暂间隔。
 
-检查启动日志的 `flushDiskType=SYNC_FLUSH` 和 `BETHERE_RUNTIME_SETTINGS`。仅完整购票申请等待刷盘。LOCK_ORDER 保留 UUID 消息体和 Key，`BT_APPLICATION` 绑定原号、账号、场次、版本、原到达时间和实例。消费端先合批登记，再按原号锁票，终态提交后确认。主库巡检继续补投已登记的纯原号。支付和出票消息已有主库待办，无需等本次刷盘。
+### 故障恢复与切换
 
-收到 202 后保存响应头 `X-BeThere-Receipt`，查询时在同名请求头带回。凭证与本人和原号绑定，仅证明受理。发送超时的当次请求只核实 Redis，无法确认时返回 503 `OUTCOME_UNKNOWN`，保留原号。GET 只读，核实 POST 和后台预占巡检可沿原号补送。等待付款仍以查出的原订单为准。
-
-本档用于固定拓扑的单实例实验。切换前停新购票，保持消费，逐队列核对位点、重试、死信、在途预占与主库待处理，排清后再切换配置、制品和密钥。运行期间不更换节点或刷盘配置。基线丢失时旧版暂停。重建原号位图若发现未绑定的暂停版本，将暂停全局新预占并仅保留有预算的查回。排清重试和死信，逐号核对完整消息、主库和库存，恢复可信绑定后使 `bethere:purchase-filter:ready` 失效并核实重建，再恢复放号。主库登记前无法抵御唯一磁盘永久损坏和消息到期清理。试验入口和原件说明见[远程测试](scripts/remote-test/README.md)。
+- 实际锁票组的 `%DLQ%<组名>` 是自动恢复来源。默认每 10 秒检查，冷却 60 秒，每轮最多 128 项，单实例每秒最多发送 16 次，每原号最多自动恢复 2 轮。对应 `bethere.purchase.dead-letter.` 下的 `scan-delay`、`cooldown`、`batch-size`、`rate-per-second`、`max-rounds`。超龄阈值为 `bethere.purchase.delivery.pending-alert-age`。
+- 仅实际死信进入 `lock_dead_letter`。队列位点去重，按原号和恢复轮次唯一领取。重投沿用原申请，同号再次实际死信才能领取下一轮。检查 `MANUAL`、`UNKNOWN`、遗留的 `CLAIMED`、未决的 `SENT` 和位点缺口。先查原订单，再核对签名、重试和 Broker 证据。必要时人工按原号恢复，禁止重置轮数或重新预占。单盘永久丢失、消息过期或恢复时证据不足均需人工处理。
+- Redis 短时不可读保留现场。实例变化、持有人与到期目录不符等失信情形封住旧版并限制全局新预占。同版已签名消息仍可完成。人工先停止新投递，核查旧版所有在途、队列位点、重试、死信、恢复记录、原号裁决和库存。证据不足保持暂停。经核账确认后，在停写窗口按场次和原版本条件将无绑定且已完成停占的暂停行推进至 `REBUILDING`，版本加一，清除准备额度。让 `bethere:purchase-filter:ready` 失效并核实重建及场次开放。禁止将新实例直接绑回失信的旧版本。
+- 从旧制品升级前停新申请，排空预占、主库待处理、Broker 在途、重试和死信，停止旧实例并备份数据库。V5 检查旧表对应关系并把历史结果迁入订单表，核对后移除申请表，V6 建立死信记录。MySQL DDL 不能整批回滚。迁移中断先核对实际结构和备份，禁止盲目重跑。旧版无法直接回退到新库。移除旧的 `bethere.purchase.handoff`、`bethere.purchase.registration.*` 和 `bethere.recovery.lock-order.*` 配置。运行回执中的 `handoff=broker` 和 `outcome-store=ticket_order` 仅供核验。
 
 ## 付款与独立渠道
 

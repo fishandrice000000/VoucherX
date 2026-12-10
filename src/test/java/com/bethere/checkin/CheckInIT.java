@@ -517,7 +517,7 @@ final class CheckInIT {
         try (var blocker = observer.getConnection();
                 var lock = blocker.createStatement();
                 var caller = Executors.newVirtualThreadPerTaskExecutor()) {
-            lock.execute("LOCK TABLES purchase_request WRITE");
+            lock.execute("LOCK TABLES ticket_order WRITE");
             try {
                 long start = System.nanoTime();
                 var query = caller.submit(() -> send("GET", "/api/purchase-requests/" + id, "customer", ""));
@@ -673,21 +673,33 @@ final class CheckInIT {
                 id, organizerId, "publish-" + id, START.minusSeconds(3600).getEpochSecond(), END.getEpochSecond(),
                 START.getEpochSecond(), END.getEpochSecond());
         jdbc.update("INSERT INTO inventory_bucket (session_id, bucket_no, remaining_quantity) VALUES (?, 0, 0)", id);
-        jdbc.update(
-                """
-                        INSERT INTO purchase_request
-                            (request_id, session_id, account_id, reservation_version, arrived_at, accepted_at, status, completed_at)
-                        VALUES (UUID_TO_BIN(?), ?, 103, 1, ?, ?, 'SUCCEEDED', ?)
-                        """,
-                request, id, START.minusSeconds(121).getEpochSecond(), START.minusSeconds(120).getEpochSecond(),
-                START.minusSeconds(115).getEpochSecond());
-        jdbc.update(
-                """
-                        INSERT INTO ticket_order (id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents,
-                            locked_at, payment_window_seconds, payment_deadline, status, ticket_id)
-                        VALUES (?, UUID_TO_BIN(?), 103, ?, 0, 500, ?, 600, ?, 'ISSUED', ?)
-                        """,
-                id, request, id, START.minusSeconds(115).getEpochSecond(), START.plusSeconds(485).getEpochSecond(), id);
+        if (id == HISTORICAL_TICKET) {
+            jdbc.update(
+                    """
+                            INSERT INTO purchase_request
+                                (request_id, session_id, account_id, reservation_version, arrived_at, accepted_at, status, completed_at)
+                            VALUES (UUID_TO_BIN(?), ?, 103, 1, ?, ?, 'SUCCEEDED', ?)
+                            """,
+                    request, id, START.minusSeconds(121).getEpochSecond(), START.minusSeconds(120).getEpochSecond(),
+                    START.minusSeconds(115).getEpochSecond());
+            jdbc.update(
+                    """
+                            INSERT INTO ticket_order (id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents,
+                                locked_at, payment_window_seconds, payment_deadline, status, ticket_id)
+                            VALUES (?, UUID_TO_BIN(?), 103, ?, 0, 500, ?, 600, ?, 'ISSUED', ?)
+                            """,
+                    id, request, id, START.minusSeconds(115).getEpochSecond(), START.plusSeconds(485).getEpochSecond(),
+                    id);
+        } else {
+            jdbc.update(
+                    """
+                            INSERT INTO ticket_order (reservation_version,arrived_at,lock_decided_at,id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents,
+                                locked_at, payment_window_seconds, payment_deadline, status, ticket_id)
+                            VALUES (1,?,?,?, UUID_TO_BIN(?), 103, ?, 0, 500, ?, 600, ?, 'ISSUED', ?)
+                            """,
+                    START.minusSeconds(121).getEpochSecond(), START.minusSeconds(115).getEpochSecond(), id, request, id,
+                    START.minusSeconds(115).getEpochSecond(), START.plusSeconds(485).getEpochSecond(), id);
+        }
         String payment = UUID.randomUUID().toString();
         jdbc.update("""
                 INSERT INTO ticket_payment(payment_id,order_id,amount_cents,deadline,possibly_sent,current_attempt,

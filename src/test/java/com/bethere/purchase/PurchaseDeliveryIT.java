@@ -49,7 +49,6 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
-import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
@@ -62,7 +61,6 @@ import com.bethere.session.SessionEntryRecoveryJob;
 import com.bethere.session.SessionEntryService;
 import com.bethere.session.SessionVersion;
 import com.bethere.session.TicketSessionMapper;
-import com.bethere.session.TimeWindow;
 import com.bethere.admission.PurchaseRateControlJob;
 import com.bethere.common.ResultUnavailableException;
 import com.bethere.order.lock.OrderLockConsumer;
@@ -101,9 +99,8 @@ import tools.jackson.databind.ObjectMapper;
                 "bethere.dev-auth.credentials[2].token=other-fixture",
                 "bethere.dev-auth.credentials[2].role=USER",
                 "bethere.dev-auth.credentials[2].user-id=902",
-                "bethere.recovery.lock-order.first-check-delay=2s",
-                "bethere.recovery.lock-order.scan-delay=200ms",
-                "bethere.recovery.lock-order.retry-interval=2s",
+                "bethere.purchase.dead-letter.cooldown=1s",
+                "bethere.purchase.dead-letter.scan-delay=1h",
                 "bethere.mq.send-timeout=3s",
                 "bethere.purchase.delivery.max-redeliveries=1",
                 "bethere.purchase.entry-scan-delay=1h",
@@ -142,9 +139,7 @@ final class PurchaseDeliveryIT {
             .withEnv("NAMESRV_ADDR", "namesrv:9876").withEnv("HEAP_OPTS", "-Xms256m -Xmx256m -Xmn64m")
             .withCopyToContainer(org.testcontainers.images.builder.Transferable.of(
                     "namesrvAddr=namesrv:9876\nflushDiskType="
-                            + ("broker".equals(System.getProperty("bethere.purchase.handoff"))
-                                    ? "SYNC_FLUSH"
-                                    : "ASYNC_FLUSH")
+                            + "SYNC_FLUSH"
                             + "\n"),
                     "/tmp/bt-broker.conf")
             .withCommand("sh", "mqbroker", "-c", "/tmp/bt-broker.conf").waitingFor(Wait.forListeningPort());
@@ -168,7 +163,7 @@ final class PurchaseDeliveryIT {
     @MockitoSpyBean
     private RedisReservationStore reservations;
     /** 与入口共用的全局原号过滤器和路由。 */
-    @Autowired
+    @MockitoSpyBean
     private PurchaseEntryIndex index;
     /** 劫持指定版的暂停动作来验证 ACK 后的持久接续。 */
     @Autowired
@@ -197,14 +192,14 @@ final class PurchaseDeliveryIT {
     /** 核对两次主库点查均未命中。 */
     @Autowired
     private PurchaseQueryService queries;
-    /** 在原号重试和巡检入队前设置并发屏障，实际受理仍交给主库。 */
+    /** 读取真实死信，手动触发独立的冷却扫描。 */
+    @Autowired
+    private com.bethere.order.lock.LockDeadLetters deadLetters;
+    /** 生成带原始资格的签名消息。 */
+    @Autowired
+    private PurchaseHandoff signer;
+    /** 在锁票前设置屏障，确认主库尚无结果时的查询。 */
     @MockitoSpyBean
-    private PurchaseRegistrationService registration;
-    /** 决定并发屏障设在逐笔 INSERT 前还是合批队列前。 */
-    @Autowired
-    private RegistrationSettings registrationSettings;
-    /** 核验终态及准备纯主库的售罄差异。 */
-    @Autowired
     private OrderLockService locks;
     /** 从真实 Broker 交付观察消费者交回的确认。 */
     @MockitoSpyBean
@@ -249,12 +244,23 @@ final class PurchaseDeliveryIT {
     }
 
     /**
+     * 每个故障用例独享自己的试验场次。只在本类专用的临时容器撤下旧场次和 Redis 测试键，
+     * 防止故意制造的全局失信限制下一用例。主库保留既有订单和死信位点。
+     * @throws Exception 临时 Redis 不可用
+     */
+    @org.junit.jupiter.api.AfterEach
+    void retireTestSessions() throws Exception {
+        jdbc.update(
+                "UPDATE ticket_session SET entry_state='REBUILDING',redis_server_id=NULL,redis_prepare_quota=NULL,pause_requested=FALSE,pause_target_server=NULL WHERE entry_state<>'REBUILDING' OR redis_server_id IS NOT NULL");
+        redis("FLUSHDB");
+    }
+
+    /**
      * 卡住真实 Broker 回调直到 HTTP 202 返回，检验无主库行时的本人查询与带凭证恢复。
      * @throws Exception 真实依赖启动、执行或等待失败
      */
     @Test
-    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bethere.purchase.handoff", matches = "broker")
-    void confirmsBrokerBeforeRegistrationAndFencesLateCacheFill() throws Exception {
+    void confirmsBrokerBeforeDecisionAndFencesLateCacheFill() throws Exception {
         long session = publish(1);
         UUID id = UUID.randomUUID();
         String server = versions.serverId();
@@ -272,7 +278,7 @@ final class PurchaseDeliveryIT {
                 throw new IllegalStateException("测试未放开原号登记");
             }
             return call.callRealMethod();
-        }).when(registration).accept(any(), eq(hold), eq(server));
+        }).when(locks).lockTicket(argThat(a -> a != null && hold.equals(a.hold())));
         String path = "/api/purchase-requests/" + id;
         try {
             var post = submit(session, id, "user-fixture", false);
@@ -286,12 +292,17 @@ final class PurchaseDeliveryIT {
             assertThat(request("GET", path, "user-fixture", "").body().path("status").asString()).isEqualTo("PENDING");
             redis("DEL", cache);
             assertThat(request("GET", path, "user-fixture", "").status()).isEqualTo(200);
+            assertThat(redis("GET", cache)).isEqualTo("P:901:" + session);
+            redis("DEL", cache);
             redis("HDEL", mark, id.toString());
             assertThat(request("GET", path, "user-fixture", "", post.receipt()).status()).isEqualTo(200);
             assertThat(request("GET", path, "other-fixture", "", post.receipt()).status()).isEqualTo(404);
+            redis("DEL", cache);
             assertThat(request("GET", path, "user-fixture", "", post.receipt() + "x").status()).isEqualTo(503);
             index.confirmBroker(hold, server);
             assertThat(entered.await(35, TimeUnit.SECONDS)).isTrue();
+            inspection.inspectDue(Instant.now().plusSeconds(120), 32);
+            verify(producer, org.mockito.Mockito.times(1)).sendApplication(eq(new OrderLockMessage(id)), anyString());
             assertThat(queries.findForUser(901, id)).isEmpty();
         } finally {
             release.countDown();
@@ -302,12 +313,13 @@ final class PurchaseDeliveryIT {
         assertThat(redis("EXISTS", cache)).isEqualTo("0");
         assertThat(submit(session, id, "user-fixture", false).body().path("order").path("id").longValue())
                 .isEqualTo(order);
-        verify(producer, org.mockito.Mockito.never()).enqueueFirst(new OrderLockMessage(id));
+
         var encoded = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(producer).sendApplication(eq(new OrderLockMessage(id)), encoded.capture());
         assertThat(producer.sendApplication(new OrderLockMessage(id), encoded.getValue()))
                 .isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
-        verify(registration, org.mockito.Mockito.timeout(15000).atLeast(2)).accept(any(), eq(hold), eq(server));
+        verify(locks, org.mockito.Mockito.timeout(15000).atLeast(2))
+                .lockTicket(argThat(a -> a != null && hold.equals(a.hold())));
         assertThat(awaitOrder(id)).isEqualTo(order);
     }
 
@@ -316,8 +328,7 @@ final class PurchaseDeliveryIT {
      * @throws Exception 真实依赖执行失败或未观察到订单
      */
     @Test
-    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bethere.purchase.handoff", matches = "broker")
-    void registersSignedApplicationAfterContinuityLoss() throws Exception {
+    void decidesSignedApplicationAfterContinuityLoss() throws Exception {
         long session = publish(1);
         var version = new SessionVersion(session, 1);
         UUID id = UUID.randomUUID();
@@ -329,7 +340,7 @@ final class PurchaseDeliveryIT {
                 throw new IllegalStateException("测试未放开撤销基线后的登记");
             }
             return call.callRealMethod();
-        }).when(registration).accept(any(), eq(hold), eq(server));
+        }).when(locks).lockTicket(argThat(a -> a != null && hold.equals(a.hold())));
         index.lookup(session, id);
         await().atMost(Duration.ofSeconds(10)).until(() -> admission.latestSnapshot()
                 .filter(sample -> !sample.paused() && Instant.now().isBefore(sample.validUntil())).isPresent());
@@ -364,7 +375,6 @@ final class PurchaseDeliveryIT {
      * @throws Exception 无法观察原号恢复或实际订单
      */
     @Test
-    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bethere.purchase.handoff", matches = "broker")
     void restoresUnconfirmedApplicationThroughRedisInspection() throws Exception {
         long session = publish(1);
         UUID id = UUID.randomUUID();
@@ -384,57 +394,11 @@ final class PurchaseDeliveryIT {
     }
 
     /**
-     * 同一原号先只有 Redis 预占，主库受理后才可回填。命中不续期，结清删除快照并使并发旧回填失效。
-     * @throws Exception 无法取得真实组件回执或原号查询结果
-     */
-    @Test
-    void cachesOnlyCommittedPendingForItsOwnerAndFencesLateFills() throws Exception {
-        long session = publish(1);
-        UUID id = UUID.randomUUID();
-        String path = "/api/purchase-requests/" + id;
-        String key = "bethere:pending:" + versions.serverId() + ":" + id;
-        var cmd = command(session, 901, id);
-        var held = (PurchaseReservationResult.Held) reserve(cmd);
-        assertThat(request("GET", path, "user-fixture", "").status()).isEqualTo(404);
-        // 模拟受理前查无产生的短期读者凭据已被淘汰。
-        redis("DEL", key);
-        assertThat(registration.accept(cmd, held.reservation(), versions.serverId()))
-                .isInstanceOf(PurchaseRegistrationService.Registered.class);
-        jdbc.update("UPDATE purchase_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
-                id.toString().replace("-", ""));
-        var first = request("GET", path, "user-fixture", "");
-        assertThat(first.body().path("progress").asString()).isEqualTo("PENDING");
-        assertThat(redis("GET", key)).isEqualTo("P:901:" + session);
-        String expiry = redis("PEXPIRETIME", key);
-        var hits = meters.get("bethere.purchase.get.pending.hits").counter();
-        double before = hits.count();
-        var cached = request("GET", path, "user-fixture", "");
-        assertThat(cached.body()).isEqualTo(first.body());
-        assertThat(cached.cacheControl()).isEqualTo("no-store");
-        assertThat(hits.count()).isEqualTo(before + 1);
-        assertThat(redis("PEXPIRETIME", key)).isEqualTo(expiry);
-        assertThat(request("GET", path, "other-fixture", "").status()).isEqualTo(404);
-        // 让旧快照自然过期，然后在慢读者取得回填权后提交锁票。
-        redis("PEXPIRE", key, "1");
-        await().atMost(Duration.ofSeconds(2)).until(() -> redis("EXISTS", key).equals("0"));
-        var reader = index.lookupPending(901, id);
-        assertThat(reader.token()).isNotNull();
-        var old = queries.findForUser(901, id).orElseThrow();
-        assertThat(old.status()).isEqualTo(PurchaseStatus.PENDING);
-        assertThat(consumer.consume(new OrderLockMessage(id))).isEqualTo(Acknowledgement.ACKNOWLEDGE);
-        assertThat(redis("EXISTS", key)).isEqualTo("0");
-        index.cachePending(901, id, old.sessionId(), reader.token());
-        assertThat(redis("EXISTS", key)).isEqualTo("0");
-        assertThat(request("GET", path, "user-fixture", "").body().path("progress").asString())
-                .isEqualTo("AWAITING_PAYMENT");
-    }
-
-    /**
      * 端到端验证首投、漏投补发、同号重放、身份、原预占结清及待支付原单查回。
      * @throws Exception 无法完成联合组件调用
      */
     @Test
-    void completesHttpPurchasesThroughBrokerAndRecoversSkippedFirstSend() throws Exception {
+    void completesHttpPurchasesThroughBrokerForBothBuyers() throws Exception {
         long session = publish(2);
         UUID immediate = UUID.randomUUID();
         Reply pending = submit(session, immediate, "user-fixture", false);
@@ -453,7 +417,7 @@ final class PurchaseDeliveryIT {
         assertThat(wrongRole.status()).isEqualTo(403);
 
         UUID skipped = UUID.randomUUID();
-        doReturn(false).when(producer).enqueueFirst(argThat(message -> message.purchaseRequestId().equals(skipped)));
+
         assertThat(submit(session, skipped, "other-fixture", false).status()).isEqualTo(202);
         assertThat(awaitOrder(skipped)).isNotEqualTo(firstOrder);
         assertThat(
@@ -563,13 +527,13 @@ final class PurchaseDeliveryIT {
 
         var entered = new CountDownLatch(1);
         var resumed = new CountDownLatch(1);
-        sqlProbe.on(PurchaseRequestMapper.class, "readTotals", call -> {
+        doAnswer(call -> {
             entered.countDown();
             if (!resumed.await(10, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("测试未解除采样同步点");
             }
-            return call.proceed();
-        });
+            return call.callRealMethod();
+        }).when(index).holdCount();
         UUID newRequest = UUID.randomUUID();
         try {
             assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
@@ -606,7 +570,7 @@ final class PurchaseDeliveryIT {
             Acknowledgement result = (Acknowledgement) call.callRealMethod();
             assertThat(result).isEqualTo(Acknowledgement.ACKNOWLEDGE);
             return deliveries.incrementAndGet() == 1 ? Acknowledgement.RETRY : result;
-        }).when(consumer).consume(argThat(message -> message != null && message.purchaseRequestId().equals(request)));
+        }).when(consumer).consume(argThat(message -> message != null && message.hold().requestId().equals(request)));
 
         assertThat(submit(session, request, "user-fixture", false).status()).isEqualTo(202);
         long originalOrder = awaitOrder(request);
@@ -619,76 +583,44 @@ final class PurchaseDeliveryIT {
     }
 
     /**
-     * Broker 暂停期间实际发送没有确认，解除故障后保留原号补发。
-     * @throws Exception 真实 Broker 或测试申请无法到达同步点
-     */
-    @Test
-    void recoversTheOriginalRequestAfterTheBrokerDoesNotConfirmSend() throws Exception {
-        long session = publish(3);
-        UUID warmup = UUID.randomUUID();
-        assertThat(submit(session, warmup, "other-fixture", false).status()).isEqualTo(202);
-        assertThat(awaitOrder(warmup)).isPositive();
-
-        UUID request = UUID.randomUUID();
-        doReturn(false).when(producer).enqueueFirst(argThat(message -> message != null
-                && message.purchaseRequestId().equals(request)));
-        assertThat(submit(session, request, "user-fixture", false).status()).isEqualTo(202);
-        String requestHex = request.toString().replace("-", "");
-        assertThat(jdbc.update("UPDATE purchase_request SET next_retry_at = UNIX_TIMESTAMP() + 3600 "
-                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex)).isEqualTo(1);
-
-        var docker = DockerClientFactory.instance().client();
-        try (var permit = producer.tryAcquireSend(new OrderLockMessage(request)).orElseThrow()) {
-            docker.pauseContainerCmd(BROKER.getContainerId()).exec();
-            try {
-                assertThat(permit.send()).isEqualTo(OrderLockProducer.SendResult.CONFIRMATION_UNKNOWN);
-            } finally {
-                docker.unpauseContainerCmd(BROKER.getContainerId()).exec();
-            }
-        }
-        jdbc.update("UPDATE purchase_request SET next_retry_at = UNIX_TIMESTAMP() - 1 "
-                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex);
-        long locked = awaitOrder(request);
-        assertThat(locked).isPositive();
-        assertThat(queries.findForUser(901, request).orElseThrow().order().id()).isEqualTo(locked);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE session_id = ?", Long.class, session))
-                .isEqualTo(2);
-    }
-
-    /**
      * 观察真实 Broker 死信偏移增加，再由主库补发同一个原号并结清告警。
      * @throws Exception Broker、数据库或 HTTP 在预算内没有确认
      */
     @Test
-    void confirmsBrokerDeadLetterThenRecoversFromThePendingRequest() throws Exception {
+    void recoversOnlyAfterActualBrokerDeadLetter() throws Exception {
         long session = publish(2);
         UUID request = UUID.randomUUID();
         long originalOffset = deadLetterEndOffset();
         double exhausted = observationCount("message_redelivery_exhausted");
         double recovered = observationCount("message_exhaustion_recovered");
         var withhold = new AtomicBoolean(true);
-        doReturn(false).when(producer).enqueueFirst(argThat(message -> message != null
-                && message.purchaseRequestId().equals(request)));
         doAnswer(call -> withhold.get() ? Acknowledgement.RETRY : call.callRealMethod())
                 .when(consumer)
-                .consume(argThat(message -> message != null && message.purchaseRequestId().equals(request)));
+                .consume(argThat(message -> message != null && message.hold().requestId().equals(request)));
 
         assertThat(submit(session, request, "user-fixture", false).status()).isEqualTo(202);
-        String requestHex = request.toString().replace("-", "");
-        assertThat(jdbc.update("UPDATE purchase_request SET next_retry_at = UNIX_TIMESTAMP() + 3600 "
-                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex)).isEqualTo(1);
-        try (var permit = producer.tryAcquireSend(new OrderLockMessage(request)).orElseThrow()) {
-            assertThat(permit.send()).isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
-        }
-        await().atMost(Duration.ofSeconds(24))
-                .until(() -> observationCount("message_redelivery_exhausted") > exhausted);
+        await().atMost(Duration.ofSeconds(55)).untilAsserted(() -> {
+            verify(consumer, org.mockito.Mockito.atLeast(2))
+                    .consume(argThat(a -> a != null && a.hold().requestId().equals(request)));
+            assertThat(observationCount("message_redelivery_exhausted")).isGreaterThan(exhausted);
+        });
         await().pollInterval(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(25))
                 .until(() -> deadLetterEndOffset() > originalOffset);
-        assertThat(queries.findForUser(901, request).orElseThrow().status()).isEqualTo(PurchaseStatus.PENDING);
-
+        assertThat(queries.findForUser(901, request)).isEmpty();
+        await().pollInterval(Duration.ofMillis(300)).atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
+            deadLetters.scan();
+            assertThat(jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM lock_dead_letter WHERE request_id=UUID_TO_BIN(?) AND state='WAITING'",
+                    Long.class, request.toString())).isOne();
+        });
         withhold.set(false);
-        assertThat(jdbc.update("UPDATE purchase_request SET next_retry_at = UNIX_TIMESTAMP() - 1 "
-                + "WHERE request_id = UNHEX(?) AND status = 'PENDING'", requestHex)).isEqualTo(1);
+        await().pollInterval(Duration.ofMillis(500)).atMost(Duration.ofSeconds(45)).untilAsserted(() -> {
+            deadLetters.scan();
+            assertThat(queries.findForUser(901, request)).isPresent();
+        });
+        deadLetters.scan();
+        assertThat(jdbc.queryForObject("SELECT state FROM lock_dead_letter WHERE request_id=UUID_TO_BIN(?)",
+                String.class, request.toString())).isEqualTo("RESOLVED");
         assertThat(awaitOrder(request)).isPositive();
         await().atMost(Duration.ofSeconds(8)).until(() -> observationCount("message_exhaustion_recovered") > recovered);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE session_id = ?", Long.class, session))
@@ -746,31 +678,20 @@ final class PurchaseDeliveryIT {
     }
 
     /**
-     * 已经通过旧主库点查的迟到请求不会覆盖原号，其错误归属下的预占留待核查。
-     * @throws Exception 无法协调真实预占、锁票和主库复查
+     * 相同原号的第二份签名即使属于另一人，也不能覆盖已有裁决。
+     * @throws Exception 测试依赖不可用
      */
     @Test
-    void leavesLateConflictingHoldForInspectionAfterOriginalSettles() throws Exception {
-        long original = publish(1);
-        long late = publish(1);
+    void refusesConflictingDeliveryAfterSettlement() throws Exception {
+        long session = publish(2);
         UUID id = UUID.randomUUID();
-        assertThat(queries.findForSubmission(902, late, id)).isEmpty();
-
-        assertThat(submit(original, id, "user-fixture", false).status()).isEqualTo(202);
-        long ticket = awaitOrder(id);
-        await().atMost(Duration.ofSeconds(8)).untilAsserted(
-                () -> assertThat(redis("HLEN", "bethere:session:" + original + ":1:holders")).isEqualTo("0"));
-        SubmitPurchaseCommand stale = command(late, 902, id);
-        var held = (PurchaseReservationResult.Held) reserve(stale);
-        assertThat(registration.accept(stale, held.reservation(), versions.serverId()))
-                .isEqualTo(PurchaseRegistrationService.Problem.REQUEST_CONFLICT);
-
-        assertThat(consumer.consume(new OrderLockMessage(id)))
-                .isEqualTo(OrderLockConsumer.Acknowledgement.ACKNOWLEDGE);
-        assertThat(queries.findForUser(901, id).orElseThrow().order().id()).isEqualTo(ticket);
+        assertThat(submit(session, id, "user-fixture", false).status()).isEqualTo(202);
+        long order = awaitOrder(id);
+        var wrong = new PurchaseHandoff.Application(new PurchaseReservation(session, 1, 902, id), Instant.now(),
+                versions.serverId());
+        assertThat(consumer.consume(wrong)).isEqualTo(Acknowledgement.RETRY);
+        assertThat(awaitOrder(id)).isEqualTo(order);
         assertThat(queries.findForUser(902, id)).isEmpty();
-        assertThat(redis("HGET", "bethere:session:" + late + ":1:holders", "902")).isEqualTo(id.toString());
-        assertThat(redis("HGET", "bethere:session:" + late + ":1", "quota")).isEqualTo("0");
     }
 
     /**
@@ -853,20 +774,15 @@ final class PurchaseDeliveryIT {
         var version = new SessionVersion(session, 1);
         UUID id = UUID.randomUUID();
         var held = (PurchaseReservationResult.Held) reserve(command(session, 901, id));
-        assertThat(registration.accept(command(session, 901, id), held.reservation(), versions.serverId()))
-                .isInstanceOf(PurchaseRegistrationService.Registered.class);
+        String server = versions.serverId();
+        index.confirmBroker(held.reservation(), server);
         String path = "/api/purchase-requests/" + id;
-        jdbc.update("UPDATE purchase_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
-                id.toString().replace("-", ""));
         String cacheKey = "bethere:pending:" + versions.serverId() + ":" + id;
         assertThat(request("GET", path, "user-fixture", "").body().path("progress").asString()).isEqualTo("PENDING");
         assertThat(redis("GET", cacheKey)).isEqualTo("P:901:" + session);
         UUID other = UUID.randomUUID();
-        assertThat(registration.accept(command(session, 902, other), new PurchaseReservation(session, 1, 902, other),
-                versions.serverId()))
-                .isInstanceOf(PurchaseRegistrationService.Registered.class);
-        assertThat(locks.lockTicket(other)).isInstanceOf(com.bethere.order.lock.OrderLockResult.Locked.class);
-
+        assertThat(locks.lockTicket(new PurchaseHandoff.Application(new PurchaseReservation(session, 1, 902, other),
+                Instant.now(), server))).isInstanceOf(com.bethere.order.lock.OrderLockResult.Locked.class);
         doThrow(new ResultUnavailableException(new IllegalStateException("截断 Redis 暂停")))
                 .when(versions).stopNewReservations(eq(version), anyString());
         var acknowledgement = new CompletableFuture<OrderLockConsumer.Acknowledgement>();
@@ -874,10 +790,10 @@ final class PurchaseDeliveryIT {
             var result = (OrderLockConsumer.Acknowledgement) invocation.callRealMethod();
             acknowledgement.complete(result);
             return result;
-        }).when(consumer).consume(new OrderLockMessage(id));
-        try (var permit = producer.tryAcquireSend(new OrderLockMessage(id)).orElseThrow()) {
-            assertThat(permit.send()).isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
-        }
+        }).when(consumer).consume(argThat(a -> a != null && a.hold().equals(held.reservation())));
+        assertThat(producer.sendApplication(new OrderLockMessage(id),
+                signer.encode(held.reservation(), Instant.now(), server)))
+                .isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
         assertThat(acknowledgement.get(30, TimeUnit.SECONDS))
                 .isEqualTo(OrderLockConsumer.Acknowledgement.ACKNOWLEDGE);
         assertThat(queries.findForUser(901, id).orElseThrow().failureReason())
@@ -939,7 +855,7 @@ final class PurchaseDeliveryIT {
     }
 
     /**
-     * Lua 返回原占用后立即作废基线，持场次共享锁的登记也必须保留原号待核实。
+     * Lua 核实后基线丢失，已签名消息可在同版暂停后完成。
      * @throws Exception 无法等待组件或读取独立事实
      */
     @Test
@@ -954,9 +870,11 @@ final class PurchaseDeliveryIT {
         }).when(reservations).reserveOrReuse(argThat(cmd -> cmd.requestId().equals(id)),
                 any(SessionVersion.class), anyString(), org.mockito.ArgumentMatchers.anyBoolean());
 
-        assertUnknown(submit(session, id, "user-fixture", false));
-        assertThat(queries.findForUser(901, id)).isEmpty();
-        assertThat(redis("HGET", "bethere:session:" + session + ":1:holders", "901")).isEqualTo(id.toString());
+        assertThat(submit(session, id, "user-fixture", false).status()).isEqualTo(202);
+        var version = new SessionVersion(session, 1);
+        recovery.recover(version);
+        assertThat(entryState(session)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(awaitOrder(id)).isPositive();
     }
 
     /**
@@ -1033,8 +951,8 @@ final class PurchaseDeliveryIT {
         String closed = history.getLast();
         jdbc.batchUpdate(
                 """
-                        INSERT INTO purchase_request (request_id, session_id, account_id, reservation_version, status, completed_at)
-                        VALUES (UUID_TO_BIN(?), ?, 901, 1, 'CLOSED', UNIX_TIMESTAMP())
+                        INSERT INTO ticket_order (id,purchase_request_id,session_id,account_id,reservation_version,status,lock_decided_at)
+                        VALUES (-CAST(UUID_SHORT() AS SIGNED),UUID_TO_BIN(?),?,901,1,'REQUEST_CLOSED',UNIX_TIMESTAMP())
                         """,
                 history.stream().map(id -> new Object[] { id, session }).toList());
         assertThat(reserve(command(session, 902, held))).isInstanceOf(PurchaseReservationResult.Held.class);
@@ -1077,19 +995,21 @@ final class PurchaseDeliveryIT {
             assertThat(System.nanoTime() - started).isGreaterThanOrEqualTo(TimeUnit.SECONDS.toNanos(3));
             assertThat(reads).hasValue(0);
             redis("PEXPIRE", owner, "1");
-            assertThat(index.lookup(session, settled).maybe()).isTrue();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> index.lookup(session, settled))
+                    .isInstanceOf(ResultUnavailableException.class);
             assertThat(largestPage).hasValue(32);
             assertThat(largestBindingPage).hasValue(1);
             assertThat(bindingPages.get()).isGreaterThanOrEqualTo(2);
         } finally {
             sqlProbe.clear();
         }
-        assertThat(index.lookup(session, held).maybe()).isTrue();
+        assertThat(redis("GET", "bethere:purchase-filter:ready")).isEqualTo("recovering:" + versions.serverId());
+        assertThat(submit(session, UUID.randomUUID(), "user-fixture", false).status()).isEqualTo(503);
         assertThat(
                 request("GET", "/api/purchase-requests/" + closed, "user-fixture", "").body().path("status").asString())
                 .isEqualTo("CLOSED");
         assertThat(awaitOrder(settled)).isEqualTo(ticket);
-        assertThat(submit(session, held, "other-fixture", true).status()).isIn(200, 202);
+        assertThat(submit(session, held, "other-fixture", true).status()).isEqualTo(503);
     }
 
     /**
@@ -1126,6 +1046,7 @@ final class PurchaseDeliveryIT {
         var done = sessionRows.findPurchaseEntry(session).orElseThrow();
         assertThat(done.pauseRequested()).isFalse();
         assertThat(done.pauseTargetServer()).isNull();
+        assertThat(awaitOrder(held)).isPositive();
         assertThat(entryState(session)).isEqualTo("PAUSED_FOR_INSPECTION");
     }
 
@@ -1228,9 +1149,11 @@ final class PurchaseDeliveryIT {
         assertThat(redis("HGET", "bethere:active-purchases:" + versions.serverId(), id.toString()))
                 .isEqualTo(session + ":1:901");
         long due = Long.parseLong(redis("ZSCORE", meta + ":due", "901:" + id));
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM purchase_request WHERE request_id=UNHEX(?)",
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE purchase_request_id=UNHEX(?)",
                 Long.class, id.toString().replace("-", ""))).isZero();
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE session_id=?", Long.class, session))
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ticket_order WHERE source_bucket_no IS NOT NULL AND session_id=?", Long.class,
+                session))
                 .isZero();
         assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM inventory_bucket WHERE session_id=?",
                 Long.class, session)).isEqualTo(1);
@@ -1261,13 +1184,15 @@ final class PurchaseDeliveryIT {
         assertThat(finalReply.path("order").path("userId").longValue()).isEqualTo(901);
         assertThat(finalReply.path("order").path("sessionId").longValue()).isEqualTo(session);
         assertThat(finalReply.path("order").path("purchaseRequestId").asString()).isEqualTo(id.toString());
-        var arrived = jdbc.queryForObject("SELECT arrived_at FROM purchase_request WHERE request_id=UNHEX(?)",
+        var arrived = jdbc.queryForObject("SELECT arrived_at FROM ticket_order WHERE purchase_request_id=UNHEX(?)",
                 BigDecimal.class, id.toString().replace("-", ""));
         assertThat(arrived).isEqualByComparingTo(BigDecimal.valueOf(original.get().getEpochSecond())
                 .add(BigDecimal.valueOf(original.get().getNano(), 9)));
         assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM inventory_bucket WHERE session_id=?",
                 Long.class, session)).isZero();
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE session_id=?", Long.class, session))
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ticket_order WHERE source_bucket_no IS NOT NULL AND session_id=?", Long.class,
+                session))
                 .isOne();
         await().atMost(Duration.ofSeconds(5)).until(() -> redis("HLEN", meta + ":arrivals").equals("0"));
         assertThat(redis("HGET", meta, "quota")).isEqualTo("0");
@@ -1302,7 +1227,9 @@ final class PurchaseDeliveryIT {
         });
         inspection.inspectDue(due.plusSeconds(32), 32);
         assertThat(redis("HGET", meta, "quota")).isEqualTo("1");
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE session_id=?", Long.class, session))
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ticket_order WHERE source_bucket_no IS NOT NULL AND session_id=?", Long.class,
+                session))
                 .isZero();
         assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM inventory_bucket WHERE session_id=?",
                 Long.class, session)).isOne();
@@ -1320,21 +1247,10 @@ final class PurchaseDeliveryIT {
         Instant cutoff = sessionRows.findPurchaseEntry(session).orElseThrow().saleWindow().end();
         await().atMost(Duration.ofSeconds(6)).until(() -> !Instant.now().isBefore(cutoff));
         var gate = new CyclicBarrier(3);
-        if (registrationSettings.mode() == RegistrationSettings.Mode.ADAPTIVE) {
-            // 三次调用可能合成一批，不能要求并行执行三个 INSERT。
-            doAnswer(call -> {
-                gate.await(6, TimeUnit.SECONDS);
-                return call.callRealMethod();
-            }).when(registration).accept(any(), eq(held.reservation()), anyString());
-        } else {
-            sqlProbe.on(PurchaseRequestMapper.class, "insertPending", invocation -> {
-                var args = (Map<?, ?>) invocation.getArgs()[1];
-                if (held.reservation().equals(args.get("reservation"))) {
-                    gate.await(6, TimeUnit.SECONDS);
-                }
-                return invocation.proceed();
-            });
-        }
+        doAnswer(call -> {
+            gate.await(6, TimeUnit.SECONDS);
+            return call.callRealMethod();
+        }).when(producer).sendApplication(eq(new OrderLockMessage(id)), anyString());
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             Instant due = cutoff.plusSeconds(20);
             var first = workers.submit(() -> inspection.inspectDue(due, 32));
@@ -1347,90 +1263,39 @@ final class PurchaseDeliveryIT {
             sqlProbe.clear();
         }
         assertThat(awaitOrder(id)).isPositive();
-        verify(producer).enqueueFirst(new OrderLockMessage(id));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE purchase_request_id=UUID_TO_BIN(?)",
+                Long.class, id.toString())).isOne();
         assertThat(jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM inventory_bucket WHERE session_id=?",
                 Long.class, session)).isZero();
     }
 
     /**
-     * 等到旧申请经真实 MQ 到终态才重开。旧全局映射仅剩索引时也可清理，迟到重跑保留新版同号占用。
-     * @throws Exception 无法核对真实组件的排清或重开进度
+     * 旧版仍有未到期占用时不能切换。原签名消息在暂停后仍可裁决，完成后才允许换版。
+     * @throws Exception 测试依赖不可用
      */
     @Test
-    void drainsOldRequestsAndClearsOrphanWithoutRemovingNewSameNumber() throws Exception {
+    void drainsOldRequestsBeforeSwitchingVersion() throws Exception {
         long session = publish(3);
-        long otherSession = publish(1);
         var first = new SessionVersion(session, 1);
-        var second = new SessionVersion(session, 2);
+        UUID id = UUID.randomUUID();
+        var command = command(session, 901, id);
+        var hold = ((PurchaseReservationResult.Held) reserve(command)).reservation();
         String server = versions.serverId();
-        String active = "bethere:active-purchases:" + server;
-        String oldMeta = "bethere:session:" + session + ":1";
-        String newMeta = "bethere:session:" + session + ":2";
-        UUID acceptedId = UUID.randomUUID();
-        UUID orphanId = UUID.randomUUID();
-        var accepted = (PurchaseReservationResult.Held) reserve(command(session, 901, acceptedId));
-        assertThat(registration.accept(command(session, 901, acceptedId), accepted.reservation(), server))
-                .isInstanceOf(PurchaseRegistrationService.Registered.class);
-        jdbc.update("UPDATE purchase_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
-                acceptedId.toString().replace("-", ""));
-        var orphan = (PurchaseReservationResult.Held) reserve(command(session, 902, orphanId));
-        redis("HDEL", oldMeta + ":holders", "902");
-        redis("ZREM", oldMeta + ":due", "902:" + orphanId);
-        entries.invalidateContinuity(first);
-        recovery.recover(first);
-        recovery.recover(second);
-        assertThat(entryState(session)).isEqualTo("REBUILDING");
-        assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
-        assertThat(registration.accept(command(session, 902, orphanId), orphan.reservation(), server))
-                .isIn(PurchaseRegistrationService.Problem.RESERVATION_UNVERIFIED,
-                        PurchaseRegistrationService.Problem.ENTRY_CHANGED);
-        UUID otherId = UUID.randomUUID();
-        assertThat(submit(otherSession, otherId, "other-fixture", false).status()).isEqualTo(202);
-        long otherOrder = awaitOrder(otherId);
-        Reply otherProgress = request("GET", "/api/purchase-requests/" + otherId, "other-fixture", "");
-        assertThat(otherProgress.body().path("order").path("id").longValue()).isEqualTo(otherOrder);
-        assertThat(otherProgress.body().path("progress").asString()).isEqualTo("AWAITING_PAYMENT");
-        assertThat(entryState(session)).isEqualTo("REBUILDING");
-        assertThat(request("GET", "/api/purchase-requests/" + acceptedId, "user-fixture", "").body().path("status")
-                .asString())
-                .isEqualTo("PENDING");
-
-        try (var permit = producer.tryAcquireSend(new OrderLockMessage(acceptedId)).orElseThrow()) {
-            assertThat(permit.send()).isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
-        }
-        assertThat(awaitOrder(acceptedId)).isPositive();
-        var lost = new AtomicBoolean();
-        doAnswer(invocation -> {
-            Object reply = invocation.callRealMethod();
-            if (lost.compareAndSet(false, true)) {
-                throw new ResultUnavailableException(new IllegalStateException("丢失旧映射清理回执"));
-            }
-            return reply;
-        }).when(versions).cleanBefore(eq(second), eq(server), eq("H:0"));
+        index.confirmBroker(hold, server);
+        entries.pauseForInspection(first);
+        entries.review(first);
+        assertThat(entryState(session)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(producer.sendApplication(new OrderLockMessage(id), signer.encode(hold, command.arrivedAt(), server)))
+                .isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
+        long order = awaitOrder(id);
+        entries.review(first);
+        assertThat(sessionRows.findPurchaseEntry(session).orElseThrow().reservationVersion()).isEqualTo(2);
+        var second = new SessionVersion(session, 2);
         await().atMost(Duration.ofSeconds(10)).until(() -> {
             recovery.recover(second);
-            return versions.readState(second) == RedisReservationVersionStore.State.ENABLED;
+            return "OPEN".equals(entryState(session));
         });
-        assertThat(lost).isTrue();
-        assertThat(redis("HGET", active, orphanId.toString())).isEmpty();
-        assertThat(redis("HGET", newMeta, "quota")).isEqualTo("2");
-        assertThat(reservations.reserveOrReuse(command(session, 902, orphanId), second, server, true))
-                .isInstanceOf(PurchaseReservationResult.Held.class);
-        assertThat(versions.cleanBefore(second, server, "H:0")).isEqualTo("DONE");
-        assertThat(reservations.postponeIfHeld(
-                new RedisReservationStore.DueReservation(orphan.reservation(), orphan.arrivedAt(), server),
-                Instant.now().plusSeconds(30))).isFalse();
-        assertThat(reservations.settleIfHeld(orphan.reservation(), RedisReservationStore.Settlement.CLOSED)).isFalse();
-        assertThat(versions.prepareIfAbsent(second, server, 2L,
-                new TimeWindow(Instant.now().minusSeconds(60), Instant.now().plusSeconds(60))))
-                .isTrue();
-        var opened = sessionRows.findPurchaseEntry(session).orElseThrow();
-        assertThat(versions.enableIfReady(second, server, opened.prepareQuota(), opened.saleWindow())).isTrue();
-        assertThat(redis("HGET", active, orphanId.toString())).isEqualTo(session + ":2:902");
-        assertThat(redis("HGET", newMeta + ":holders", "902")).isEqualTo(orphanId.toString());
-        assertThat(redis("HGET", newMeta, "quota")).isEqualTo("1");
-        assertThat(redis("HGET", "bethere:reservation-ledger:" + server, "count"))
-                .isEqualTo(redis("HLEN", active));
+        assertThat(awaitOrder(id)).isEqualTo(order);
     }
 
     /**
@@ -1488,11 +1353,11 @@ final class PurchaseDeliveryIT {
     }
 
     /**
-     * 真实 Redis 实例替换使已就绪但尚未开放的目标版失去连续性，只推进一次新版本。
+     * 真实 Redis 实例替换使已就绪但尚未开放的目标版失去连续性，人工核账前不得推进版本。
      * @throws Exception 无法重启 Redis 或核查重开结果
      */
     @Test
-    void replacesReadyVersionAfterConfirmedRedisRestart() throws Exception {
+    void quarantinesReadyVersionAfterConfirmedRedisRestart() throws Exception {
         long session = publish(3);
         var first = new SessionVersion(session, 1);
         var second = new SessionVersion(session, 2);
@@ -1519,13 +1384,11 @@ final class PurchaseDeliveryIT {
             left.get(5, TimeUnit.SECONDS);
             right.get(5, TimeUnit.SECONDS);
         }
-        assertThat(jdbc.queryForObject("SELECT reservation_version FROM ticket_session WHERE id = ?", Long.class,
-                session)).isEqualTo(3L);
-        await().atMost(Duration.ofSeconds(10)).until(() -> {
-            recovery.recover(third);
-            return versions.readState(third) == RedisReservationVersionStore.State.ENABLED;
-        });
-        assertThat(redis("HGET", "bethere:session:" + session + ":3", "quota")).isEqualTo("3");
+        recovery.recover(second);
+        assertThat(sessionRows.findPurchaseEntry(session).orElseThrow().reservationVersion()).isEqualTo(2L);
+        assertThat(entryState(session)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(versions.readState(third)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
+        assertThat(redis("GET", "bethere:purchase-filter:ready")).isEqualTo("recovering:" + versions.serverId());
     }
 
     /**
@@ -1696,16 +1559,11 @@ final class PurchaseDeliveryIT {
         UUID id = UUID.randomUUID();
         Reply rejected = submit(session, id, "user-fixture", false);
         assertThat(rejected.status()).isEqualTo(503);
-        assertThat(rejected.body().path("code").asString()).isEqualTo("ENTRY_NOT_READY");
-        assertThat(queries.findForUser(901, id)).isEmpty();
-
         recovery.recover(second);
-        await().atMost(Duration.ofSeconds(10)).until(() -> {
-            recovery.recover(third);
-            return versions.readState(third) == RedisReservationVersionStore.State.ENABLED;
-        });
-        assertThat(sessionRows.findPurchaseEntry(session).orElseThrow().reservationVersion()).isEqualTo(3L);
-        assertThat(submit(session, id, "user-fixture", false).status()).isEqualTo(202);
+        assertThat(sessionRows.findPurchaseEntry(session).orElseThrow().reservationVersion()).isEqualTo(2L);
+        assertThat(entryState(session)).isEqualTo("PAUSED_FOR_INSPECTION");
+        assertThat(versions.readState(third)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
+        assertThat(redis("GET", "bethere:purchase-filter:ready")).isEqualTo("recovering:" + versions.serverId());
     }
 
     /**
@@ -1744,9 +1602,9 @@ final class PurchaseDeliveryIT {
         UUID firstId = UUID.randomUUID();
         UUID secondId = UUID.randomUUID();
         assertThat(submit(session, firstId, "user-fixture", false).body().path("code").asString())
-                .isEqualTo("ENTRY_NOT_READY");
+                .isIn("BUSY", "ENTRY_NOT_READY");
         assertThat(submit(session, secondId, "other-fixture", false).body().path("code").asString())
-                .isEqualTo("ENTRY_NOT_READY");
+                .isIn("BUSY", "ENTRY_NOT_READY");
         assertThat(queries.findForUser(901, firstId)).isEmpty();
         assertThat(queries.findForUser(902, secondId)).isEmpty();
         assertThat(redis("HLEN", meta + ":holders")).isEqualTo("0");
@@ -1754,11 +1612,11 @@ final class PurchaseDeliveryIT {
     }
 
     /**
-     * 领取截止后巡检目录缺项时，场次扫描仍发现原版异常并回收 Redis 占用，原号可用于其他场次。
+     * 到期目录缺项时保留占用，其他场次也不能借阴性结果发出新占用。
      * @throws Exception 无法等待真实截止或核对两库和 HTTP
      */
     @Test
-    void cleansExpiredReservationWhenItsDirectoryEntryIsMissing() throws Exception {
+    void quarantinesExpiredReservationWhenItsDirectoryEntryIsMissing() throws Exception {
         long other = publish(1);
         long expired = publish(1, Duration.ofSeconds(5));
         var first = new SessionVersion(expired, 1);
@@ -1787,22 +1645,14 @@ final class PurchaseDeliveryIT {
         assertThat(entryState(expired)).isEqualTo("PAUSED_FOR_INSPECTION");
         assertThat(queries.findForUser(901, id)).isEmpty();
         recovery.recover(first);
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
-            recovery.recover(second);
-            assertThat(redis("HGET", active, id.toString())).isEmpty();
-            assertThat(redis("HLEN", meta + ":holders")).isEqualTo("0");
-        });
-        assertThat(redis("HGET", ledger, "count")).isEqualTo(redis("HLEN", active));
-        assertThat(entryState(expired)).isEqualTo("REBUILDING");
+        recovery.recover(second);
+        assertThat(redis("HGET", active, id.toString())).isEqualTo(expired + ":1:901");
+        assertThat(redis("HLEN", meta + ":holders")).isEqualTo("1");
+        assertThat(entryState(expired)).isEqualTo("PAUSED_FOR_INSPECTION");
         assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);
-        assertThat(submit(expired, UUID.randomUUID(), "other-fixture", false).body().path("code").asString())
-                .isEqualTo("ENTRY_NOT_READY");
+        assertThat(submit(other, id, "user-fixture", false).status()).isEqualTo(503);
+        assertThat(submit(other, UUID.randomUUID(), "user-fixture", false).status()).isEqualTo(503);
         assertThat(queries.findForUser(901, id)).isEmpty();
-
-        assertThat(submit(other, id, "user-fixture", false).status()).isEqualTo(202);
-        assertThat(awaitOrder(id)).isPositive();
-        assertThat(queries.findForUser(901, id).orElseThrow().sessionId()).isEqualTo(other);
-        assertThat(redis("HGET", ledger, "count")).isEqualTo(redis("HLEN", active));
     }
 
     /**
@@ -1811,24 +1661,23 @@ final class PurchaseDeliveryIT {
      */
     @Test
     void drainsAcceptedRequestWithoutReopeningExpiredSession() throws Exception {
-        long session = publish(2);
+        long session = publish(2, Duration.ofSeconds(3));
         var first = new SessionVersion(session, 1);
         var second = new SessionVersion(session, 2);
         UUID id = UUID.randomUUID();
         var held = (PurchaseReservationResult.Held) reserve(command(session, 901, id));
-        assertThat(registration.accept(command(session, 901, id), held.reservation(), versions.serverId()))
-                .isInstanceOf(PurchaseRegistrationService.Registered.class);
-        jdbc.update("UPDATE purchase_request SET next_retry_at = next_retry_at + 3600 WHERE request_id = UNHEX(?)",
-                id.toString().replace("-", ""));
+        var server = versions.serverId();
+        var signed = signer.encode(held.reservation(), Instant.now(), server);
+        index.confirmBroker(held.reservation(), server);
         entries.pauseForInspection(first);
         recovery.recover(first);
-        jdbc.update("UPDATE ticket_session SET sale_end = UNIX_TIMESTAMP() - 1 WHERE id = ?", session);
-        recovery.recover(second);
-        assertThat(queries.findForUser(901, id).orElseThrow().status()).isEqualTo(PurchaseStatus.PENDING);
-        try (var permit = producer.tryAcquireSend(new OrderLockMessage(id)).orElseThrow()) {
-            assertThat(permit.send()).isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
-        }
+        var end = sessionRows.findPurchaseEntry(session).orElseThrow().saleWindow().end();
+        await().atMost(Duration.ofSeconds(6)).until(() -> !Instant.now().isBefore(end));
+        assertThat(queries.findForUser(901, id)).isEmpty();
+        assertThat(producer.sendApplication(new OrderLockMessage(id), signed))
+                .isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
         assertThat(awaitOrder(id)).isPositive();
+        recovery.recover(first);
         recovery.recover(second);
         recovery.recover(second);
         assertThat(versions.readState(second)).isEqualTo(RedisReservationVersionStore.State.ABSENT);

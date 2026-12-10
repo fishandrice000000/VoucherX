@@ -1,8 +1,9 @@
 package com.bethere.order.lock;
 
+import com.bethere.purchase.PurchaseHandoff.Application;
+
 import java.nio.charset.StandardCharsets;
 import com.bethere.purchase.PurchaseHandoff;
-import com.bethere.purchase.PurchaseRegistrationService;
 import java.util.LinkedHashSet;
 import java.util.Optional;
 import java.util.List;
@@ -65,8 +66,6 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
     private static final int EXHAUSTION_LIMIT = 4096;
     /** 完整消息的认证和解码规则。 */
     private final PurchaseHandoff handoff;
-    /** 复用购票池的合批登记服务，提交后在本次交付内继续锁票。 */
-    private final PurchaseRegistrationService registration;
     /** 当前应用已启动的消费客户端。 */
     private final Map<String, DefaultMQPushConsumer> consumers = new LinkedHashMap<>();
     /** 应用是否已经停止接收交付。 */
@@ -81,16 +80,14 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
      * @param metrics 消费交付的计量入口
      * @param diagnostics 评测诊断，常规部署为空
      * @param handoff 签名申请解码器
-     * @param registration 购票申请登记事务
      * @param handlers 按业务号核实结果的具名处理器
      * @param pacing 评测专用的定时节流，常规部署为空
      */
     RocketMqLockConsumer(LockDeliveryProperties properties, ConsumerSettings settings, OrderLockService locks,
             ReservationSettlementService settlements, PurchasePipelineMetrics metrics,
             Optional<LockConsumerDiagnostics> diagnostics, Optional<LockPacing> pacing,
-            List<BusinessHandler> handlers, PurchaseHandoff handoff, PurchaseRegistrationService registration) {
+            List<BusinessHandler> handlers, PurchaseHandoff handoff) {
         this.handoff = handoff;
-        this.registration = registration;
         this.handlers = handlers.stream()
                 .collect(Collectors.toUnmodifiableMap(BusinessHandler::kind, Function.identity()));
         this.properties = properties;
@@ -180,7 +177,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
      * @return 确认或重投建议
      */
     @Override
-    public Acknowledgement consume(OrderLockMessage message) {
+    public Acknowledgement consume(Application message) {
         if (pacing.isPresent()) {
             try {
                 pacing.get().awaitPermit();
@@ -189,14 +186,14 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
                 return Acknowledgement.RETRY;
             }
         }
-        OrderLockResult result = locks.lockTicket(message.purchaseRequestId());
+        OrderLockResult result = locks.lockTicket(message);
         if (!(result instanceof OrderLockResult.Terminal terminal)) {
             return Acknowledgement.RETRY;
         }
         try {
             settlements.settle(terminal);
         } catch (ResultUnavailableException | RuntimeException failure) {
-            LOGGER.atWarn().addKeyValue("purchase_request_id", message.purchaseRequestId()).setCause(failure)
+            LOGGER.atWarn().addKeyValue("purchase_request_id", message.hold().requestId()).setCause(failure)
                     .log("已确认锁票终态，保留未完成的 Redis 维护");
         }
         return Acknowledgement.ACKNOWLEDGE;
@@ -251,16 +248,9 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
                 throw new IllegalArgumentException("锁票消息原号不合法");
             }
             String application = delivery.getUserProperty(PurchaseHandoff.APPLICATION);
-            if (application != null) {
-                var original = handoff.decode(requestId, application);
-                // 写线程只登记，禁止从消费回调再次首投。登记期间不占用锁票连接。
-                var result = ConsumerDataSource.deliver(null,
-                        () -> registration.accept(original.command(), original.hold(), original.server()));
-                if (!(result instanceof PurchaseRegistrationService.Registered)) {
-                    return retry(delivery, requestId);
-                }
-            }
-            if (consume(new OrderLockMessage(requestId)) == Acknowledgement.ACKNOWLEDGE) {
+            // 只允许完整验签的消息开立原号。未签名或被改写的交付不能扣桶。
+            var original = handoff.decode(requestId, application);
+            if (consume(original) == Acknowledgement.ACKNOWLEDGE) {
                 resolveExhaustion(requestId);
                 LOGGER.atInfo().addKeyValue("event", "purchase_message_ack")
                         .addKeyValue("purchase_request_id", requestId)
@@ -276,7 +266,7 @@ final class RocketMqLockConsumer implements OrderLockConsumer {
     }
 
     /**
-     * 登记或锁票尚未得到可信结果时保留同一条消息，并在最后一次失败登记告警。
+     * 锁票尚未得到可信结果时保留同一条消息，并在最后一次失败登记告警。
      * @param delivery 当前交付
      * @param requestId 可识别的原号
      * @return 请求 Broker 重新交付

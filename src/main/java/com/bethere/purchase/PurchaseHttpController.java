@@ -43,7 +43,7 @@ final class PurchaseHttpController implements PurchaseController {
     private final Counter pendingHits;
     /** GET 实际调用主库查询的次数，包含故障回查。 */
     private final Counter databaseReads;
-    /** 主库已确认待锁票而 Redis 回填通信失败的次数。 */
+    /** 已核实受理而 Redis 回填通信失败的次数。 */
     private final Counter fillFailures;
     /** GET 独立预留的故障查回预算。 */
     private final PurchaseEntryReads reads;
@@ -109,7 +109,7 @@ final class PurchaseHttpController implements PurchaseController {
                 var purchase = recorded.purchase();
                 boolean pending = purchase.status() == PurchaseStatus.PENDING;
                 var response = ResponseEntity.status(pending ? HttpStatus.ACCEPTED : HttpStatus.OK);
-                if (pending && handoff.broker()) {
+                if (pending) {
                     response.header(PurchaseHandoff.RECEIPT,
                             handoff.receipt(userId, purchase.requestId(), purchase.sessionId()));
                 }
@@ -160,12 +160,12 @@ final class PurchaseHttpController implements PurchaseController {
             databaseReads.increment();
             var found = experiment == null || permit == null ? queries.findForUser(userId, requestId)
                     : experiment.read(requestId, "fallback_get", () -> queries.findForUser(userId, requestId));
-            if (found.isEmpty() && handoff.broker()) {
-                // 缓存失效后先查库。签名和原预占标记只在消费者尚未完成登记时兜底。
+            if (found.isEmpty()) {
+                // 缓存失效后先查库。签名和原预占标记只在尚无订单裁决时兜底。
                 Long session = promised != null ? promised : index.confirmedSession(userId, requestId);
                 if (session != null) {
-                    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(
-                            new PurchaseDetails(requestId, session, PurchaseStatus.PENDING, null, null, null));
+                    found = java.util.Optional
+                            .of(new PurchaseDetails(requestId, session, PurchaseStatus.PENDING, null, null, null));
                 }
             }
             PurchaseDetails purchase = found.orElseThrow(
@@ -174,7 +174,7 @@ final class PurchaseHttpController implements PurchaseController {
                 try {
                     index.cachePending(userId, requestId, purchase.sessionId(), fillToken);
                 } catch (ResultUnavailableException unavailable) {
-                    // 主库快照已提交，回填故障不改变本次答复。
+                    // 受理证据已核实，回填故障不改变本次答复。
                     fillFailures.increment();
                 }
             }

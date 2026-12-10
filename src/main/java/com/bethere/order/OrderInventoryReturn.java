@@ -37,11 +37,13 @@ public class OrderInventoryReturn {
         if (!close && !refund) {
             throw new IllegalArgumentException("原订单状态不允许此次票额归还");
         }
-        int released = jdbc.update("""
-                UPDATE ticket_order SET status = ?,
-                    returned_at = TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6)) * 0.000001
-                WHERE id = ? AND status = ? AND returned_at IS NULL AND ticket_id IS NULL
-                """, finalStatus, orderId, expectedStatus);
+        int released = jdbc.update(
+                """
+                        UPDATE ticket_order SET status = ?,
+                            returned_at = TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6)) * 0.000001
+                        WHERE id = ? AND status = ? AND source_bucket_no IS NOT NULL AND returned_at IS NULL AND ticket_id IS NULL
+                        """,
+                finalStatus, orderId, expectedStatus);
         if (released == 0) {
             return false;
         }

@@ -23,7 +23,7 @@
     <select id="findByPurchaseRequest" resultMap="ticket">
         SELECT id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents, locked_at, payment_window_seconds, payment_deadline, status, ticket_id
         FROM ticket_order
-        WHERE purchase_request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
+        WHERE source_bucket_no IS NOT NULL AND purchase_request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
     </select>
 
     <select id="findForUser" resultMap="ticket">
@@ -44,11 +44,22 @@
 
     <insert id="insertIfPayable">
         INSERT INTO ticket_order (id, purchase_request_id, account_id, session_id, source_bucket_no, price_cents,
-                                  locked_at, payment_window_seconds, payment_deadline, status)
+                                  locked_at, payment_window_seconds, payment_deadline, status, reservation_version, arrived_at, lock_decided_at)
         SELECT #{orderId}, #{source.requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler},
             #{source.userId}, id, #{bucketNo}, price_cents, <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>,
-            #{window}, <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> + #{window}, 'AWAITING_PAYMENT'
+            #{window}, <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> + #{window}, 'AWAITING_PAYMENT', #{source.reservationVersion},
+            #{arrivedAt,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
+            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
         FROM ticket_session WHERE id = #{source.sessionId} AND admission_end >=
             <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> + #{window}
+    </insert>
+    <insert id="insertFailure">
+        INSERT INTO ticket_order(id,purchase_request_id,session_id,account_id,reservation_version,arrived_at,
+                                 lock_decided_at,status,failure_reason,winning_request_id)
+        VALUES(#{id},#{source.requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler},
+               #{source.sessionId},#{source.userId},#{source.reservationVersion},
+               #{arrivedAt,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
+               <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>, 'LOCK_FAILED',#{reason},
+               #{winner,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler})
     </insert>
 </mapper>

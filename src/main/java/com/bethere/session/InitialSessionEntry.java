@@ -27,8 +27,6 @@ import com.bethere.reservation.RedisReservationVersionStore.State;
 final class InitialSessionEntry implements SessionEntryService, SessionEntryRecoveryJob {
     /** 记录同版连续性与恢复步骤的证据。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(InitialSessionEntry.class);
-    /** 同步持久受理的旧版在途消息可能尚未登记，失去 Redis 基线后须先人工核账。 */
-    private final boolean broker;
     /** 场次行和恢复时的库存查询。 */
     private final TicketSessionMapper sessions;
     /** 原号补发仍由自己的任务负责；这里仅检查旧版是否排清。 */
@@ -63,16 +61,13 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
      * @param properties Redis 连接与开关
      * @param zeroQuota 场次零名额核查
      * @param manager 普通池事务管理器
-     * @param handoff 本实例的首次受理承诺点
      * @param pageSize 场次扫描页长
      * @throws IllegalArgumentException 页长小于一
      */
     InitialSessionEntry(TicketSessionMapper sessions, PurchaseRequestMapper requests,
             RedisReservationVersionStore versions, Clock clock, RedisPurchaseProperties properties,
             ZeroQuotaReview zeroQuota, PlatformTransactionManager manager,
-            @Value("${bethere.purchase.entry-scan-page-size}") int pageSize,
-            com.bethere.purchase.PurchaseHandoff handoff) {
-        this.broker = handoff.broker();
+            @Value("${bethere.purchase.entry-scan-page-size}") int pageSize) {
         if (pageSize < 1) {
             throw new IllegalArgumentException("场次扫描页长须为正数");
         }
@@ -168,7 +163,7 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
     }
 
     /**
-     * 向唯一服务端点原子停占。更换进程时撤销旧登记资格并封住新进程上的旧版本，主库保留空基线。
+     * 向唯一服务端点原子停占。更换进程时撤销旧实例授权并封住新进程上的旧版本，主库保留空基线。
      * @param version 待确认的场次版本
      * @param entry 带暂停意图的主库记录
      * @throws ResultUnavailableException Redis 无法确认当前实例或停占结果
@@ -177,6 +172,10 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
         String server = versions.serverId();
         if (entry.redisServerId() != null && !server.equals(entry.redisServerId())) {
             sessions.invalidateRedisContinuity(version);
+        }
+        if (!server.equals(entry.redisServerId())) {
+            // 唯一申请号跨场次，目录失信后不能用其他场次的阴性结果继续放号。
+            versions.blockUntrustedDirectory(server);
         }
         if (!versions.stopNewReservations(version, server)) {
             throw new ResultUnavailableException(new IllegalStateException("Redis 未确认该进程已封住原版本"));
@@ -216,18 +215,18 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
                     || entry.entryState() != SessionEntryState.PAUSED_FOR_INSPECTION) {
                 return;
             }
-            if (broker && !server.equals(entry.redisServerId())) {
-                // 不能从已丢失的占用目录证明已承诺的末张票都已登记，禁止换版重新放号。
+            if (!server.equals(entry.redisServerId())) {
+                if (entry.redisServerId() != null) {
+                    invalidateContinuity(version);
+                }
                 return;
             }
-            if (server.equals(entry.redisServerId())) {
-                if (!versions.pauseIfCurrent(version)) {
-                    invalidateContinuity(version);
-                    return;
-                }
-                if (!pausedHoldsRegistered(version, server)) {
-                    return;
-                }
+            if (!versions.pauseIfCurrent(version)) {
+                invalidateContinuity(version);
+                return;
+            }
+            if (!pausedHoldsRegistered(version, server)) {
+                return;
             }
             pausedPages.remove(version);
             if (sessions.changeEntryState(version, SessionEntryState.PAUSED_FOR_INSPECTION,
@@ -257,7 +256,13 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
         }
         int limit = Math.min(page.requests().size(), properties.inspectionPerVersionLimit());
         for (int i = 0; i < limit; i++) {
-            if (requests.findById(page.requests().get(i)).isEmpty()) {
+            var hold = page.requests().get(i);
+            var outcome = requests.findById(hold.requestId());
+            if (outcome.isEmpty()) {
+                return false;
+            }
+            if (!outcome.orElseThrow().reservation().equals(hold)) {
+                invalidateContinuity(version);
                 // 原号尚无主库行，等巡检受理。下一轮复核这一页仍持有的原号。
                 return false;
             }
@@ -385,7 +390,7 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
     }
 
     /**
-     * 用主库同一快照核对场次版本、较早待处理记录、桶数及库存守恒。
+     * 用主库同一快照核对场次版本、桶数及库存守恒。
      * @param version 当前正在重建的目标版
      * @param server 目标版实例基线
      * @return 排清并核实后的总余量，前提仍待核实时为 null
@@ -394,8 +399,7 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
         return reads.execute(status -> {
             PurchaseEntry current = currentEntry(version);
             if (current == null || current.entryState() != SessionEntryState.REBUILDING || current.prepareAuthorized()
-                    || !server.equals(current.redisServerId())
-                    || requests.countPendingBeforeVersion(version.sessionId(), version.reservationVersion()) != 0) {
+                    || !server.equals(current.redisServerId())) {
                 return null;
             }
             var configuration = sessions.findById(version.sessionId()).orElseThrow().configuration();

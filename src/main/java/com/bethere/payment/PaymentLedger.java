@@ -30,7 +30,7 @@ public class PaymentLedger {
             o.status,o.locked_at,p.payment_id,COALESCE(p.possibly_sent,FALSE) AS possibly_sent,
             CONVERT(p.current_attempt USING utf8mb4) AS attempt_id,a.status AS attempt_status,
             p.transaction_id,p.next_verify_at FROM ticket_order o LEFT JOIN ticket_payment p ON p.order_id=o.id
-            LEFT JOIN ticket_payment_attempt a ON a.payment_id=p.payment_id AND a.attempt_id=p.current_attempt WHERE o.id=?
+            LEFT JOIN ticket_payment_attempt a ON a.payment_id=p.payment_id AND a.attempt_id=p.current_attempt WHERE o.id=? AND o.source_bucket_no IS NOT NULL
             """;
 
     /** 连接订单、库存和普通池数据源。
@@ -113,7 +113,8 @@ public class PaymentLedger {
      * @return 行锁保护的原订单
      */
     Order lock(long orderId) {
-        if (db.sql("SELECT id FROM ticket_order WHERE id=? FOR UPDATE").param(orderId).query(Long.class).optional()
+        if (db.sql("SELECT id FROM ticket_order WHERE id=? AND source_bucket_no IS NOT NULL FOR UPDATE").param(orderId)
+                .query(Long.class).optional()
                 .isEmpty()) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         }

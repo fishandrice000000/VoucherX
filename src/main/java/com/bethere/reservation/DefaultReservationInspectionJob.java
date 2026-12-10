@@ -18,7 +18,6 @@ import com.bethere.purchase.PurchaseSubmissionResult;
 import com.bethere.purchase.SubmitPurchaseCommand;
 import com.bethere.purchase.PurchaseRequest;
 import com.bethere.purchase.PurchaseRequestMapper;
-import com.bethere.purchase.PurchaseStatus;
 import com.bethere.common.ResultUnavailableException;
 import com.bethere.reservation.RedisReservationStore.DueReservation;
 
@@ -33,7 +32,7 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
     /** 点查全局申请号的主库 Mapper。 */
     private final PurchaseRequestMapper requests;
     /** 前台与巡检共用的主库登记及提交后首投。 */
-    private final PurchaseSubmissionService registration;
+    private final PurchaseSubmissionService submission;
     /** 正常消费和巡检共用的终态结清。 */
     private final ReservationSettlementService settlement;
     /** 持久暂停发现差异的原版本。 */
@@ -42,37 +41,42 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
     private final RedisPurchaseProperties properties;
     /** 本轮到期和延期的时钟。 */
     private final Clock clock;
+    /** 同步发送已确认后只告警，不凭超时再次发送。 */
+    private final java.time.Duration alertAge;
     /** 自动巡检每轮上限。 */
     private final int batchSize;
 
     /**
-     * 装配巡检的证据读取、首行裁决和原版结清。
+     * 装配巡检的证据读取、受理核实和原版结清。
      * @param reservations Redis 原版占用
      * @param requests 全局申请号 Mapper
-     * @param registration 受理与首投入口
+     * @param submission 受理与首投入口
      * @param settlement 主库终态结清
      * @param entries 场次暂停入口
      * @param properties Redis 配置及检查间隔
      * @param clock 调度时钟
+     * @param delivery 已确认申请超龄告警配置
      * @param batchSize 自动巡检的单轮正整数上限
      * @throws IllegalArgumentException 批量不是正整数
      */
     DefaultReservationInspectionJob(RedisReservationStore reservations, PurchaseRequestMapper requests,
-            PurchaseSubmissionService registration, ReservationSettlementService settlement,
+            PurchaseSubmissionService submission, ReservationSettlementService settlement,
             SessionEntryService entries,
             RedisPurchaseProperties properties, Clock clock,
+            com.bethere.order.lock.LockDeliveryProperties delivery,
             @Value("${bethere.purchase.inspection-batch}") int batchSize) {
         if (batchSize < 1) {
             throw new IllegalArgumentException("预占巡检批量须为正数");
         }
         this.reservations = reservations;
         this.requests = requests;
-        this.registration = registration;
+        this.submission = submission;
         this.settlement = settlement;
         this.entries = entries;
         this.properties = properties;
         this.clock = clock;
         this.batchSize = batchSize;
+        this.alertAge = delivery.pendingAlertAge();
     }
 
     /** 一轮完成并等待配置的间隔后继续自动巡检。 */
@@ -122,7 +126,12 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
                 } else {
                     var command = new SubmitPurchaseCommand(reservation.userId(), reservation.sessionId(),
                             reservation.requestId(), due.arrivedAt(), true);
-                    var result = registration.register(command, reservation, due.redisServerId());
+                    var result = submission.register(command, reservation, due.redisServerId());
+                    if (result instanceof PurchaseSubmissionResult.Recorded
+                            && !now.isBefore(due.arrivedAt().plus(alertAge))) {
+                        LOGGER.atWarn().addKeyValue("event", "lock_pending_overdue")
+                                .addKeyValue("reservation", reservation).log("受理已确认，仍在等待原号裁决或死信恢复");
+                    }
                     if (result == PurchaseSubmissionResult.Problem.REQUEST_CONFLICT) {
                         entries.pauseForInspection(
                                 new SessionVersion(reservation.sessionId(), reservation.reservationVersion()));
@@ -135,10 +144,6 @@ final class DefaultReservationInspectionJob implements ReservationInspectionJob 
                 LOGGER.atWarn().addKeyValue("reservation", reservation).log("原号在主库的归属不同，交场次核查");
                 entries.pauseForInspection(
                         new SessionVersion(reservation.sessionId(), reservation.reservationVersion()));
-                postpone(due, now);
-                return;
-            }
-            if (purchase.status() == PurchaseStatus.PENDING) {
                 postpone(due, now);
                 return;
             }

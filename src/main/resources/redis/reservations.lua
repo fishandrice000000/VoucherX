@@ -65,6 +65,12 @@ end
 local function pendingKey(request)
     return prefix .. 'pending:' .. server .. ':' .. request
 end
+if op == 'index-block' then
+    if server ~= ARGV[2] then return 'UNTRUSTED' end
+    redis.call('DEL', lease)
+    redis.call('SET', published, 'recovering:' .. server)
+    return 'STOPPED'
+end
 if (op == 'pending-get' or op == 'index-probe') and not readyFilter() then
     return recovering() and 'RECOVERING' or 'BUILD'
 end
@@ -205,7 +211,7 @@ local function validMember(id, v, member)
     return redis.call('HGET', owners, user) == request
         and redis.call('HGET', active, request) == id .. ':' .. v .. ':' .. user
 end
--- C1 的在途量涵盖尚未登记和已登记待锁，不能再加一次主库 PENDING。
+-- 在途量按尚未结清的原占用计数。
 if op == 'hold-count' then
     if redis.call('EXISTS', ledger, active, directory) == 0 then return '0' end
     if not globalValid() then return 'UNTRUSTED' end
@@ -495,7 +501,8 @@ if op == 'paused-holds' then
         if not validMember(session, version, member) or not redis.call('ZSCORE', due, member) then
             return 'UNTRUSTED'
         end
-        table.insert(result, page[2][i + 1])
+        if not originalArrival(page[2][i + 1]) then return 'UNTRUSTED' end
+        table.insert(result, member)
     end
     return table.concat(result, '|')
 end

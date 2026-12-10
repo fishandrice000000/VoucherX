@@ -87,13 +87,8 @@ class PaymentLedgerIT {
         db.sql("INSERT INTO inventory_bucket VALUES(?,0,0)").param(id).update();
         var r = UUID.randomUUID().toString();
         db.sql("""
-                INSERT INTO purchase_request(request_id,session_id,account_id,reservation_version,arrived_at,accepted_at,status,completed_at)
-                VALUES(UUID_TO_BIN(?),?,?,1,1,1,'SUCCEEDED',2)
-                """)
-                .params(r, id, ACTOR).update();
-        db.sql("""
-                INSERT INTO ticket_order(id,purchase_request_id,account_id,session_id,source_bucket_no,price_cents,locked_at,payment_window_seconds,payment_deadline,status)
-                VALUES(?,UUID_TO_BIN(?),?,?,0,18000,1,2999999999,3000000000,'AWAITING_PAYMENT')
+                INSERT INTO ticket_order(reservation_version,arrived_at,lock_decided_at,id,purchase_request_id,account_id,session_id,source_bucket_no,price_cents,locked_at,payment_window_seconds,payment_deadline,status)
+                VALUES(1,1,2,?,UUID_TO_BIN(?),?,?,0,18000,1,2999999999,3000000000,'AWAITING_PAYMENT')
                 """)
                 .params(id, r, ACTOR, id).update();
     }

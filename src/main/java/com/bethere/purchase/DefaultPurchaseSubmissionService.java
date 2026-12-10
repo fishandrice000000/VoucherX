@@ -25,7 +25,7 @@ import com.bethere.reservation.PurchaseReservation;
 import com.bethere.reservation.PurchaseReservationResult;
 import com.bethere.reservation.RedisReservationStore;
 
-/** 依次编排主库查回、原号预占或核实，再按承诺点选择持久化路径。 */
+/** 依次编排主库查回、原号预占或核实，再同步投递签名申请。 */
 @Service
 final class DefaultPurchaseSubmissionService implements PurchaseSubmissionService {
     /** 本场显式开启才注入的隔离实验探针。 */
@@ -36,8 +36,8 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultPurchaseSubmissionService.class);
     /** 读取已提交的同号申请。 */
     private final PurchaseQueryService queries;
-    /** 按版本和可信预占登记。 */
-    private final PurchaseRegistrationService registration;
+    /** 记录同步确认和锁票终态的进程内计数。 */
+    private final com.bethere.observation.PurchaseProcessingMetrics processing;
     /** 单节点的预占和核实入口。 */
     private final RedisReservationStore reservations;
     /** 读取完整的全局原号过滤器与场次路由。 */
@@ -46,9 +46,9 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     private final PurchaseEntryReads reads;
     /** 合并可信 Redis 零名额拒绝，供场次后台核查。 */
     private final SessionEntryRecoveryJob recovery;
-    /** 根据试验配置选择主库提交或同步刷盘作为首次承诺点。 */
+    /** 签发完整消息和本人受理凭证。 */
     private final PurchaseHandoff handoff;
-    /** 完整申请或已登记原号的投递入口。 */
+    /** 完整签名申请的同步投递入口。 */
     private final OrderLockProducer producer;
     /** 积压保护的最新样本。 */
     private final PurchaseRateControlJob admission;
@@ -60,7 +60,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     /**
      * 装配购票各阶段。
      * @param queries 主库申请查回服务
-     * @param registration 主库受理服务
+     * @param processing 受理确认和锁票完成计数
      * @param reservations Redis 操作
      * @param index 原号过滤器和 Redis 场次路由
      * @param reads 主库查回与场次基线复核
@@ -71,13 +71,14 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
      * @param clock 服务时钟
      * @param metrics 入口计数
      */
-    DefaultPurchaseSubmissionService(PurchaseQueryService queries, PurchaseRegistrationService registration,
+    DefaultPurchaseSubmissionService(PurchaseQueryService queries,
+            com.bethere.observation.PurchaseProcessingMetrics processing,
             RedisReservationStore reservations, PurchaseEntryIndex index, PurchaseEntryReads reads,
             SessionEntryRecoveryJob recovery,
             OrderLockProducer producer, PurchaseHandoff handoff,
             PurchaseRateControlJob admission, Clock clock, PurchasePipelineMetrics metrics) {
         this.queries = queries;
-        this.registration = registration;
+        this.processing = processing;
         this.reservations = reservations;
         this.index = index;
         this.reads = reads;
@@ -104,7 +105,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     }
 
     /**
-     * 查回已有申请，或经 Redis 预占后登记新的受理事实。
+     * 查回已有申请，或经 Redis 预占后同步交给 Broker 刷盘。
      * @param command 本次购票请求及其已认证的归属
      * @param retry 是否还有一次重查并发同号的机会
      * @return 已知受理结果或下一次原号核实所需的状态
@@ -253,7 +254,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
                 PurchaseEvent event = held.newlyReserved() ? PurchaseEvent.NEW_RESERVATION : PurchaseEvent.REPLAY;
                 metrics.recordPurchase(event);
                 observeEntry(command, event.name());
-                if (handoff.broker() && held.newlyReserved()) {
+                if (held.newlyReserved()) {
                     yield send(command.atOriginalArrival(held.arrivedAt()), held.reservation(), redisServerId);
                 }
                 yield register(command.atOriginalArrival(held.arrivedAt()), held.reservation(), redisServerId);
@@ -292,7 +293,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     }
 
     /**
-     * 凭主库基线只读核实原占用。命中后由登记事务持锁复核，查无时再次确认主库基线仍有效。
+     * 凭主库基线只读核实原占用。命中后复用确认或按原号同步补投，查无时再次确认主库基线仍有效。
      * @param command 原号核实命令
      * @param version 主库当前场次版本
      * @param redisServerId 对应的 Redis 实例基线
@@ -333,46 +334,23 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     }
 
     /**
-     * 原号重提及到期巡检先复用已确认的承诺，主库档只为首建申请安排首投。
+     * 原号重提及到期巡检先复用已确认的承诺，尚无确认时按原始到达时间同步投递。
      * @param command 归属已认证的本次提交
      * @param reservation Redis 持有的原版占用
      * @param redisServerId Lua 执行时已核实的实例基线
-     * @return 主库已知的接受或拒绝原因
+     * @return 确认结果或待核实原因
      */
     @Override
     public PurchaseSubmissionResult register(SubmitPurchaseCommand command, PurchaseReservation reservation,
             String redisServerId) {
-        if (handoff.broker()) {
-            try {
-                if (index.brokerConfirmed(reservation, redisServerId)) {
-                    return pending(reservation);
-                }
-            } catch (ResultUnavailableException unavailable) {
-                return PurchaseSubmissionResult.Problem.OUTCOME_UNKNOWN;
+        try {
+            if (index.brokerConfirmed(reservation, redisServerId)) {
+                return pending(reservation);
             }
-            return send(command, reservation, redisServerId);
+        } catch (ResultUnavailableException unavailable) {
+            return PurchaseSubmissionResult.Problem.OUTCOME_UNKNOWN;
         }
-        return switch (registration.accept(command, reservation, redisServerId)) {
-            case PurchaseRegistrationService.Registered registered -> {
-                if (registered.firstAcceptance()) {
-                    if (experiment != null) {
-                        experiment.event("accepted", "requestId", command.requestId());
-                    }
-                    producer.enqueueFirst(new OrderLockMessage(command.requestId()));
-                }
-                yield new PurchaseSubmissionResult.Recorded(registered.purchase());
-            }
-            case PurchaseRegistrationService.Problem problem -> {
-                if (problem == PurchaseRegistrationService.Problem.REQUEST_CONFLICT) {
-                    LOGGER.atWarn().addKeyValue("reservation", reservation).log("保留与主库归属不符的活跃预占");
-                }
-                yield switch (problem) {
-                    case ENTRY_CHANGED -> PurchaseSubmissionResult.Problem.ENTRY_NOT_READY;
-                    case RESERVATION_UNVERIFIED -> PurchaseSubmissionResult.Problem.OUTCOME_UNKNOWN;
-                    default -> PurchaseSubmissionResult.Problem.valueOf(problem.name());
-                };
-            }
-        };
+        return send(command, reservation, redisServerId);
     }
 
     /**
@@ -393,6 +371,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
                     "sendNs", System.nanoTime() - started);
         }
         if (result == OrderLockProducer.SendResult.CONFIRMED) {
+            processing.recordAcceptance(id, command.arrivedAt());
             if (experiment != null) {
                 experiment.event("accepted", "requestId", id);
             }

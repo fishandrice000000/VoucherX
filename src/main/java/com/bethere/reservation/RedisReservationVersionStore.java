@@ -84,6 +84,13 @@ public interface RedisReservationVersionStore {
     boolean stopNewReservations(SessionVersion version, String serverId) throws ResultUnavailableException;
 
     /**
+     * 无法证明全局原号目录完整时，撤销阴性放行和在建过滤器租约。
+     * @param serverId 本次确认失信的当前实例
+     * @throws ResultUnavailableException 实例变化或停占无法确认
+     */
+    void blockUntrustedDirectory(String serverId) throws ResultUnavailableException;
+
+    /**
      * 在已停新占的同版同实例上遍历持有人。跨页消失的成员已经结清。
      * @param version 当前暂停的版本
      * @param serverId 主库认可的实例
@@ -99,7 +106,7 @@ public interface RedisReservationVersionStore {
      * @param next 下一页游标，零表示扫描完成
      * @param requests 本页仍占有名额的原号
      */
-    record PausedHolds(String next, List<UUID> requests) {
+    record PausedHolds(String next, List<PurchaseReservation> requests) {
     }
 
     /**

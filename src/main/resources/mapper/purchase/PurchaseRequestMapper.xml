@@ -16,11 +16,7 @@
             <arg name="reservation" resultMap="reservation" javaType="com.bethere.reservation.PurchaseReservation"/>
             <arg name="arrivedAt" column="arrived_at" javaType="java.time.Instant"
                  typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
-            <arg name="acceptedAt" column="accepted_at" javaType="java.time.Instant"
-                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
             <arg name="status" column="status" javaType="com.bethere.purchase.PurchaseStatus"/>
-            <arg name="nextRetryAt" column="next_retry_at" javaType="java.time.Instant"
-                 typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
             <arg name="completedAt" column="completed_at" javaType="java.time.Instant"
                  typeHandler="com.bethere.session.EpochInstantTypeHandler"/>
             <arg name="failureReason" column="failure_reason" javaType="com.bethere.purchase.PurchaseFailureReason"/>
@@ -28,120 +24,19 @@
     </resultMap>
 
     <select id="scanFilterIds" resultType="string">
-        SELECT BIN_TO_UUID(request_id) FROM purchase_request
-        <if test="after != null">WHERE request_id > UUID_TO_BIN(#{after})</if>
-        ORDER BY request_id LIMIT #{limit}
+        SELECT BIN_TO_UUID(purchase_request_id) FROM ticket_order
+        <if test="after != null">WHERE purchase_request_id > UUID_TO_BIN(#{after})</if>
+        ORDER BY purchase_request_id LIMIT #{limit}
     </select>
-
-    <sql id="pointRead">
-        SELECT request_id, session_id, account_id, reservation_version, arrived_at, accepted_at,
-               status, next_retry_at, completed_at, failure_reason
-        FROM purchase_request
-        WHERE request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
-    </sql>
 
     <select id="findById" resultMap="purchase">
-        <include refid="pointRead"/>
+        SELECT purchase_request_id AS request_id, session_id, account_id, reservation_version, arrived_at,
+               CASE status WHEN 'LOCK_FAILED' THEN 'FAILED' WHEN 'REQUEST_CLOSED' THEN 'CLOSED'
+                    ELSE 'SUCCEEDED' END AS status, lock_decided_at AS completed_at, failure_reason
+        FROM ticket_order WHERE purchase_request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
     </select>
-
-    <select id="lockById" resultMap="purchase" flushCache="true" useCache="false">
-        <include refid="pointRead"/>
-        FOR UPDATE
-    </select>
-
-    <insert id="insertPending">
-        INSERT INTO purchase_request
-        (request_id, session_id, account_id, reservation_version, arrived_at, accepted_at, status, next_retry_at)
-        VALUES (
-            #{reservation.requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler},
-            #{reservation.sessionId}, #{reservation.userId}, #{reservation.reservationVersion},
-            #{arrivedAt,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
-            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>, 'PENDING',
-            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
-              + #{firstCheckDelay.seconds} + #{firstCheckDelay.nano} * 0.000000001
-        )
-    </insert>
-
-    <insert id="insertPendingBatch">
-        INSERT INTO purchase_request
-        (request_id, session_id, account_id, reservation_version, arrived_at, accepted_at, status, next_retry_at)
-        VALUES
-        <foreach collection="items" item="item" separator=",">
-            (
-            #{item.reservation.requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler},
-            #{item.reservation.sessionId}, #{item.reservation.userId}, #{item.reservation.reservationVersion},
-            #{item.command.arrivedAt,jdbcType=DECIMAL,typeHandler=com.bethere.session.EpochInstantTypeHandler},
-            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>, 'PENDING',
-            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
-              + #{firstCheckDelay.seconds} + #{firstCheckDelay.nano} * 0.000000001
-            )
-        </foreach>
-    </insert>
-
-    <select id="countPendingBeforeVersion" resultType="long" flushCache="true" useCache="false">
-        SELECT COUNT(*) FROM purchase_request
-        WHERE session_id = #{sessionId} AND status = 'PENDING' AND reservation_version &lt; #{targetVersion}
-    </select>
-
-    <update id="markSucceeded">
-        UPDATE purchase_request
-        SET status = 'SUCCEEDED', next_retry_at = NULL,
-            completed_at = <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
-        WHERE request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
-          AND status = 'PENDING'
-    </update>
-
-    <update id="markFailed">
-        UPDATE purchase_request
-        SET status = 'FAILED', failure_reason = #{reason},
-            winning_request_id = #{winner,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}, next_retry_at = NULL,
-            completed_at = <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
-        WHERE request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
-          AND status = 'PENDING'
-    </update>
-
     <select id="winningRequest" resultType="java.util.UUID">
-        SELECT winning_request_id FROM purchase_request
-        WHERE request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
-    </select>
-    <select id="findDue" resultType="java.util.UUID" flushCache="true" useCache="false">
-        SELECT request_id
-        FROM purchase_request
-        WHERE status = 'PENDING' AND next_retry_at &lt;= <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
-        ORDER BY next_retry_at, request_id
-        LIMIT #{limit}
-    </select>
-
-    <update id="postponeIfDue">
-        UPDATE purchase_request
-        SET next_retry_at = <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
-                            + #{delay.seconds} + #{delay.nano} * 0.000000001
-        WHERE request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
-          AND status = 'PENDING'
-          AND next_retry_at &lt;= <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/>
-    </update>
-    <resultMap id="totals" type="com.bethere.purchase.PurchaseRequestMapper$Totals">
-        <constructor>
-            <arg name="accepted" column="accepted" javaType="_long"/>
-            <arg name="completed" column="completed" javaType="_long"/>
-        </constructor>
-    </resultMap>
-
-    <select id="readTotals" resultMap="totals">
-        SELECT COUNT(*) AS accepted, COUNT(CASE WHEN status IN ('SUCCEEDED', 'FAILED') THEN 1 END) AS completed
-        FROM purchase_request WHERE status IN ('PENDING', 'SUCCEEDED', 'FAILED')
-    </select>
-    <resultMap id="pendingAge" type="com.bethere.purchase.PurchaseRequestMapper$PendingAge">
-        <constructor>
-            <arg name="requestId" column="request_id" javaType="java.util.UUID"
-                 typeHandler="com.bethere.purchase.PurchaseRequestIdTypeHandler"/>
-            <arg name="ageMillis" column="age_millis" javaType="_long"/>
-        </constructor>
-    </resultMap>
-    <select id="findOldestPending" resultMap="pendingAge">
-        SELECT request_id, FLOOR(GREATEST(0,
-            <include refid="com.bethere.common.MySqlTime.nowEpochSeconds"/> - accepted_at) * 1000) AS age_millis
-        FROM purchase_request WHERE status = 'PENDING'
-        ORDER BY accepted_at, request_id LIMIT 1
+        SELECT winning_request_id FROM ticket_order
+        WHERE purchase_request_id = #{requestId,jdbcType=BINARY,typeHandler=com.bethere.purchase.PurchaseRequestIdTypeHandler}
     </select>
 </mapper>

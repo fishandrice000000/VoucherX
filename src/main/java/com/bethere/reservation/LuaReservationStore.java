@@ -626,9 +626,11 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
         if (!page[0].matches("[0-9]+")) {
             throw untrusted("paused-holds");
         }
-        var members = new ArrayList<UUID>();
+        var members = new ArrayList<PurchaseReservation>();
         for (int index = 1; index < page.length; index++) {
-            members.add(UUID.fromString(page[index]));
+            String[] owner = page[index].split(":", 2);
+            members.add(new PurchaseReservation(version.sessionId(), version.reservationVersion(),
+                    Long.parseLong(owner[0]), UUID.fromString(owner[1])));
         }
         return new PausedHolds(page[0], List.copyOf(members));
     }
@@ -654,6 +656,18 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     @Override
     public boolean stopNewReservations(SessionVersion version, String serverId) throws ResultUnavailableException {
         return "STOPPED".equals(versionCall("stop", version, serverId));
+    }
+
+    /**
+     * 封住全局过滤器，防止已在重建中的旧租约覆盖核账状态。
+     * @param serverId 当前 Redis 进程
+     * @throws ResultUnavailableException 切换进程或 Lua 结果未知
+     */
+    @Override
+    public void blockUntrustedDirectory(String serverId) throws ResultUnavailableException {
+        if (!"STOPPED".equals(call("index-block", serverId))) {
+            throw untrusted("index-block");
+        }
     }
 
     /**

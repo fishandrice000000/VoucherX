@@ -32,7 +32,7 @@ final class PurchaseHandoffTest {
         String application = signer.encode(hold, arrival, "redis-a");
         var decoded = signer.decode(id, application);
         assertThat(decoded.hold()).isEqualTo(hold);
-        assertThat(decoded.command().arrivedAt()).isEqualTo(arrival);
+        assertThat(decoded.arrived()).isEqualTo(arrival);
         assertThat(decoded.server()).isEqualTo("redis-a");
         String receipt = signer.receipt(87, id, 21);
         assertThat(signer.verifiedSession(87, id, receipt)).isEqualTo(21L);
@@ -46,7 +46,7 @@ final class PurchaseHandoffTest {
         assertThatThrownBy(() -> signer.decode(UUID.randomUUID(), application))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new PurchaseHandoff("broker", "short")).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new PurchaseHandoff("mysql", "").decode(id, application))
+        assertThatThrownBy(() -> new PurchaseHandoff("", "").decode(id, application))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -59,8 +59,8 @@ final class PurchaseHandoffTest {
         var producer = mock(OrderLockProducer.class);
         var index = mock(PurchaseEntryIndex.class);
         var queries = mock(PurchaseQueryService.class);
-        var registration = mock(PurchaseRegistrationService.class);
-        var service = new DefaultPurchaseSubmissionService(queries, registration, null, index, null, null,
+        var processing = mock(com.bethere.observation.PurchaseProcessingMetrics.class);
+        var service = new DefaultPurchaseSubmissionService(queries, processing, null, index, null, null,
                 producer, signer, null, Clock.systemUTC(), null);
         var message = new OrderLockMessage(hold.requestId());
         var command = new SubmitPurchaseCommand(87, 21, hold.requestId(), arrival, true);
@@ -75,7 +75,8 @@ final class PurchaseHandoffTest {
         doThrow(new ResultUnavailableException(new IllegalStateException("测试断线"))).when(index).confirmBroker(hold,
                 "redis-a");
         assertThat(service.register(command, hold, "redis-a")).isInstanceOf(PurchaseSubmissionResult.Recorded.class);
-        verifyNoInteractions(queries, registration);
+        verifyNoInteractions(queries);
+        verify(processing).recordAcceptance(hold.requestId(), arrival);
         verify(producer, times(3)).sendApplication(eq(message), anyString());
     }
 }

@@ -43,12 +43,28 @@ public interface TicketOrderMapper {
      * 在已取得目标桶行锁后用同一条 SQL 固化成交价、主库锁票时刻与截止。剩余时间不足时不建单。
      * @param orderId 新分配的订单号
      * @param source 申请号、场次和账号
+     * @param arrivedAt 预占时的原始到达时间
      * @param bucketNo 已经扣减的桶
      * @param window 支付时长，单位秒
      * @return 成功建单为一，距离最晚入场不足完整付款时长为零
      */
     int insertIfPayable(@Param("orderId") long orderId, @Param("source") PurchaseReservation source,
-            @Param("bucketNo") int bucketNo, @Param("window") BigDecimal window);
+            @Param("arrivedAt") java.time.Instant arrivedAt, @Param("bucketNo") int bucketNo,
+            @Param("window") BigDecimal window);
+
+    /**
+     * 记录一笔未取得资格或库存的最终裁决，禁止生成付款或归还义务。
+     * @param id 唯一内部编号
+     * @param source 原占用
+     * @param arrivedAt 首次到达时间
+     * @param reason 业务失败原因
+     * @param winner 限购竞争时原胜方，否则为空
+     * @return 本次新增的失败记录数
+     */
+    int insertFailure(@Param("id") long id, @Param("source") PurchaseReservation source,
+            @Param("arrivedAt") java.time.Instant arrivedAt,
+            @Param("reason") com.bethere.purchase.PurchaseFailureReason reason,
+            @Param("winner") UUID winner);
 
     /**
      * 在扣桶前按数据库时钟初查剩余付款时间，同时用于申请锁等待结束后的资格复核。

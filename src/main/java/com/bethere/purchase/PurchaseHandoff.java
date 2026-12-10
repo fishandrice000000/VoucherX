@@ -26,25 +26,20 @@ public final class PurchaseHandoff {
     private final SecretKeySpec key;
 
     /**
-     * 读取部署选择和独立密钥。默认路径无需为消息增加签名。
-     * @param mode mysql 或 broker
-     * @param secret 跨重启保存的高熵密钥
-     * @throws IllegalArgumentException 模式错误或持久受理缺少足够长度的密钥
+     * 校验独立签名密钥，未配置消息服务的离线组件可以不签发凭证。
+     * @param nameserver 消息路由地址
+     * @param secret 跨重启保留的独立高熵密钥
+     * @throws IllegalArgumentException 启用消息服务却缺少足够长度的密钥
      */
-    public PurchaseHandoff(@Value("${bethere.purchase.handoff}") String mode,
+    public PurchaseHandoff(@Value("${bethere.purchase.delivery.nameserver:}") String nameserver,
             @Value("${bethere.purchase.receipt-secret:}") String secret) {
-        if ("mysql".equals(mode)) {
+        if (nameserver.isBlank() && secret.isBlank()) {
             key = null;
-        } else if ("broker".equals(mode) && secret.strip().getBytes(StandardCharsets.UTF_8).length >= 32) {
+        } else if (secret.strip().getBytes(StandardCharsets.UTF_8).length >= 32) {
             key = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
         } else {
-            throw new IllegalArgumentException("受理模式须为 mysql 或 broker，broker 须提供至少 32 字节独立密钥");
+            throw new IllegalArgumentException("同步受理须提供至少 32 字节独立密钥");
         }
-    }
-
-    /** @return 当前是否由单 Broker 同步刷盘后向用户承诺受理 */
-    public boolean broker() {
-        return key != null;
     }
 
     /**
@@ -66,7 +61,7 @@ public final class PurchaseHandoff {
      * @return 验证通过时的场次，否则为空
      */
     public Long verifiedSession(long user, UUID id, String value) {
-        if (!broker() || value == null || value.length() > 80 || !value.startsWith("r1.")) {
+        if (key == null || value == null || value.length() > 80 || !value.startsWith("r1.")) {
             return null;
         }
         int end = value.indexOf('.', 3);
@@ -82,7 +77,7 @@ public final class PurchaseHandoff {
     }
 
     /**
-     * 序列化完整原占用，签名涵盖消息体原号与全部登记字段。
+     * 序列化完整原占用，签名涵盖消息体原号与全部资格字段。
      * @param reservation 可信原占用
      * @param arrived 首次成功预占使用的服务端到达时刻
      * @param server 实际执行预占的 Redis 进程标识
@@ -102,7 +97,7 @@ public final class PurchaseHandoff {
      * @throws IllegalArgumentException 当前模式不接收完整消息或签名、字段不合法
      */
     public Application decode(UUID id, String value) {
-        if (!broker() || value == null || value.length() > 512) {
+        if (key == null || value == null || value.length() > 512) {
             throw new IllegalArgumentException("无法验证完整申请");
         }
         String[] p = value.split("[|]", -1);
@@ -152,12 +147,5 @@ public final class PurchaseHandoff {
      * @param server 预占时的 Redis 实例
      */
     public record Application(PurchaseReservation hold, Instant arrived, String server) {
-        /**
-         * 使用原到达时刻复核售票资格，不经过新预占入口。
-         * @return 原号登记命令
-         */
-        public SubmitPurchaseCommand command() {
-            return new SubmitPurchaseCommand(hold.userId(), hold.sessionId(), hold.requestId(), arrived, true);
-        }
     }
 }

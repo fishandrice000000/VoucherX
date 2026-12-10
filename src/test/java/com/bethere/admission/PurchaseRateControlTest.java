@@ -17,8 +17,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.dao.QueryTimeoutException;
 
 import com.bethere.admission.RedisRateLimitStore.AppliedRate;
-import com.bethere.purchase.PurchaseRequestMapper;
-import com.bethere.purchase.PurchaseRequestMapper.Totals;
+import com.bethere.observation.PurchaseProcessingMetrics;
+import com.bethere.observation.PurchaseProcessingMetrics.Totals;
 import com.bethere.common.ResultUnavailableException;
 import com.bethere.observation.PurchasePipelineMetrics;
 import com.bethere.observation.TicketMetrics.PurchaseEvent;
@@ -74,7 +74,7 @@ final class PurchaseRateControlTest {
         fixture.sample(0, 0);
         fixture.sample(0, 0);
         AdmissionSnapshot previous = fixture.control.latestSnapshot().orElseThrow();
-        when(fixture.requests.readTotals()).thenThrow(new QueryTimeoutException("测试中断采样"));
+        when(fixture.requests.totals()).thenThrow(new QueryTimeoutException("测试中断采样"));
         fixture.control.sampleAndAdjust();
         assertThat(fixture.control.latestSnapshot()).contains(previous);
 
@@ -95,7 +95,7 @@ final class PurchaseRateControlTest {
      * @throws ResultUnavailableException 测试中的调速存储无法提供预期结果
      */
     @ParameterizedTest
-    @CsvSource({ "false,mysql", "true,mysql", "false,redis-read", "true,redis-read",
+    @CsvSource({ "false,counter", "true,counter", "false,redis-read", "true,redis-read",
             "false,redis-apply", "true,redis-apply" })
     void expiryDuringDependencyCallRequiresTwoNewWindows(boolean adaptive, String waitingAt)
             throws ResultUnavailableException {
@@ -109,9 +109,9 @@ final class PurchaseRateControlTest {
         fixture.time.set(expiry.minusSeconds(1));
         Instant returnedAt = expiry.plusSeconds(1);
         switch (waitingAt) {
-            case "mysql" -> when(fixture.requests.readTotals()).thenAnswer(call -> {
+            case "counter" -> when(fixture.requests.totals()).thenAnswer(call -> {
                 fixture.time.set(returnedAt);
-                return new Totals(0, 0);
+                return new Totals(0, 0, 0, 0);
             });
             case "redis-read" -> when(fixture.rates.current()).thenAnswer(call -> {
                 fixture.time.set(returnedAt);
@@ -144,8 +144,11 @@ final class PurchaseRateControlTest {
 
         /** 下次采样的观察时刻。 */
         private final AtomicReference<Instant> time = new AtomicReference<>(Instant.parse("2026-11-28T00:00:00Z"));
-        /** 主库累计计数查询。 */
-        private final PurchaseRequestMapper requests = mock(PurchaseRequestMapper.class);
+        /** 本进程累计计数。 */
+        private final PurchaseProcessingMetrics requests = mock(PurchaseProcessingMetrics.class);
+        /** 原子读取真实在途数量的替身。 */
+        private final com.bethere.reservation.PurchaseEntryIndex index = mock(
+                com.bethere.reservation.PurchaseEntryIndex.class);
         /** 暴露实际拒绝来源的入口计数。 */
         private final PurchasePipelineMetrics metrics = new PurchasePipelineMetrics(
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Clock.systemUTC());
@@ -202,7 +205,7 @@ final class PurchaseRateControlTest {
                 return applied.get();
             });
             control = new DefaultPurchaseRateControl(requests, clock, redis, config, new BacklogAimdRatePolicy(config),
-                    rates, metrics, new com.bethere.purchase.PurchaseHandoff("mysql", ""), null);
+                    rates, metrics, index);
         }
 
         /**
@@ -211,7 +214,12 @@ final class PurchaseRateControlTest {
          * @param completed 累计完成数
          */
         void sample(long accepted, long completed) {
-            org.mockito.Mockito.doReturn(new Totals(accepted, completed)).when(requests).readTotals();
+            try {
+                org.mockito.Mockito.doReturn(accepted - completed).when(index).holdCount();
+            } catch (com.bethere.common.ResultUnavailableException unexpected) {
+                throw new AssertionError(unexpected);
+            }
+            org.mockito.Mockito.doReturn(new Totals(accepted, completed, 0, 0)).when(requests).totals();
             control.sampleAndAdjust();
             time.updateAndGet(now -> now.plusSeconds(1));
         }

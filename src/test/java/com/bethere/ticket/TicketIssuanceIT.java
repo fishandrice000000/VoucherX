@@ -184,15 +184,13 @@ final class TicketIssuanceIT {
         jdbc.update("INSERT INTO inventory_bucket(session_id,bucket_no,remaining_quantity) VALUES(?,0,1),(?,1,0)",
                 id, id);
         String request = java.util.UUID.randomUUID().toString();
-        jdbc.update("""
-                INSERT INTO purchase_request(request_id, session_id, account_id, reservation_version,
-                        arrived_at, accepted_at, status, completed_at) VALUES(UUID_TO_BIN(?),?,3,1,?,?,'SUCCEEDED',?)
-                """, request, id, now - 720, now - 719, now - 650);
-        jdbc.update("""
-                INSERT INTO ticket_order(id, purchase_request_id, session_id, account_id, source_bucket_no, price_cents,
-                    locked_at, payment_window_seconds, payment_deadline, status)
-                VALUES(?,UUID_TO_BIN(?),?,3,1,18000,?,600,?,?)
-                """, id, request, id, now - 650, now - 50, status);
+        jdbc.update(
+                """
+                        INSERT INTO ticket_order(reservation_version,arrived_at,lock_decided_at,id, purchase_request_id, session_id, account_id, source_bucket_no, price_cents,
+                            locked_at, payment_window_seconds, payment_deadline, status)
+                        VALUES(1,1,2,?,UUID_TO_BIN(?),?,3,1,18000,?,600,?,?)
+                        """,
+                id, request, id, now - 650, now - 50, status);
         if (received > 0) {
             jdbc.update("""
                     INSERT INTO ticket_payment(payment_id, order_id, amount_cents, deadline, transaction_id,

@@ -52,6 +52,14 @@ public interface PurchaseRequestMapper {
             @Param("firstCheckDelay") Duration firstCheckDelay);
 
     /**
+     * 在同一个语句内写入所有已通过场次校验的申请，遇到重复主键让事务整体回滚。
+     * @param items 包含原号、归属和原始到达时刻的非空批次
+     * @param firstCheckDelay 相对数据库受理时刻的首次补发间隔
+     */
+    void insertPendingBatch(@Param("items") List<RegistrationQueue.Item> items,
+            @Param("firstCheckDelay") Duration firstCheckDelay);
+
+    /**
      * 仅将仍待处理的行置为成功并记录完成时间、清除下次补发时间，未命中时锁票服务回滚本次扣桶和建单。
      *
      * @param requestId 刚刚成功创建来源订单的申请号

@@ -205,3 +205,5 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 锁票可通过 `--lock-order-resources THREADS CONNECTIONS` 单独覆盖。`consumer-profile.json` 保存三组覆盖值，`runtime.json` 和 `queue-progress.jsonl` 用于核对生效池容量和 SDK 订阅线程数。[单场启动参数](../remote-test/README.md#票务性能实验设施)
 
 bt-002 正式第 1 场支持 `--fixed-admission-rate 150` 覆盖平台固定入口速率。发生器继续回放同一批逐笔到达，评分从部署请求核对实际速率。未覆盖的历史场沿用 210/s，其他试次仍按原计划评分。
+
+bt-002 健康固定侧正式第 1 场可追加 `--registration-mode adaptive`，专场使用 2 个购票写线程、每批最多 32 笔、等待上限 256。用 `--registration-mode single` 切回逐笔事务。评分对照请求与启动快照的四个配置值。省略时沿用应用默认值，历史归档不强制补字段。合批成功事件 `acceptance_batch` 按原号给出排队纳秒数，按批给出事务、Spring 提交阶段和从事务回调开始至事务退出的近似持连接时长。评分报告的 `metrics.registrationBatches` 按提交时刻取正式窗，按笔统计排队时间，按批统计提交耗时，连接占用总和除以该窗批内笔数。全场另核对首受理与批内原号，逐笔降级的受理不计入合批次数。

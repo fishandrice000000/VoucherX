@@ -30,6 +30,29 @@ class ConsumerResources(unittest.TestCase):
         self.assertEqual("500", expected_settings(trial_config("bt-003", 1))[key])
         self.assertNotIn(key, frozen["app"])
 
+    def test_registration_budget_is_checked_only_when_requested(self):
+        from bt_score_environment import expected_settings
+        frozen = trial_config("bt-002", 1)
+        requested = {"bethere.purchase.registration." + key: value for key, value in
+                     (("mode", "adaptive"), ("workers", 2), ("max-batch-size", 32), ("queue-capacity", 256))}
+        self.assertTrue(requested.items() <= expected_settings(frozen, requested).items())
+        self.assertTrue(requested.keys().isdisjoint(expected_settings(frozen)))
+
+    def test_batch_summary_uses_commit_window_and_per_request_denominator(self):
+        from bt_score_environment import registration_batches
+        rows = [dict(atNs=at, requestIds=ids, queueNs=wait, transactionNs=10 * MS,
+                     commitNs=8 * MS, connectionNs=9 * MS)
+                for at, ids, wait in [(0, ["a", "b"], [MS, 3 * MS]), (NS, ["c"], [2 * MS]), (2 * NS, ["d"], [0])]]
+        result = registration_batches({"acceptance_batch": rows,
+                                       "accepted": [{"requestId": x} for x in "abcde"]}, 0, 2 * NS)
+        self.assertEqual((2, 1, 3), (result["commits"], result["commitsPerSecond"], result["requests"]))
+        self.assertEqual(1.5, result["batchSize"]["mean"])
+        self.assertEqual(2, result["queueMs"]["mean"])
+        self.assertEqual(8, result["commitMs"]["p99"])
+        self.assertEqual(6, result["connectionMsPerRequest"])
+        self.assertEqual(1, result["allPhases"]["acceptedOutsideBatches"])
+        self.assertIsNone(registration_batches({}, 0, NS)["connectionMsPerRequest"])
+
     def test_isolated_groups_and_filtered_queue_tails(self):
         from bt_consumer_resources import profile_settings, ready, pending, subscriptions, pools_ready
         settings = profile_settings("isolated")

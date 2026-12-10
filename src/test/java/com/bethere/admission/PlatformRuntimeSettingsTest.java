@@ -9,6 +9,7 @@ import com.bethere.order.OrderPaymentWindow;
 import com.bethere.order.lock.LockDeliveryProperties;
 import com.bethere.payment.PaymentSettings;
 import com.bethere.purchase.PurchaseProcessingProperties;
+import com.bethere.purchase.RegistrationSettings;
 import com.bethere.reservation.RedisPurchaseProperties;
 import com.bethere.reservation.PendingCacheSettings;
 import com.bethere.session.PublicationInventorySettings;
@@ -52,6 +53,8 @@ class PlatformRuntimeSettingsTest {
                 .thenReturn(bind.bindOrCreate("bethere.purchase.delivery", LockDeliveryProperties.class));
         when(app.getBean(PendingCacheSettings.class))
                 .thenReturn(bind.bindOrCreate("bethere.lookup.pending-cache", PendingCacheSettings.class));
+        when(app.getBean(RegistrationSettings.class))
+                .thenReturn(bind.bindOrCreate("bethere.purchase.registration", RegistrationSettings.class));
         when(app.getBean(PurchaseProcessingProperties.class))
                 .thenReturn(bind.bindOrCreate("bethere.purchase", PurchaseProcessingProperties.class));
         when(app.getBean(PublicationInventorySettings.class))
@@ -81,6 +84,10 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.breaker.new-payment.cooldown").asString()).isEqualTo("PT7S");
             assertThat(values.get("bethere.recovery.issue-ticket.first-check-delay").asString()).isEqualTo("PT5S");
             assertThat(values.get("bethere.payment.reconcile.concurrency").asInt()).isEqualTo(4);
+            assertThat(values.get("bethere.purchase.registration.mode").asString()).isEqualTo("single");
+            assertThat(values.get("bethere.purchase.registration.workers").asInt()).isEqualTo(2);
+            assertThat(values.get("bethere.purchase.registration.max-batch-size").asInt()).isEqualTo(32);
+            assertThat(values.get("bethere.purchase.registration.queue-capacity").asInt()).isEqualTo(256);
             assertThat(values.get("spring.datasource.hikari.maximum-pool-size").asInt()).isEqualTo(29);
         }
     }

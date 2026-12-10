@@ -109,7 +109,11 @@ final class PurchaseProcessingIT {
 
     /** 执行场次验证和申请写入的受理服务。 */
     @Autowired
-    private PurchaseRegistrationService registration;
+    private MySqlPurchaseRegistrationService registration;
+
+    /** 按生效模式拦截受理实际执行的插入语句。 */
+    @Autowired
+    private RegistrationSettings settings;
 
     /** 交付配置中的初始补发和行锁等待设置。 */
     @Autowired
@@ -249,6 +253,81 @@ final class PurchaseProcessingIT {
         assertThat(terminal.completedAt()).isNotNull();
     }
 
+    /** 跨场次三笔只执行一次插入，同场只取一次共享锁，原号与补发时间不变。 */
+    @Test
+    void insertsSeveralRequestsWithOneStatement() {
+        long first = publishOpen(3, 1, WINDOW_END);
+        long second = publishOpen(3, 1, WINDOW_END);
+        var a = reservation(second, 100);
+        var b = reservation(first, 101);
+        var c = reservation(second, 102);
+        var locks = new java.util.ArrayList<Long>();
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        probe.on(TicketSessionMapper.class, "findForShare", operation -> {
+            Object params = operation.getArgs()[1];
+            locks.add((Long) (params instanceof java.util.Map<?, ?> map ? map.get("param1") : params));
+            return operation.proceed();
+        });
+        probe.on(PurchaseRequestMapper.class, "insertPendingBatch", operation -> {
+            writes.incrementAndGet();
+            return operation.proceed();
+        });
+        assertThat(registration.registerBatch(List.of(item(a), item(b), item(c))))
+                .containsExactly(registered(a, true), registered(b, true), registered(c, true));
+        assertThat(locks).containsExactly(first, second);
+        assertThat(writes.get()).isOne();
+        for (var reservation : List.of(a, b, c)) {
+            var row = requests.findById(reservation.requestId()).orElseThrow();
+            assertThat(row.reservation()).isEqualTo(reservation);
+            assertThat(row.arrivedAt()).isEqualTo(ARRIVED_AT);
+            assertThat(row.nextRetryAt()).isEqualTo(row.acceptedAt().plus(properties.firstCheckDelay()));
+        }
+    }
+
+    /** 重复键整批回滚再逐笔处理，过期实例的凭据也不能影响同批有效申请。 */
+    @Test
+    void isolatesDuplicateAndStaleRows() {
+        long session = publishOpen(3, 1, WINDOW_END);
+        var a = reservation(session, 100);
+        var b = reservation(session, 101);
+        var c = reservation(session, 102);
+        assertThat(registration.registerBatch(List.of(item(a), item(a), item(b))))
+                .containsExactly(registered(a, true), registered(a, false), registered(b, true));
+        var stale = new RegistrationQueue.Item(item(c).command(), c, "stale", System.nanoTime());
+        assertThat(registration.registerBatch(List.of(item(a), stale)))
+                .containsExactly(registered(a, false), Problem.RESERVATION_UNVERIFIED);
+        assertThat(requests.findById(c.requestId())).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM purchase_request", Integer.class)).isEqualTo(2);
+    }
+
+    /** 同一多行写入的提交回执丢失时，所有申请共同提交或共同回滚，后续只能按原号确认。 */
+    @Test
+    void resolvesLostBatchCommitWithoutBlindRetry() {
+        long session = publishOpen(3, 1, WINDOW_END);
+        var a = reservation(session, 100);
+        var b = reservation(session, 101);
+        var batch = List.of(item(a), item(b));
+        dataSource.faultOnNextTransaction(Fault.ROLLED_BACK_WITHOUT_ACK);
+        assertThat(registration.registerBatch(batch)).containsExactly(Problem.OUTCOME_UNKNOWN, Problem.OUTCOME_UNKNOWN);
+        assertThat(requests.findById(a.requestId())).isEmpty();
+        assertThat(requests.findById(b.requestId())).isEmpty();
+        dataSource.faultOnNextTransaction(Fault.COMMITTED_WITHOUT_ACK);
+        assertThat(registration.registerBatch(batch)).containsExactly(Problem.OUTCOME_UNKNOWN, Problem.OUTCOME_UNKNOWN);
+        assertThat(accept(a, ARRIVED_AT)).isEqualTo(registered(a, false));
+        assertThat(accept(b, ARRIVED_AT)).isEqualTo(registered(b, false));
+    }
+
+    /**
+     * 以原始预占和固定到达时间构造一笔经过身份核验的登记。
+     * @param reservation 由测试场次和用户创建的可信预占
+     * @return 可参与合批的登记凭据
+     */
+    private RegistrationQueue.Item item(PurchaseReservation reservation) {
+        var command = new SubmitPurchaseCommand(reservation.userId(), reservation.sessionId(),
+                reservation.requestId(), ARRIVED_AT, false);
+        return new RegistrationQueue.Item(command, reservation, REDIS_SERVER_ID, System.nanoTime());
+    }
+
     /**
      * 并发登记同一号，确认只有一个写入首次受理，另一方查回同一份记录。
      *
@@ -342,11 +421,13 @@ final class PurchaseProcessingIT {
         PurchaseReservation request = reservation(sessionId, 100);
         CountDownLatch readyToInsert = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        probe.on(PurchaseRequestMapper.class, "insertPending", operation -> {
-            readyToInsert.countDown();
-            assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
-            return operation.proceed();
-        });
+        probe.on(PurchaseRequestMapper.class, settings.mode() == RegistrationSettings.Mode.ADAPTIVE
+                ? "insertPendingBatch"
+                : "insertPending", operation -> {
+                    readyToInsert.countDown();
+                    assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+                    return operation.proceed();
+                });
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             Future<Acceptance> pending = workers.submit(() -> accept(request, ARRIVED_AT));
             assertThat(readyToInsert.await(4, TimeUnit.SECONDS)).isTrue();

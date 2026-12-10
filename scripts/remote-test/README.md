@@ -127,3 +127,5 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 锁票组也可用 `--lock-order-resources 48 48` 覆盖线程数与连接上限。三个消费组均为 48/48、前台三池为 48/96/32 时，含验票池的总上限为 324，平台 MySQL 上限为 360。消费池最小空闲依次为 10/5/5。
 
 在 bt-002 正式第 1 场追加 `--fixed-admission-rate 150`，只把平台每秒补充的令牌数改为 150。省略时沿用 210。该参数不改变令牌桶容量、积压保护、冻结输入和试次矩阵。请求值写入 `runtime.json` 的 `requestedApp`，评分时与平台实际值核对。
+
+bt-002 健康固定侧正式第 1 场可追加 `--registration-mode adaptive`，专场使用 2 个购票写线程、每批最多 32 笔、等待上限 256。用 `--registration-mode single` 切回逐笔事务。评分对照请求与启动快照的四个配置值。省略时沿用应用默认值，历史归档不强制补字段。合批成功事件 `acceptance_batch` 按原号给出排队纳秒数，按批给出事务、Spring 提交阶段和从事务回调开始至事务退出的近似持连接时长。

@@ -190,9 +190,12 @@ final class PurchaseDeliveryIT {
     /** 核对两次主库点查均未命中。 */
     @Autowired
     private PurchaseQueryService queries;
-    /** 用真实交易创建故障夹具。 */
-    @Autowired
+    /** 在原号重试和巡检入队前设置并发屏障，实际受理仍交给主库。 */
+    @MockitoSpyBean
     private PurchaseRegistrationService registration;
+    /** 决定并发屏障设在逐笔 INSERT 前还是合批队列前。 */
+    @Autowired
+    private RegistrationSettings registrationSettings;
     /** 核验终态及准备纯主库的售罄差异。 */
     @Autowired
     private OrderLockService locks;
@@ -1162,8 +1165,8 @@ final class PurchaseDeliveryIT {
     }
 
     /**
-     * 两个巡检和一次跨领取截止的原号重试同时进入受理 INSERT，确认只有胜者安排首投。
-     * @throws Exception 三个登记事务或 MQ 消费未完成
+     * 两个巡检和一次跨领取截止的原号重试同时进入受理，确认只有胜者安排首投。
+     * @throws Exception 三次登记调用或 MQ 消费未完成
      */
     @Test
     void retryAndTwoInspectorsShareOneAcceptance() throws Exception {
@@ -1173,13 +1176,21 @@ final class PurchaseDeliveryIT {
         Instant cutoff = sessionRows.findPurchaseEntry(session).orElseThrow().saleWindow().end();
         await().atMost(Duration.ofSeconds(6)).until(() -> !Instant.now().isBefore(cutoff));
         var gate = new CyclicBarrier(3);
-        sqlProbe.on(PurchaseRequestMapper.class, "insertPending", invocation -> {
-            var args = (Map<?, ?>) invocation.getArgs()[1];
-            if (held.reservation().equals(args.get("reservation"))) {
+        if (registrationSettings.mode() == RegistrationSettings.Mode.ADAPTIVE) {
+            // 三次调用可能合成一批，不能要求并行执行三个 INSERT。
+            doAnswer(call -> {
                 gate.await(6, TimeUnit.SECONDS);
-            }
-            return invocation.proceed();
-        });
+                return call.callRealMethod();
+            }).when(registration).accept(any(), eq(held.reservation()), anyString());
+        } else {
+            sqlProbe.on(PurchaseRequestMapper.class, "insertPending", invocation -> {
+                var args = (Map<?, ?>) invocation.getArgs()[1];
+                if (held.reservation().equals(args.get("reservation"))) {
+                    gate.await(6, TimeUnit.SECONDS);
+                }
+                return invocation.proceed();
+            });
+        }
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             Instant due = cutoff.plusSeconds(20);
             var first = workers.submit(() -> inspection.inspectDue(due, 32));

@@ -70,6 +70,7 @@ def expected_settings(trial, requested_app=None):
         ):
             expected[f"bethere.breaker.{dep}.{tag}"] = v
     expected.update({k: v for k, v in requested_app.items() if k.startswith((consumers.BASE, consumers.ORDINARY, consumers.SPLIT))})
+    expected.update({k: v for k, v in requested_app.items() if k.startswith("bethere.purchase.registration.")})
     expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
     return expected
 
@@ -191,11 +192,45 @@ def environment(s):
             for row, q in consumers.pending(group):
                 s.problem("undrained-broker-queue", name, row["queue"], row["maxOffset"],
                           q.get("localConsumedOffset"), business=True)
+    if settings.get("bethere.purchase.registration.mode") == "adaptive":
+        s.extra["registrationBatches"] = registration_batches(s.event, s.begin, s.end)
     if consumers.BASE + "mode" in settings:
         consumer_windows(s, settings, final, runtime.get("mockPoolSource"))
     errors = s.file("execution-errors.json", [])
     if errors:
         s.problem("execution-errors", errors)
+
+
+def registration_batches(events, begin, end):
+    """提交次数按成功批次事件落窗，跨窗的逐笔回执单独用全场原号核对。"""
+    all_batches = events.get("acceptance_batch", [])
+    batches = [row for row in all_batches if in_window(row["atNs"], begin, end)]
+    sizes = [len(row["requestIds"]) for row in batches]
+    requests = sum(sizes)
+    accepted = Counter(row["requestId"] for row in events.get("accepted", []))
+    batched = Counter(rid for row in all_batches for rid in row["requestIds"])
+
+    def summary(durations):
+        ms = [value / 1_000_000 for value in durations]
+        return dict(distribution(ms), mean=sum(ms) / len(ms) if ms else None)
+
+    return {
+        "commits": len(batches),
+        "commitsPerSecond": len(batches) * 1_000_000_000 / (end - begin),
+        "requests": requests,
+        "batchSize": dict(distribution(sizes), mean=requests / len(batches) if batches else None),
+        "singleRowCommits": sizes.count(1),
+        "queueMs": summary(ns for row in batches for ns in row["queueNs"]),
+        "transactionMs": summary(row["transactionNs"] for row in batches),
+        "commitMs": summary(row["commitNs"] for row in batches),
+        "connectionMsPerRequest": sum(row["connectionNs"] for row in batches) / 1_000_000 / requests if requests else None,
+        "allPhases": {
+            "acceptedOutsideBatches": (accepted - batched).total(),
+            "batchedWithoutAcceptance": (batched - accepted).total(),
+            "repeatedInBatches": batched.total() - len(batched),
+        },
+    }
+
 
 def consumer_windows(s, settings, final, mock_source):
     """从同窗首末累计计数和分组八队列观测复算占用、借连接与停发排空。"""

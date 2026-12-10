@@ -268,12 +268,19 @@ def direct_payment(t):
 
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
           notice_resources=None, issue_resources=None, lock_resources=None, platform_jar=JAR,
-          fixed_admission_rate=None):
+          fixed_admission_rate=None, registration_mode=None):
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources, issue_resources,
                                          lock_resources=lock_resources)
     requested_app = {**settings, **t["app"]}
     if fixed_admission_rate is not None:
         requested_app["bethere.admission.fixed-rate"] = fixed_admission_rate
+    if registration_mode is not None:
+        requested_app.update({
+            "bethere.purchase.registration.mode": registration_mode,
+            "bethere.purchase.registration.workers": 2,
+            "bethere.purchase.registration.max-batch-size": 32,
+            "bethere.purchase.registration.queue-capacity": 256,
+        })
     platform_mysql_limit = 151
     if requested_app[consumers.SPLIT + "split"]:
         platform_mysql_limit = sum(consumers.pool_budgets(requested_app).values()) + 36
@@ -612,6 +619,8 @@ def main():
     parser.add_argument("--case")
     parser.add_argument("--consumer-profile", choices=consumers.PROFILES)
     parser.add_argument("--platform-cpus", type=int, choices=consumers.PLATFORM_CPU_MASKS, default=4)
+    parser.add_argument("--registration-mode", choices=("single", "adaptive"),
+                        help="bt-002 正式第 1 场的受理事务策略，合批档 2 个写线程、每批最多 32、队列 256")
     parser.add_argument("--fixed-admission-rate", type=int, metavar="TPS",
                         help="bt-002 正式第 1 场的平台固定令牌补充速率，不改变发生器到达计划")
     parser.add_argument("--foreground-pool-max", nargs=3, type=int, metavar=("PURCHASE", "PAYMENT", "CALLBACK"),
@@ -635,9 +644,9 @@ def main():
             parser.error(str(error))
     if args.fixed_admission_rate is not None and not 1 <= args.fixed_admission_rate <= 2**31 - 1:
         parser.error("固定入口速率必须是正的 32 位整数")
-    if (args.consumer_profile or args.platform_cpus != 4 or args.fixed_admission_rate is not None) and (
+    if (args.consumer_profile or args.platform_cpus != 4 or args.registration_mode or args.fixed_admission_rate is not None) and (
             args.batch, args.trial, args.kind) != ("bt-002", "1", "formal"):
-        parser.error("专项消费、CPU 和固定入口速率配置用于 bt-002 正式第 1 场")
+        parser.error("专项消费、CPU、受理模式和固定入口速率配置用于 bt-002 正式第 1 场")
     out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
     runner = Path.home() / "voucherx-runner"
     if out.parent != runner / "results" or ROOT != runner / "src":
@@ -677,7 +686,8 @@ def main():
                       platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
                       lock_resources=args.lock_order_resources, notice_resources=args.payment_notice_resources,
                       issue_resources=args.issue_ticket_resources,
-                      platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate)
+                      platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
+                      registration_mode=args.registration_mode)
                 code = 0
             except Exception as exc:
                 import traceback

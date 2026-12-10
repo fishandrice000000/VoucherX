@@ -2,9 +2,11 @@
 
 import asyncio
 import datetime as dt
+from itertools import count
 import json
 import os
 import time
+from time import monotonic
 import uuid
 from bt_plan import ORGANIZER, accounts, identifier
 
@@ -203,7 +205,11 @@ async def prepare_order(d, row, session, issue):
     else:
         raise TimeoutError(f"夹具未受理 {rid}")
     paid = False
-    for seq in range(160):
+    # 售罄边缘的夹具可能经历 Broker 的普通重投，仍按原号观察。
+    deadline = monotonic() + 120
+    for seq in count():
+        if monotonic() >= deadline:
+            break
         await asyncio.sleep(0.25)
         resp = await d.call(r, f"prepare-get-{seq}", "GET", f"/api/purchase-requests/{rid}")
         order = resp["body"].get("order") or {}

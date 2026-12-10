@@ -7,9 +7,35 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from bt_drive_http import Client
 from bt_plan import make_row, trial_config
+
+
+class FixtureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fixture_waits_for_a_late_lock_without_submitting_again(self):
+        from bt_fixture import prepare_order
+
+        row = make_row(trial_config("bt-002", 1), "purchase", 0, 0, "formal")
+        order = {"purchaseRequestId": row["requestId"], "status": "AWAITING_PAYMENT"}
+        now = 0.0
+
+        async def advance(pause):
+            nonlocal now
+            now += pause
+
+        async def reply(row, action, method, *args):
+            if method == "POST":
+                return {"status": 202, "body": {"status": "PENDING"}}
+            return {"status": 200, "body": {"order": order} if now >= 41.25 else {"status": "PENDING"}}
+
+        client = AsyncMock()
+        client.call.side_effect = reply
+        with patch("bt_fixture.monotonic", side_effect=lambda: now), patch("bt_fixture.asyncio.sleep", side_effect=advance):
+            self.assertEqual(order, await prepare_order(client, row, 1, False))
+        methods = [call.args[2] for call in client.call.await_args_list]
+        self.assertEqual(1, methods.count("POST"))
+        self.assertEqual(165, methods.count("GET"))
 
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):

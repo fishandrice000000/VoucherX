@@ -468,6 +468,31 @@ class ScoreTest(unittest.TestCase):
                 self.assertEqual(1000, score.thresholds["visible-lock-success"]["maximum"])
                 self.assertNotIn("first-payment-to-issue-ms", score.thresholds)
 
+    def test_first_checkin_uses_frozen_limit_and_keeps_legacy_150_ms(self):
+        with TemporaryDirectory() as d:
+            p = Path(d)
+            RawFixture(p)
+            score = Round(p)
+            score.trial = trial_config("bt-003", 1)
+            gate = dict(action="gate", checkInNo="G", status=200, sentNs=NS,
+                        body=dict(requestNo="G", ticketId=47))
+            score.formal.append(gate)
+            score.receipts["G"] = dict(ticket_id=47)
+            stages = score.stages()
+            for limit, elapsed in ((500, 500), (500, 501), (150, 150), (150, 376)):
+                with self.subTest(limit=limit, elapsed=elapsed):
+                    if limit == 150:
+                        score.trial["score"].pop("firstCheckInP99Ms", None)
+                    gate["returnedNs"] = NS + elapsed * MS
+                    score.performance(stages)
+                    self.assertEqual(score.thresholds["first-checkin-p99-ms"],
+                                     {"actual": elapsed, "maximum": limit, "pass": elapsed <= limit})
+                    self.assertEqual(score.thresholds["first-checkin-success-rate"]["minimum"], 0.99)
+                    self.assertEqual(score.thresholds["entry-all"]["maximum"], 150)
+            del score.trial["score"]
+            score.performance(stages)
+            self.assertEqual(score.thresholds["first-checkin-p99-ms"]["maximum"], 150)
+
     def test_successful_original_and_exact_quantile(self):
         self.assertEqual(distribution(range(1, 101), 98), dict(n=100, p50=50, p99=99, max=100, over=2))
         self.assertIsNone(distribution([])["p99"])

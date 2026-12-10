@@ -101,10 +101,11 @@ class MatrixTests(unittest.TestCase):
         self.assertNotIn("purchaseStride", trial_config("bt-009", 1)["load"])
 
     def test_healthy_threshold_scope(self):
-        limits = {"visibleLockP99Ms": 5000, "firstPaymentToIssueP99Ms": 10000}
+        limits = {"visibleLockP99Ms": 5000, "firstPaymentToIssueP99Ms": 10000, "firstCheckInP99Ms": 500}
         for kind in ("formal", "rerun", "prerun"):
             self.assertEqual(limits, trial_config("bt-002", 1, kind)["score"])
             self.assertEqual(limits, trial_config("bt-003", 1, kind)["score"])
+        self.assertEqual(limits, trial_config("bt-002", 1, three_quarter_purchase=True)["score"])
         self.assertNotIn("score", trial_config("bt-002", 3))
         self.assertNotIn("score", trial_config("bt-002", 1, "smoke"))
 

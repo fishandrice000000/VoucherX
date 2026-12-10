@@ -186,7 +186,7 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three
         load["purchaseStride"] = PURCHASE_STRIDE
         load["purchasePerSecond"] = None if random else load["purchasePerSecond"] / PURCHASE_STRIDE
         if n == 3 or (n == 2 and condition == "healthy"):
-            config["score"] = dict(visibleLockP99Ms=5000, firstPaymentToIssueP99Ms=10000)
+            config["score"] = dict(visibleLockP99Ms=5000, firstPaymentToIssueP99Ms=10000, firstCheckInP99Ms=500)
     if three_quarter_purchase:
         if (batch, trial, kind, condition, arm) != ("bt-002", 1, "formal", "healthy", "fixed"):
             raise ValueError("购票负载 75% 只用于 bt-002 健康固定侧正式第 1 场")

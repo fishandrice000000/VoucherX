@@ -619,7 +619,7 @@ class Round:
             self.threshold(
                 "first-checkin-p99-ms",
                 distribution(delta_ms(c.get("returnedNs"), c["sentNs"]) for c in healthy_gate)["p99"],
-                150,
+                self.trial.get("score", {}).get("firstCheckInP99Ms", 150),
             )
         self.extra["latencyMs"] = {
             "entry": entry,

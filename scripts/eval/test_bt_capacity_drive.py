@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from bt_capacity_drive import Evidence, SLOTS, dispatch, split_rows
 from bt_capacity_drive_calibration import audit, load
 from bt_drive import Experiment, fixtures
-from bt_drive_http import Client, log
+from bt_drive_http import Client, Http, log
 from bt_plan import arrivals, capacity_trial, make_row
 
 
@@ -162,6 +162,36 @@ class CapacityDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(planned, event["plannedNs"])
             self.assertTrue(event["omitted"])
             self.assertIsNone(event["sentNs"])
+
+    async def test_source_sockets_prebind_without_connecting_and_keep_source_on_refill(self):
+        peers = []
+
+        async def reply(reader, writer):
+            try:
+                peers.append(writer.get_extra_info("peername")[0])
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(reply, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        client = Http(f"http://127.0.0.1:{port}", source_ip="127.0.0.2")
+        async with server:
+            try:
+                await client.prepare_source_sockets(2)
+                self.assertFalse(peers)
+                for _ in range(3):
+                    clock = {}
+                    status, _, _ = await client.request("GET", "/", {}, None, clock, None)
+                    self.assertEqual(200, status)
+                    self.assertLessEqual(clock["socketReadyNs"], clock["sentNs"])
+                self.assertEqual(["127.0.0.2"] * 3, peers)
+                self.assertEqual(3, client.sources.stats()["acquired"])
+            finally:
+                client.close()
 
     def test_partition_preserves_order_and_each_primary_once(self):
         trial = capacity_trial("calibration", 300, 1)

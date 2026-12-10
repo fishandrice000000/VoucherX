@@ -2,14 +2,73 @@
 
 import asyncio
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import json
+import math
+import socket
 import time
 from urllib.parse import urlsplit
 from bt_plan import ORGANIZER, actor_token
 
 token = functools.lru_cache(maxsize=65536)(actor_token)
 PURCHASE_RECEIPT = "X-BeThere-Receipt"
+
+
+class SourceSockets:
+    """在专用线程准备未连接的源地址 socket，供 HTTP 循环按需连接。"""
+
+    def __init__(self, source_ip, reserve):
+        self.source = (source_ip, 0)
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capacity-bind")
+        self.prepared = collections.deque(self.executor.submit(self.bind) for _ in range(reserve))
+        self.bind_ms = []
+        self.bind_waits = 0
+
+    def bind(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            start = time.monotonic_ns()
+            sock.bind(self.source)
+            elapsed = (time.monotonic_ns() - start) / 1e6
+            sock.setblocking(False)
+            return sock, elapsed
+        except BaseException:
+            sock.close()
+            raise
+
+    async def preload(self):
+        await asyncio.gather(*(asyncio.wrap_future(future) for future in self.prepared))
+
+    @staticmethod
+    def discard(future):
+        if not future.cancelled() and future.exception() is None:
+            future.result()[0].close()
+
+    async def take(self):
+        future = self.prepared.popleft()
+        self.prepared.append(self.executor.submit(self.bind))
+        self.bind_waits += not future.done()
+        try:
+            sock, bind_ms = await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            future.add_done_callback(self.discard)
+            raise
+        self.bind_ms.append(bind_ms)
+        return sock
+
+    def stats(self):
+        values = sorted(self.bind_ms)
+        return dict(acquired=len(values), waits=self.bind_waits,
+                    p99Ms=values[math.ceil(len(values) * .99) - 1] if values else None,
+                    maxMs=values[-1] if values else None)
+
+    def close(self):
+        while self.prepared:
+            future = self.prepared.popleft()
+            if not future.cancel():
+                future.add_done_callback(self.discard)
+        self.executor.shutdown()
 
 
 class Http:
@@ -19,7 +78,21 @@ class Http:
             raise ValueError("仅支持本机实验 HTTP 入口")
         self.host, self.port = u.hostname, u.port or 80
         self.source_ip = source_ip
+        self.sources = None
         self.idle = []
+
+    async def prepare_source_sockets(self, reserve):
+        self.sources = SourceSockets(self.source_ip, reserve)
+        await self.sources.preload()
+
+    async def connect_source_socket(self):
+        sock = await self.sources.take()
+        try:
+            await asyncio.get_running_loop().sock_connect(sock, (self.host, self.port))
+            return await asyncio.open_connection(sock=sock)
+        except BaseException:
+            sock.close()
+            raise
 
     async def request(self, method, path, headers, body, clock, stop):
         while self.idle:
@@ -29,9 +102,7 @@ class Http:
             writer.close()
         else:
             if self.source_ip:
-                reader, writer = await asyncio.open_connection(
-                    self.host, self.port, local_addr=(self.source_ip, 0)
-                )
+                reader, writer = await self.connect_source_socket()
             else:
                 reader, writer = await asyncio.open_connection(self.host, self.port)
         try:
@@ -94,6 +165,8 @@ class Http:
         for _, writer in self.idle:
             writer.close()
         self.idle.clear()
+        if self.sources:
+            self.sources.close()
 
 
 def log(f, d):

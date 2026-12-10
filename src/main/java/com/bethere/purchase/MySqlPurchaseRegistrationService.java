@@ -38,6 +38,8 @@ import com.bethere.reservation.PurchaseReservation;
 @Service
 final class MySqlPurchaseRegistrationService implements PurchaseRegistrationService {
 
+    /** Broker 档仅接收已经由消费端验签的完整申请。 */
+    private final boolean broker;
     /** 记录受理、提交确认及同号复查的异常。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(MySqlPurchaseRegistrationService.class);
 
@@ -78,12 +80,15 @@ final class MySqlPurchaseRegistrationService implements PurchaseRegistrationServ
      * @param metrics 本进程的受理计数
      * @param manager 管理购票池的事务管理器
      * @param settings 受理写入策略与并行预算
+     * @param handoff 首次承诺策略
      * @param experiment 仅实验环境安装的事件探针
      */
     MySqlPurchaseRegistrationService(TicketSessionMapper sessions, PurchaseRequestMapper requests,
             PurchaseQueryService queries, PurchaseProcessingProperties properties, PurchaseProcessingMetrics metrics,
             PurchasePipelineMetrics operations,
-            PlatformTransactionManager manager, RegistrationSettings settings, Optional<ExperimentProbe> experiment) {
+            PlatformTransactionManager manager, RegistrationSettings settings, Optional<ExperimentProbe> experiment,
+            PurchaseHandoff handoff) {
+        this.broker = handoff.broker();
         this.sessions = sessions;
         this.requests = requests;
         this.queries = queries;
@@ -202,7 +207,11 @@ final class MySqlPurchaseRegistrationService implements PurchaseRegistrationServ
         if (entry == null) {
             return Problem.ENTRY_CHANGED;
         }
-        if (redisServerId == null || redisServerId.isBlank() || !redisServerId.equals(entry.redisServerId())) {
+        // 实例重启会撤销 Redis 绑定。同版暂停期间只允许从已验签的原消息接续，仍按原时刻验窗。
+        boolean recovering = broker && entry.entryState() == SessionEntryState.PAUSED_FOR_INSPECTION
+                && entry.redisServerId() == null;
+        if (redisServerId == null || redisServerId.isBlank()
+                || (!recovering && !redisServerId.equals(entry.redisServerId()))) {
             return Problem.RESERVATION_UNVERIFIED;
         }
         if (entry.reservationVersion() != reservation.reservationVersion()

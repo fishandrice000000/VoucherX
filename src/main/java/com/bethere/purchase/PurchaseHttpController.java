@@ -30,6 +30,8 @@ final class PurchaseHttpController implements PurchaseController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.bethere.eval.ExperimentProbe experiment;
 
+    /** 受理回执签发与原号验签。 */
+    private final PurchaseHandoff handoff;
     /** 负责原号查询与登记编排的提交服务。 */
     private final PurchaseSubmissionService submissions;
     /** 按本人从主库读取原申请。 */
@@ -52,11 +54,13 @@ final class PurchaseHttpController implements PurchaseController {
      * @param queries 主库查询服务
      * @param index 全局原号过滤器
      * @param reads GET 故障回查额度
+     * @param handoff 受理承诺模式及凭证服务
      * @param meters 原号 GET 的缓存命中与主库读取计数
      */
     PurchaseHttpController(PurchaseSubmissionService submissions, PurchaseQueryService queries,
             PurchaseEntryIndex index,
-            PurchaseEntryReads reads, MeterRegistry meters) {
+            PurchaseEntryReads reads, MeterRegistry meters, PurchaseHandoff handoff) {
+        this.handoff = handoff;
         this.pendingHits = meters.counter("bethere.purchase.get.pending.hits");
         this.databaseReads = meters.counter("bethere.purchase.get.database.reads");
         this.fillFailures = meters.counter("bethere.purchase.get.pending.fill.failures");
@@ -101,10 +105,16 @@ final class PurchaseHttpController implements PurchaseController {
         }
         return switch (submissions.submit(new SubmitPurchaseCommand(userId, sessionId, request.requestId(),
                 arrivedAt, request.verifyExistingReservation()))) {
-            case PurchaseSubmissionResult.Recorded recorded -> ResponseEntity
-                    .status(recorded.purchase().status() == PurchaseStatus.PENDING ? HttpStatus.ACCEPTED
-                            : HttpStatus.OK)
-                    .body(recorded.purchase());
+            case PurchaseSubmissionResult.Recorded recorded -> {
+                var purchase = recorded.purchase();
+                boolean pending = purchase.status() == PurchaseStatus.PENDING;
+                var response = ResponseEntity.status(pending ? HttpStatus.ACCEPTED : HttpStatus.OK);
+                if (pending && handoff.broker()) {
+                    response.header(PurchaseHandoff.RECEIPT,
+                            handoff.receipt(userId, purchase.requestId(), purchase.sessionId()));
+                }
+                yield response.body(purchase);
+            }
             case PurchaseSubmissionResult.OtherRequestInProgress other ->
                 throw new InProgress(other.existingRequestId());
             case PurchaseSubmissionResult.Problem problem -> throw map(problem);
@@ -112,14 +122,16 @@ final class PurchaseHttpController implements PurchaseController {
     }
 
     /**
-     * 按原号读取本人结果。只有已从主库核实的待锁票结果可从 Redis 返回，客户端始终重新查询。
+     * 按原号读取本人结果。短期快照来自持久化确认，主库已有结果时凭证不能覆盖业务裁决。
      * @param userId 服务端认证的用户
      * @param requestId 需要查回的全局申请号
+     * @param receipt 可选的签名受理回执
      * @return 已核实的本人申请详情
      * @throws ApiProblemException 未查到本人记录或主库无法核实
      */
     @Override
-    public ResponseEntity<PurchaseDetails> find(long userId, UUID requestId) {
+    public ResponseEntity<PurchaseDetails> find(long userId, UUID requestId, String receipt) {
+        Long promised = handoff.verifiedSession(userId, requestId, receipt);
         PurchaseEntryReads.Permit fallback = null;
         UUID fillToken = null;
         try {
@@ -130,7 +142,7 @@ final class PurchaseHttpController implements PurchaseController {
                 return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(pending);
             }
             fillToken = probe.token();
-            if (!probe.maybe()) {
+            if (!probe.maybe() && promised == null) {
                 throw new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.PURCHASE_NOT_FOUND);
             }
         } catch (InterruptedException interrupted) {
@@ -148,6 +160,14 @@ final class PurchaseHttpController implements PurchaseController {
             databaseReads.increment();
             var found = experiment == null || permit == null ? queries.findForUser(userId, requestId)
                     : experiment.read(requestId, "fallback_get", () -> queries.findForUser(userId, requestId));
+            if (found.isEmpty() && handoff.broker()) {
+                // 缓存失效后先查库。签名和原预占标记只在消费者尚未完成登记时兜底。
+                Long session = promised != null ? promised : index.confirmedSession(userId, requestId);
+                if (session != null) {
+                    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(
+                            new PurchaseDetails(requestId, session, PurchaseStatus.PENDING, null, null, null));
+                }
+            }
             PurchaseDetails purchase = found.orElseThrow(
                     () -> new ApiProblemException(HttpStatus.NOT_FOUND, ApiProblem.Code.PURCHASE_NOT_FOUND));
             if (fillToken != null && purchase.status() == PurchaseStatus.PENDING) {

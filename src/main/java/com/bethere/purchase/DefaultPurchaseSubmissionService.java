@@ -25,7 +25,7 @@ import com.bethere.reservation.PurchaseReservation;
 import com.bethere.reservation.PurchaseReservationResult;
 import com.bethere.reservation.RedisReservationStore;
 
-/** 依次编排主库查回、Redis 预占或核实、主库登记和提交后的首投。 */
+/** 依次编排主库查回、原号预占或核实，再按承诺点选择持久化路径。 */
 @Service
 final class DefaultPurchaseSubmissionService implements PurchaseSubmissionService {
     /** 本场显式开启才注入的隔离实验探针。 */
@@ -46,7 +46,9 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     private final PurchaseEntryReads reads;
     /** 合并可信 Redis 零名额拒绝，供场次后台核查。 */
     private final SessionEntryRecoveryJob recovery;
-    /** 已确认受理后的首投入口。 */
+    /** 根据试验配置选择主库提交或同步刷盘作为首次承诺点。 */
+    private final PurchaseHandoff handoff;
+    /** 完整申请或已登记原号的投递入口。 */
     private final OrderLockProducer producer;
     /** 积压保护的最新样本。 */
     private final PurchaseRateControlJob admission;
@@ -63,6 +65,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
      * @param index 原号过滤器和 Redis 场次路由
      * @param reads 主库查回与场次基线复核
      * @param recovery 场次级恢复任务
+     * @param handoff 受理承诺及凭证配置
      * @param producer 首投服务
      * @param admission 积压保护
      * @param clock 服务时钟
@@ -71,7 +74,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     DefaultPurchaseSubmissionService(PurchaseQueryService queries, PurchaseRegistrationService registration,
             RedisReservationStore reservations, PurchaseEntryIndex index, PurchaseEntryReads reads,
             SessionEntryRecoveryJob recovery,
-            OrderLockProducer producer,
+            OrderLockProducer producer, PurchaseHandoff handoff,
             PurchaseRateControlJob admission, Clock clock, PurchasePipelineMetrics metrics) {
         this.queries = queries;
         this.registration = registration;
@@ -80,6 +83,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
         this.reads = reads;
         this.recovery = recovery;
         this.producer = producer;
+        this.handoff = handoff;
         this.admission = admission;
         this.clock = clock;
         this.metrics = metrics;
@@ -249,6 +253,9 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
                 PurchaseEvent event = held.newlyReserved() ? PurchaseEvent.NEW_RESERVATION : PurchaseEvent.REPLAY;
                 metrics.recordPurchase(event);
                 observeEntry(command, event.name());
+                if (handoff.broker() && held.newlyReserved()) {
+                    yield send(command.atOriginalArrival(held.arrivedAt()), held.reservation(), redisServerId);
+                }
                 yield register(command.atOriginalArrival(held.arrivedAt()), held.reservation(), redisServerId);
             }
             case PurchaseReservationResult.ExistingOrder order -> knownOwner(command, order.requestId(), true);
@@ -326,7 +333,7 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     }
 
     /**
-     * 拿到可信预占才登记，且只为确认首次提交的申请安排首投。
+     * 原号重提及到期巡检先复用已确认的承诺，主库档只为首建申请安排首投。
      * @param command 归属已认证的本次提交
      * @param reservation Redis 持有的原版占用
      * @param redisServerId Lua 执行时已核实的实例基线
@@ -335,6 +342,16 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
     @Override
     public PurchaseSubmissionResult register(SubmitPurchaseCommand command, PurchaseReservation reservation,
             String redisServerId) {
+        if (handoff.broker()) {
+            try {
+                if (index.brokerConfirmed(reservation, redisServerId)) {
+                    return pending(reservation);
+                }
+            } catch (ResultUnavailableException unavailable) {
+                return PurchaseSubmissionResult.Problem.OUTCOME_UNKNOWN;
+            }
+            return send(command, reservation, redisServerId);
+        }
         return switch (registration.accept(command, reservation, redisServerId)) {
             case PurchaseRegistrationService.Registered registered -> {
                 if (registered.firstAcceptance()) {
@@ -356,6 +373,55 @@ final class DefaultPurchaseSubmissionService implements PurchaseSubmissionServic
                 };
             }
         };
+    }
+
+    /**
+     * 同步投递签名申请。回执未确认只查同一 Redis 占用，持久化成功后写缓存失败仍须兑现承诺。
+     * @param command 包含原始到达时间的请求
+     * @param reservation 原占用
+     * @param server 预占时的 Redis 进程
+     * @return 可查回的受理结果或原号待核实
+     */
+    private PurchaseSubmissionResult send(SubmitPurchaseCommand command, PurchaseReservation reservation,
+            String server) {
+        var id = reservation.requestId();
+        String application = handoff.encode(reservation, command.arrivedAt(), server);
+        long started = System.nanoTime();
+        var result = producer.sendApplication(new OrderLockMessage(id), application);
+        if (experiment != null) {
+            experiment.event("mq_acceptance", "requestId", id, "result", result.name(),
+                    "sendNs", System.nanoTime() - started);
+        }
+        if (result == OrderLockProducer.SendResult.CONFIRMED) {
+            if (experiment != null) {
+                experiment.event("accepted", "requestId", id);
+            }
+            try {
+                index.confirmBroker(reservation, server);
+            } catch (ResultUnavailableException failure) {
+                LOGGER.atWarn().addKeyValue("purchase_request_id", id).setCause(failure)
+                        .log("受理已持久化，Redis 标记未确认");
+            }
+            return pending(reservation);
+        }
+        try {
+            if (index.brokerConfirmed(reservation, server)) {
+                return pending(reservation);
+            }
+        } catch (ResultUnavailableException failure) {
+            LOGGER.atWarn().addKeyValue("purchase_request_id", id).setCause(failure).log("MQ 发送后无法核实原占用");
+        }
+        return PurchaseSubmissionResult.Problem.OUTCOME_UNKNOWN;
+    }
+
+    /**
+     * 使用已确认的原号和场次生成查询回执，不推断订单是否已锁票。
+     * @param reservation 已确认受理的原占用
+     * @return 待查询锁票结果的申请
+     */
+    private static PurchaseSubmissionResult.Recorded pending(PurchaseReservation reservation) {
+        return new PurchaseSubmissionResult.Recorded(new PurchaseDetails(reservation.requestId(),
+                reservation.sessionId(), PurchaseStatus.PENDING, null, null, null));
     }
 
     /**

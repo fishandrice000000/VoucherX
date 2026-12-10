@@ -3,12 +3,12 @@ package com.bethere.purchase;
 import java.util.UUID;
 
 /**
- * 一次购票提交给予用户的答复。仅登记主库记录或查回原记录的分支携带申请详情。
+ * 一次购票提交给予用户的答复。确认 Broker 持久化或取得主库记录的分支携带申请详情。
  */
 public sealed interface PurchaseSubmissionResult {
 
     /**
-     * 本号已在主库留下可查回的事实，包括受理前关闭。
+     * 已确认受理或已从主库查到原号裁决，包括受理前关闭。
      *
      * @param purchase 已核对用户和场次的原申请详情
      */

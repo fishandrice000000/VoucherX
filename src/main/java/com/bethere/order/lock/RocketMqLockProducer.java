@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import com.bethere.admission.CircuitBreaker;
+import com.bethere.purchase.PurchaseHandoff;
 import com.bethere.messaging.BusinessMessages;
 import java.util.function.BooleanSupplier;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -35,6 +36,10 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.bethere.eval.ExperimentProbe experiment;
 
+    /** 决定哪些消息需要等待持久化确认。 */
+    private final PurchaseHandoff handoff;
+    /** 启动时核实单 Broker 实际刷盘模式后才允许同步受理。 */
+    private volatile boolean verified;
     /** 首投拒绝、发送答复及原号的诊断日志。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(RocketMqLockProducer.class);
     /** Broker 路由及等待限额。 */
@@ -57,11 +62,13 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
      * @param properties 锁票发送配置
      * @param metrics 依赖指标
      * @param breaker 三类消息共用的发送保护
+     * @param handoff 受理承诺配置
      * @param evaluationGeneration 评测启动器传入的进程代次，默认空字符串
      */
     RocketMqLockProducer(LockDeliveryProperties properties, PurchasePipelineMetrics metrics,
-            @Qualifier("mqSendBreaker") CircuitBreaker breaker,
+            @Qualifier("mqSendBreaker") CircuitBreaker breaker, PurchaseHandoff handoff,
             @Value("${bethere.eval.delivery-generation:}") String evaluationGeneration) {
+        this.handoff = handoff;
         this.evaluationGeneration = evaluationGeneration;
         this.properties = properties;
         this.metrics = metrics;
@@ -71,6 +78,59 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         this.first = new ThreadPoolExecutor(properties.firstThreads(), properties.firstThreads(), 0, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(properties.firstQueueCapacity()),
                 Thread.ofPlatform().name("bethere-first-lock-", 0).factory());
+    }
+
+    /**
+     * 通过本实例实际使用的 NameServer 读取唯一主节点的运行配置，拒绝未启用同步刷盘的试验环境。
+     * @throws Exception 无法获取路由、节点数不符或实际刷盘模式不满足承诺
+     */
+    @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+    void verifyStorage() throws Exception {
+        if (!handoff.broker()) {
+            return;
+        }
+        if (!properties.enabled()) {
+            throw new IllegalStateException("同步受理必须启用 RocketMQ");
+        }
+        var api = client().getDefaultMQProducerImpl().getMqClientFactory().getMQClientAPIImpl();
+        long timeout = properties.sendTimeout().toMillis();
+        var brokers = api.getBrokerClusterInfo(timeout).getBrokerAddrTable();
+        // 监听端口可能早于首次路由注册就绪，等待时不开放同步受理。
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(35);
+        while (brokers.isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(500);
+            brokers = api.getBrokerClusterInfo(timeout).getBrokerAddrTable();
+        }
+        if (brokers.size() != 1) {
+            throw new IllegalStateException("同步受理要求唯一 Broker，实际节点数为 " + brokers.size());
+        }
+        var addresses = brokers.values().iterator().next().getBrokerAddrs();
+        if (addresses.size() != 1 || addresses.get(0L) == null
+                || !"SYNC_FLUSH".equals(api.getBrokerConfig(addresses.get(0L), timeout).getProperty("flushDiskType"))) {
+            throw new IllegalStateException("购票受理要求单 Broker 实际开启 SYNC_FLUSH");
+        }
+        verified = true;
+        LOGGER.info("购票受理已核实单 Broker flushDiskType=SYNC_FLUSH");
+    }
+
+    /**
+     * 完整申请不进入本地首投队列，沿用三类消息共用的发送熔断预算。
+     * @param message 预占原号
+     * @param application 携带签名的完整申请
+     * @return 只有 SEND_OK 可确认同步受理
+     */
+    @Override
+    public SendResult sendApplication(OrderLockMessage message, String application) {
+        if (!verified || application == null || application.isBlank()) {
+            return SendResult.NOT_SENT;
+        }
+        var allowed = acquire("LOCK_ORDER", message.purchaseRequestId().toString(), true, application);
+        if (allowed.isEmpty()) {
+            return SendResult.NOT_SENT;
+        }
+        try (var permit = allowed.orElseThrow()) {
+            return permit.send();
+        }
     }
 
     /**
@@ -102,7 +162,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
      */
     @Override
     public boolean retry(String kind, String id, BooleanSupplier postpone) {
-        var allowed = acquire(kind, id, false);
+        var allowed = acquire(kind, id, false, null);
         if (allowed.isEmpty())
             return false;
         try (var permit = allowed.get()) {
@@ -130,7 +190,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
             return false;
         }
         try {
-            first.execute(() -> acquire(kind, id, true).ifPresent(permit -> {
+            first.execute(() -> acquire(kind, id, true, null).ifPresent(permit -> {
                 try (permit) {
                     permit.send();
                 }
@@ -153,17 +213,18 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
      */
     @Override
     public Optional<SendPermit> tryAcquireSend(OrderLockMessage message) {
-        return acquire("LOCK_ORDER", message.purchaseRequestId().toString(), false);
+        return acquire("LOCK_ORDER", message.purchaseRequestId().toString(), false, null);
     }
 
     /**
      * 取得发送许可，同时保留首投或补发的来源供评测读取。
      * @param kind 消息类型
      * @param id 业务号
+     * @param application 仅首次持久受理携带的申请，其余为空
      * @param firstAttempt 由首次受理安排的发送为真
      * @return 本地熔断允许时绑定该次发送的许可
      */
-    private Optional<SendPermit> acquire(String kind, String id, boolean firstAttempt) {
+    private Optional<SendPermit> acquire(String kind, String id, boolean firstAttempt, String application) {
         if (!properties.enabled() || stopped) {
             return Optional.empty();
         }
@@ -182,7 +243,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
                     .addKeyValue("business_id", id).addKeyValue("kind", kind).addKeyValue("first", firstAttempt)
                     .log("锁票发送未取得熔断许可");
         }
-        return permit.map(value -> new BrokerPermit(kind, id, value, firstAttempt));
+        return permit.map(value -> new BrokerPermit(kind, id, value, firstAttempt, application));
     }
 
     /**
@@ -215,10 +276,11 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
      * 投递一次原申请号。Broker 返回非成功状态或无法排除已接收时保留未知结果。
      * @param kind 消息类型
      * @param id 业务号
+     * @param application 预占申请的签名属性，已持久化任务为空
      * @param firstAttempt 是否由首次受理安排发送
      * @return 依赖此次是否确认
      */
-    private SendResult sendOnce(String kind, String id, boolean firstAttempt) {
+    private SendResult sendOnce(String kind, String id, boolean firstAttempt, String application) {
         DefaultMQProducer current;
         try {
             current = client();
@@ -229,6 +291,12 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         }
         Message wire = new Message(properties.topic(), kind, id.getBytes(StandardCharsets.UTF_8));
         wire.setKeys(id);
+        if (handoff.broker()) {
+            wire.setWaitStoreMsgOK(application != null);
+            if (application != null) {
+                wire.putUserProperty(PurchaseHandoff.APPLICATION, application);
+            }
+        }
         if (!evaluationGeneration.isEmpty()) {
             wire.putUserProperty("BT_GENERATION", evaluationGeneration);
             wire.putUserProperty("BT_DELIVERY", firstAttempt ? "first" : "retry");
@@ -268,6 +336,8 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         private final CircuitBreaker.Permit permit;
         /** 这次许可是否由首次受理触发。 */
         private final boolean firstAttempt;
+        /** 只有首次持久受理才附加完整申请。 */
+        private final String application;
         /** 本许可已消费或归还时为真。 */
         private boolean finished;
 
@@ -277,8 +347,11 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
          * @param id 业务号
          * @param permit 底层许可
          * @param firstAttempt 首投为真，补发为假
+         * @param application 完整申请或空值
          */
-        private BrokerPermit(String kind, String id, CircuitBreaker.Permit permit, boolean firstAttempt) {
+        private BrokerPermit(String kind, String id, CircuitBreaker.Permit permit, boolean firstAttempt,
+                String application) {
+            this.application = application;
             this.firstAttempt = firstAttempt;
             this.kind = kind;
             this.id = id;
@@ -297,7 +370,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
             }
             finished = true;
             long started = System.nanoTime();
-            SendResult result = sendOnce(kind, id, firstAttempt);
+            SendResult result = sendOnce(kind, id, firstAttempt, application);
             CallOutcome outcome = switch (result) {
                 case CONFIRMED -> CallOutcome.RESPONDED;
                 case NOT_SENT -> CallOutcome.CONNECTION_FAILED;

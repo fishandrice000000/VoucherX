@@ -89,6 +89,12 @@ public interface TicketSessionMapper {
     List<RedisBinding> findOtherBindings(@Param("server") String server, @Param("limit") int limit);
 
     /**
+     * 重建全局原号目录时核查已失去 Redis 基线的暂停场次。
+     * @return 存在仍待核账的版本时为真
+     */
+    boolean hasUnboundPausedSession();
+
+    /**
      * 按查询时的三项条件撤销旧实例，场次在等待封版期间保留原暂停待办。
      * @param binding 分页实际查到的原绑定
      * @return 成功撤销时为一

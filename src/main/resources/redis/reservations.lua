@@ -21,7 +21,7 @@ local function older(left, right)
 end
 local function keys(id, v)
     local base = prefix .. 'session:' .. id .. ':' .. v
-    return base, base .. ':holders', base .. ':due', base .. ':ordered', base .. ':arrivals'
+    return base, base .. ':holders', base .. ':due', base .. ':ordered', base .. ':arrivals', base .. ':mq-confirmed'
 end
 -- A filter is trusted only on the Redis process that built and published it.
 -- The two bitmap keys share a fixed size so eviction cannot masquerade as an empty filter.
@@ -34,6 +34,10 @@ local function fullBitmap(key)
 end
 local function readyFilter()
     return typeIs(published, 'string') and redis.call('GET', published) == server and fullBitmap(bitmap)
+end
+-- 旧版目录丢失后，在途消息可能晚于主库扫描才到达。禁止凭阴性发放第二个占用。
+local function recovering()
+    return typeIs(published, 'string') and redis.call('GET', published) == 'recovering:' .. server
 end
 local function bloom(key, request, add)
     local hash = redis.sha1hex(request)
@@ -61,8 +65,10 @@ end
 local function pendingKey(request)
     return prefix .. 'pending:' .. server .. ':' .. request
 end
+if (op == 'pending-get' or op == 'index-probe') and not readyFilter() then
+    return recovering() and 'RECOVERING' or 'BUILD'
+end
 if op == 'pending-get' then
-    if not readyFilter() then return 'BUILD' end
     local request, user = ARGV[2], ARGV[3]
     if not bloom(bitmap, request, false) then return 'NO' end
     local key = pendingKey(request)
@@ -96,7 +102,6 @@ if op == 'settle' then
     redis.call('DEL', pendingKey(ARGV[5]))
 end
 if op == 'index-probe' then
-    if not readyFilter() then return 'BUILD' end
     local base = prefix .. 'session:' .. ARGV[2]
     local v = session ~= '0' and typeIs(base .. ':current', 'string') and redis.call('GET', base .. ':current')
     local route = ''
@@ -110,7 +115,7 @@ if op == 'index-probe' then
     return (bloom(bitmap, ARGV[3], false) and 'MAYBE' or 'NO') .. '|' .. server .. '|' .. route
 end
 if op == 'index-begin' then
-    if readyFilter() then return 'READY' end
+    if readyFilter() or recovering() then return 'READY' end
     if not redis.call('SET', lease, ARGV[2], 'NX', 'PX', ARGV[3]) then return 'WAIT' end
     redis.call('DEL', published, staging)
     redis.call('SETBIT', staging, bitCount - 1, 0)
@@ -134,7 +139,7 @@ if op == 'index-active' or op == 'index-add' or op == 'index-publish' then
         for i = 5, #ARGV do bloom(staging, ARGV[i], true) end
     else
         redis.call('RENAME', staging, bitmap)
-        redis.call('SET', published, server)
+        redis.call('SET', published, ARGV[4] == 'RECOVERING' and ('recovering:' .. server) or server)
         redis.call('DEL', lease)
     end
     return 'OK'
@@ -199,6 +204,31 @@ local function validMember(id, v, member)
     local _, owners = keys(id, v)
     return redis.call('HGET', owners, user) == request
         and redis.call('HGET', active, request) == id .. ':' .. v .. ':' .. user
+end
+-- C1 的在途量涵盖尚未登记和已登记待锁，不能再加一次主库 PENDING。
+if op == 'hold-count' then
+    if redis.call('EXISTS', ledger, active, directory) == 0 then return '0' end
+    if not globalValid() then return 'UNTRUSTED' end
+    return tostring(redis.call('HLEN', active))
+end
+-- 确认和读取都按当前实例的全局号反查原版本。查不到占用时绝不重新建键。
+if op == 'mq-evidence' or op == 'mq-confirm' then
+    local request, user = ARGV[2], ARGV[3]
+    local tuple = redis.call('HGET', active, request)
+    if not tuple then return recovering() and 'UNTRUSTED' or 'ABSENT' end
+    local id, v, owner = string.match(tuple, '^(%d+):(%d+):(%d+)$')
+    if owner ~= user then return 'ABSENT' end
+    if ARGV[4] ~= '' and (id ~= ARGV[4] or v ~= ARGV[5] or server ~= ARGV[6]) then return 'ABSENT' end
+    local base, holders, due, _, arrivals, confirmed = keys(id, v)
+    if not globalValid() or redis.call('HGET', base, 'server') ~= server
+            or redis.call('HGET', holders, user) ~= request or redis.call('HEXISTS', arrivals, request) == 0
+            or not redis.call('ZSCORE', due, user .. ':' .. request) then return 'UNTRUSTED' end
+    if op == 'mq-confirm' and redis.call('HSETNX', confirmed, request, nowMillis()) == 1 then
+        -- 首次确认替换读者令牌。重复确认不得延长旧快照的有效期。
+        redis.call('SET', pendingKey(request), 'P:' .. user .. ':' .. id, 'PX', ARGV[7])
+    end
+    if redis.call('HEXISTS', confirmed, request) == 1 then return 'CONFIRMED:' .. id end
+    return 'HELD'
 end
 local function versionState(id, v)
     local meta, holders, due, ordered = keys(id, v)
@@ -333,7 +363,7 @@ if floor and older(version, floor) then
     end
     return 'UNTRUSTED'
 end
-local meta, holders, due, ordered, arrivals = keys(session, version)
+local meta, holders, due, ordered, arrivals, confirmed = keys(session, version)
 local function originalArrival(request)
     if not typeIs(arrivals, 'hash') then return nil end
     local stamp = redis.call('HGET', arrivals, request)
@@ -535,6 +565,7 @@ elseif owner == request then
     return 'UNTRUSTED'
 end
 -- A competing submission may have settled since the frontend saw a definite negative.
+if op == 'reserve' and not mapped and recovering() then return 'PAUSED' end
 if op == 'reserve' and not mapped and (ARGV[11] == 'ABSENT' or ARGV[11] == 'MAYBE') then
     if not readyFilter() or (ARGV[11] == 'ABSENT' and bloom(bitmap, request, false)) then return 'RECHECK' end
 end
@@ -568,6 +599,7 @@ if op == 'settle' then
             redis.call('HINCRBY', meta, 'ordered-count', 1)
         end
     end
+    redis.call('HDEL', confirmed, request)
     redis.call('HDEL', arrivals, request)
     redis.call('HDEL', holders, user)
     redis.call('HDEL', active, request)

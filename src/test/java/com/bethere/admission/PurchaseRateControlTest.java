@@ -202,7 +202,7 @@ final class PurchaseRateControlTest {
                 return applied.get();
             });
             control = new DefaultPurchaseRateControl(requests, clock, redis, config, new BacklogAimdRatePolicy(config),
-                    rates, metrics);
+                    rates, metrics, new com.bethere.purchase.PurchaseHandoff("mysql", ""), null);
         }
 
         /**

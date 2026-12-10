@@ -42,6 +42,8 @@ public final class PurchaseEntryIndex {
     private final PurchaseFilterRebuildProperties rebuildConfig;
     /** 本人待锁票 GET 的回填期限。 */
     private final PendingCacheSettings pendingCache;
+    /** 完整消息可能晚于主库扫描登记，失去原占用目录后不能相信位图阴性。 */
+    private final boolean broker;
     /** Redis 脚本认领和续约均使用此毫秒数字串。 */
     private final String leaseMillis;
     /** 同一 JVM 的等待者共用的本次任务。 */
@@ -57,10 +59,12 @@ public final class PurchaseEntryIndex {
      * @param properties Redis 通信参数
      * @param pendingCache 待锁票缓存过期配置
      * @param rebuildConfig 前台等待与后台重建参数
+     * @param handoff 首次受理持久化策略
      */
     PurchaseEntryIndex(LuaReservationStore store, PurchaseRequestMapper requests, TicketSessionMapper sessions,
             RedisPurchaseProperties properties, PurchaseFilterRebuildProperties rebuildConfig,
-            PendingCacheSettings pendingCache) {
+            PendingCacheSettings pendingCache, com.bethere.purchase.PurchaseHandoff handoff) {
+        this.broker = handoff.broker();
         this.pendingCache = pendingCache;
         this.store = store;
         this.requests = requests;
@@ -117,6 +121,82 @@ public final class PurchaseEntryIndex {
     }
 
     /**
+     * 仅在原预占尚未结清时登记刷盘确认和第一份待锁票快照。
+     * @param hold 预占时的完整归属
+     * @param server 预占所属实例
+     * @throws ResultUnavailableException Redis 操作失败或数据缺失
+     */
+    public void confirmBroker(PurchaseReservation hold, String server) throws ResultUnavailableException {
+        String result = store.call("mq-confirm", hold.requestId().toString(), Long.toString(hold.userId()),
+                Long.toString(hold.sessionId()), Long.toString(hold.reservationVersion()), server,
+                Long.toString(pendingCache.ttlMillis()));
+        if (!"ABSENT".equals(result) && !result.equals("CONFIRMED:" + hold.sessionId())) {
+            throw new ResultUnavailableException(new IllegalStateException("无法写入受理标记"));
+        }
+    }
+
+    /**
+     * 发送结果未知时只核对同一原占用，绝不触发需要查库的位图重建。
+     * @param hold 可信预占
+     * @param server 预占所属实例
+     * @return 当前原占用已有持久化确认时为真
+     * @throws ResultUnavailableException Redis 核实失败
+     */
+    public boolean brokerConfirmed(PurchaseReservation hold, String server) throws ResultUnavailableException {
+        String result = store.call("mq-evidence", hold.requestId().toString(), Long.toString(hold.userId()),
+                Long.toString(hold.sessionId()), Long.toString(hold.reservationVersion()), server);
+        if ("HELD".equals(result)) {
+            return false;
+        }
+        return evidence(result) == hold.sessionId();
+    }
+
+    /**
+     * 主库暂未登记时按本人原号查找持久化确认，未确认的预占只能答复结果未知。
+     * @param user 认证账号
+     * @param request 原申请号
+     * @return 本人已确认的场次，无本人占用时为空
+     * @throws ResultUnavailableException Redis 不可读或本人仍有未决预占
+     */
+    public Long confirmedSession(long user, UUID request) throws ResultUnavailableException {
+        String result = store.call("mq-evidence", request.toString(), Long.toString(user), "", "", "");
+        return "ABSENT".equals(result) ? null : evidence(result);
+    }
+
+    /**
+     * 读取正整数场次。缺少确认时禁止将预占当作受理。
+     * @param result Lua 的本人核实结果
+     * @return 确认标记对应的场次
+     * @throws ResultUnavailableException 缺少确认或标记内容异常
+     */
+    private static long evidence(String result) throws ResultUnavailableException {
+        if (result.startsWith("CONFIRMED:")) {
+            try {
+                long session = Long.parseLong(result.substring("CONFIRMED:".length()));
+                if (session > 0) {
+                    return session;
+                }
+            } catch (NumberFormatException failure) {
+                throw new ResultUnavailableException(failure);
+            }
+        }
+        throw new ResultUnavailableException(new IllegalStateException("受理结果尚待核实"));
+    }
+
+    /**
+     * 读取当前实例全部未结清预占，覆盖在 Broker 等待消费的工作。
+     * @return 未结清数量
+     * @throws ResultUnavailableException 无法取得可信在途数量
+     */
+    public long holdCount() throws ResultUnavailableException {
+        try {
+            return Long.parseLong(store.call("hold-count", "", ""));
+        } catch (NumberFormatException failure) {
+            throw new ResultUnavailableException(failure);
+        }
+    }
+
+    /**
      * 主库确认本人 PENDING 后凭原读者令牌回填。提交后删键或令牌过期都会使回填失效。
      * @param user 主库已确认的本人账号
      * @param request 原申请号
@@ -157,6 +237,9 @@ public final class PurchaseEntryIndex {
                     permit.complete(false);
                     throw failure;
                 }
+            }
+            if ("RECOVERING".equals(answer)) {
+                throw new ResultUnavailableException(new IllegalStateException("旧版消息未核账，限制为故障查回"));
             }
             if (!"BUILD".equals(answer)) {
                 return answer;
@@ -300,7 +383,8 @@ public final class PurchaseEntryIndex {
             }
             after = page.getLast();
         } while (true);
-        return "OK".equals(store.call("index-publish", owner, server));
+        boolean recovering = broker && sessions.hasUnboundPausedSession();
+        return "OK".equals(store.call("index-publish", owner, server, recovering ? "RECOVERING" : "READY"));
     }
 
     /**

@@ -53,6 +53,8 @@ class PlatformRuntimeSettingsTest {
                 .thenReturn(bind.bindOrCreate("bethere.purchase.delivery", LockDeliveryProperties.class));
         when(app.getBean(PendingCacheSettings.class))
                 .thenReturn(bind.bindOrCreate("bethere.lookup.pending-cache", PendingCacheSettings.class));
+        when(app.getBean(com.bethere.purchase.PurchaseHandoff.class))
+                .thenReturn(new com.bethere.purchase.PurchaseHandoff("broker", "private-receipt-secret".repeat(2)));
         when(app.getBean(RegistrationSettings.class))
                 .thenReturn(bind.bindOrCreate("bethere.purchase.registration", RegistrationSettings.class));
         when(app.getBean(PurchaseProcessingProperties.class))
@@ -76,6 +78,8 @@ class PlatformRuntimeSettingsTest {
             var root = JsonMapper.builder().build().readTree(line);
             assertThat(root.get("process").asString()).isEqualTo("platform");
             var values = root.get("settings");
+            assertThat(values.get("bethere.purchase.handoff").asString()).isEqualTo("broker");
+            assertThat(line).doesNotContain("private-receipt-secret");
             assertThat(values.get("bethere.admission.initial-rate").asInt()).isEqualTo(75);
             assertThat(values.get("bethere.lookup.pending-cache.max-jitter").asString()).isEqualTo("PT1.777S");
             assertThat(values.get("bethere.lookup.pending-cache.base-ttl").asString()).isEqualTo("PT5S");

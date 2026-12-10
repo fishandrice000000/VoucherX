@@ -68,7 +68,7 @@ final class PurchaseEntryObservationTest {
             var writer = new MySqlPurchaseRegistrationService(mock(TicketSessionMapper.class), mapper, reader, null,
                     null,
                     null, tx, new RegistrationSettings(RegistrationSettings.Mode.SINGLE, 1, 1, 1),
-                    java.util.Optional.empty());
+                    java.util.Optional.empty(), new PurchaseHandoff("mysql", ""));
             var filter = new RequestArrivalFilter(Clock.systemUTC());
             ReflectionTestUtils.setField(filter, "purchaseEntryDetails", true);
             var env = new MockEnvironment();

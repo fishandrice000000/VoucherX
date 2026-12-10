@@ -27,6 +27,8 @@ import com.bethere.reservation.RedisReservationVersionStore.State;
 final class InitialSessionEntry implements SessionEntryService, SessionEntryRecoveryJob {
     /** 记录同版连续性与恢复步骤的证据。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(InitialSessionEntry.class);
+    /** 同步持久受理的旧版在途消息可能尚未登记，失去 Redis 基线后须先人工核账。 */
+    private final boolean broker;
     /** 场次行和恢复时的库存查询。 */
     private final TicketSessionMapper sessions;
     /** 原号补发仍由自己的任务负责；这里仅检查旧版是否排清。 */
@@ -61,13 +63,16 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
      * @param properties Redis 连接与开关
      * @param zeroQuota 场次零名额核查
      * @param manager 普通池事务管理器
+     * @param handoff 本实例的首次受理承诺点
      * @param pageSize 场次扫描页长
      * @throws IllegalArgumentException 页长小于一
      */
     InitialSessionEntry(TicketSessionMapper sessions, PurchaseRequestMapper requests,
             RedisReservationVersionStore versions, Clock clock, RedisPurchaseProperties properties,
             ZeroQuotaReview zeroQuota, PlatformTransactionManager manager,
-            @Value("${bethere.purchase.entry-scan-page-size}") int pageSize) {
+            @Value("${bethere.purchase.entry-scan-page-size}") int pageSize,
+            com.bethere.purchase.PurchaseHandoff handoff) {
+        this.broker = handoff.broker();
         if (pageSize < 1) {
             throw new IllegalArgumentException("场次扫描页长须为正数");
         }
@@ -209,6 +214,10 @@ final class InitialSessionEntry implements SessionEntryService, SessionEntryReco
             PurchaseEntry entry = currentEntry(version);
             if (entry == null || entry.pauseRequested()
                     || entry.entryState() != SessionEntryState.PAUSED_FOR_INSPECTION) {
+                return;
+            }
+            if (broker && !server.equals(entry.redisServerId())) {
+                // 不能从已丢失的占用目录证明已承诺的末张票都已登记，禁止换版重新放号。
                 return;
             }
             if (server.equals(entry.redisServerId())) {

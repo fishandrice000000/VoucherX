@@ -140,7 +140,14 @@ final class PurchaseDeliveryIT {
     private static final GenericContainer<?> BROKER = new GenericContainer<>("apache/rocketmq:5.3.4")
             .withNetwork(MQ_NETWORK).dependsOn(NAMESERVER).withExposedPorts(10911)
             .withEnv("NAMESRV_ADDR", "namesrv:9876").withEnv("HEAP_OPTS", "-Xms256m -Xmx256m -Xmn64m")
-            .withCommand("sh", "mqbroker").waitingFor(Wait.forListeningPort());
+            .withCopyToContainer(org.testcontainers.images.builder.Transferable.of(
+                    "namesrvAddr=namesrv:9876\nflushDiskType="
+                            + ("broker".equals(System.getProperty("bethere.purchase.handoff"))
+                                    ? "SYNC_FLUSH"
+                                    : "ASYNC_FLUSH")
+                            + "\n"),
+                    "/tmp/bt-broker.conf")
+            .withCommand("sh", "mqbroker", "-c", "/tmp/bt-broker.conf").waitingFor(Wait.forListeningPort());
     /** 测试的实际服务监听端口。 */
     @LocalServerPort
     private int port;
@@ -217,6 +224,8 @@ final class PurchaseDeliveryIT {
      */
     @DynamicPropertySource
     static void configure(DynamicPropertyRegistry properties) {
+        String signingKey = UUID.randomUUID().toString();
+        properties.add("bethere.purchase.receipt-secret", () -> signingKey);
         properties.add("spring.datasource.url", MYSQL::getJdbcUrl);
         properties.add("spring.datasource.username", MYSQL::getUsername);
         properties.add("spring.datasource.password", MYSQL::getPassword);
@@ -237,6 +246,141 @@ final class PurchaseDeliveryIT {
         mqAdmin("updateSubGroup", "-n", "namesrv:9876", "-b", "127.0.0.1:10911", "-g", "bethere-lock-consumer");
         jdbc.update("INSERT INTO organizer(id,name) VALUES (900,'测试主办方')");
         jdbc.update("INSERT INTO audience_account(id,nickname) VALUES (901,'小李'),(902,'小周')");
+    }
+
+    /**
+     * 卡住真实 Broker 回调直到 HTTP 202 返回，检验无主库行时的本人查询与带凭证恢复。
+     * @throws Exception 真实依赖启动、执行或等待失败
+     */
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bethere.purchase.handoff", matches = "broker")
+    void confirmsBrokerBeforeRegistrationAndFencesLateCacheFill() throws Exception {
+        long session = publish(1);
+        UUID id = UUID.randomUUID();
+        String server = versions.serverId();
+        var hold = new PurchaseReservation(session, 1, 901, id);
+        String mark = "bethere:session:" + session + ":1:mq-confirmed";
+        String cache = "bethere:pending:" + server + ":" + id;
+        assertThat(index.lookup(session, id).maybe()).isFalse();
+        await().atMost(Duration.ofSeconds(10)).until(() -> admission.latestSnapshot()
+                .filter(sample -> !sample.paused() && Instant.now().isBefore(sample.validUntil())).isPresent());
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        doAnswer(call -> {
+            entered.countDown();
+            if (!release.await(25, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("测试未放开原号登记");
+            }
+            return call.callRealMethod();
+        }).when(registration).accept(any(), eq(hold), eq(server));
+        String path = "/api/purchase-requests/" + id;
+        try {
+            var post = submit(session, id, "user-fixture", false);
+            assertThat(post.status()).as(post.body().toString()).isEqualTo(202);
+            assertThat(post.receipt()).isNotEmpty();
+            // 首次路由发现可能晚于快照过期，缓存的起点是同步发送确认。
+            assertThat(redis("GET", cache)).isEqualTo("P:901:" + session);
+            assertThat(redis("HGET", mark, id.toString())).isNotEmpty();
+            assertThat(index.holdCount()).isPositive();
+            assertThat(queries.findForUser(901, id)).isEmpty();
+            assertThat(request("GET", path, "user-fixture", "").body().path("status").asString()).isEqualTo("PENDING");
+            redis("DEL", cache);
+            assertThat(request("GET", path, "user-fixture", "").status()).isEqualTo(200);
+            redis("HDEL", mark, id.toString());
+            assertThat(request("GET", path, "user-fixture", "", post.receipt()).status()).isEqualTo(200);
+            assertThat(request("GET", path, "other-fixture", "", post.receipt()).status()).isEqualTo(404);
+            assertThat(request("GET", path, "user-fixture", "", post.receipt() + "x").status()).isEqualTo(503);
+            index.confirmBroker(hold, server);
+            assertThat(entered.await(35, TimeUnit.SECONDS)).isTrue();
+            assertThat(queries.findForUser(901, id)).isEmpty();
+        } finally {
+            release.countDown();
+        }
+        long order = awaitOrder(id);
+        await().atMost(Duration.ofSeconds(8)).until(() -> redis("HEXISTS", mark, id.toString()).equals("0"));
+        index.confirmBroker(hold, server);
+        assertThat(redis("EXISTS", cache)).isEqualTo("0");
+        assertThat(submit(session, id, "user-fixture", false).body().path("order").path("id").longValue())
+                .isEqualTo(order);
+        verify(producer, org.mockito.Mockito.never()).enqueueFirst(new OrderLockMessage(id));
+        var encoded = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(producer).sendApplication(eq(new OrderLockMessage(id)), encoded.capture());
+        assertThat(producer.sendApplication(new OrderLockMessage(id), encoded.getValue()))
+                .isEqualTo(OrderLockProducer.SendResult.CONFIRMED);
+        verify(registration, org.mockito.Mockito.timeout(15000).atLeast(2)).accept(any(), eq(hold), eq(server));
+        assertThat(awaitOrder(id)).isEqualTo(order);
+    }
+
+    /**
+     * 在已答复的消息登记前撤销场次基线，重建过滤器不得放行第二次预占或阻止原消息落库。
+     * @throws Exception 真实依赖执行失败或未观察到订单
+     */
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bethere.purchase.handoff", matches = "broker")
+    void registersSignedApplicationAfterContinuityLoss() throws Exception {
+        long session = publish(1);
+        var version = new SessionVersion(session, 1);
+        UUID id = UUID.randomUUID();
+        String server = versions.serverId();
+        var hold = new PurchaseReservation(session, 1, 901, id);
+        var release = new CountDownLatch(1);
+        doAnswer(call -> {
+            if (!release.await(25, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("测试未放开撤销基线后的登记");
+            }
+            return call.callRealMethod();
+        }).when(registration).accept(any(), eq(hold), eq(server));
+        index.lookup(session, id);
+        await().atMost(Duration.ofSeconds(10)).until(() -> admission.latestSnapshot()
+                .filter(sample -> !sample.paused() && Instant.now().isBefore(sample.validUntil())).isPresent());
+        String ready = "bethere:purchase-filter:ready";
+        String path = "/api/purchase-requests/" + id;
+        try {
+            var post = submit(session, id, "user-fixture", false);
+            assertThat(post.status()).isEqualTo(202);
+            entries.invalidateContinuity(version);
+            recovery.recover(version);
+            assertThat(entryState(session)).isEqualTo("PAUSED_FOR_INSPECTION");
+            redis("DEL", ready);
+            assertThat(request("GET", path, "user-fixture", "", post.receipt()).status()).isEqualTo(200);
+            assertThat(redis("GET", ready)).isEqualTo("recovering:" + server);
+            assertThat(submit(session, UUID.randomUUID(), "other-fixture", false).status()).isEqualTo(503);
+            assertThat(queries.findForUser(901, id)).isEmpty();
+            release.countDown();
+            long order = awaitOrder(id);
+            assertThat(request("GET", path, "user-fixture", "").body().path("order").path("id").longValue())
+                    .isEqualTo(order);
+        } finally {
+            release.countDown();
+            // 仅撤销本用例对共享测试容器施加的故障，留给后续用例正常的原号索引。
+            jdbc.update("UPDATE ticket_session SET redis_server_id=? WHERE id=? AND redis_server_id IS NULL", server,
+                    session);
+            redis("DEL", ready);
+        }
+    }
+
+    /**
+     * 模拟第一次没有发出，Redis 到期巡检以相同原号投递完整消息，最终只有一个订单。
+     * @throws Exception 无法观察原号恢复或实际订单
+     */
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bethere.purchase.handoff", matches = "broker")
+    void restoresUnconfirmedApplicationThroughRedisInspection() throws Exception {
+        long session = publish(1);
+        UUID id = UUID.randomUUID();
+        index.lookup(session, id);
+        await().atMost(Duration.ofSeconds(10)).until(() -> admission.latestSnapshot()
+                .filter(sample -> !sample.paused() && Instant.now().isBefore(sample.validUntil())).isPresent());
+        var message = new OrderLockMessage(id);
+        doReturn(OrderLockProducer.SendResult.CONFIRMATION_UNKNOWN).doCallRealMethod()
+                .when(producer).sendApplication(eq(message), anyString());
+        assertUnknown(submit(session, id, "user-fixture", false));
+        assertThat(queries.findForUser(901, id)).isEmpty();
+        inspection.inspectDue(Instant.now().plusSeconds(60), 32);
+        long order = awaitOrder(id);
+        assertThat(submit(session, id, "user-fixture", true).body().path("order").path("id").longValue())
+                .isEqualTo(order);
+        verify(producer, org.mockito.Mockito.times(2)).sendApplication(eq(message), anyString());
     }
 
     /**
@@ -1873,8 +2017,23 @@ final class PurchaseDeliveryIT {
      * @throws Exception HTTP 或正文读取失败
      */
     private Reply request(String method, String path, String token, String body) throws Exception {
+        return request(method, path, token, body, "");
+    }
+
+    /**
+     * 在原黑盒调用里显式指定签名凭证。
+     * @param method 请求方法
+     * @param path 请求路径
+     * @param token 调用身份
+     * @param body 请求正文
+     * @param receipt 受理凭证或空字符串
+     * @return 含签名头和正文的结果
+     * @throws Exception 无法发送、解析或读取响应
+     */
+    private Reply request(String method, String path, String token, String body, String receipt) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
-                .header("Authorization", "Bearer " + token).header("Content-Type", "application/json")
+                .header(PurchaseHandoff.RECEIPT, receipt).header("Authorization", "Bearer " + token)
+                .header("Content-Type", "application/json")
                 .timeout(Duration.ofSeconds(8))
                 .method(method,
                         body.isEmpty() ? HttpRequest.BodyPublishers.noBody()
@@ -1882,7 +2041,7 @@ final class PurchaseDeliveryIT {
                 .build();
         var reply = http.send(request, HttpResponse.BodyHandlers.ofString());
         return new Reply(reply.statusCode(), reply.headers().firstValue("cache-control").orElse(""),
-                json.readTree(reply.body()));
+                json.readTree(reply.body()), reply.headers().firstValue(PurchaseHandoff.RECEIPT).orElse(""));
     }
 
     /**
@@ -1890,7 +2049,8 @@ final class PurchaseDeliveryIT {
      * @param status HTTP 状态
      * @param cacheControl 缓存控制头
      * @param body 解码后的业务正文
+     * @param receipt 签名受理凭证，无凭证为空串
      */
-    private record Reply(int status, String cacheControl, JsonNode body) {
+    private record Reply(int status, String cacheControl, JsonNode body, String receipt) {
     }
 }

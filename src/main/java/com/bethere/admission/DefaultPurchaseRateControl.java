@@ -33,6 +33,8 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
     private static final Logger LOGGER = LoggerFactory.getLogger(DefaultPurchaseRateControl.class);
     /** 从普通池读取全平台累计计数。 */
     private final PurchaseRequestMapper requests;
+    /** Broker 档使用原占用总量覆盖尚未进入主库的申请。 */
+    private final com.bethere.reservation.PurchaseEntryIndex brokerIndex;
     /** 为样本记录观察起点。 */
     private final Clock clock;
     /** Redis 启用开关及固定速率。 */
@@ -68,12 +70,16 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
      * @param properties 采样与积压配置
      * @param policy AIMD 决策规则
      * @param rates Redis 调速轮次
+     * @param handoff 持久化策略
+     * @param index 当前实例全局占用目录
      * @param metrics 入口计数
      * @throws IllegalArgumentException AIMD 的初始速率超出配置范围
      */
     DefaultPurchaseRateControl(PurchaseRequestMapper requests, Clock clock, RedisPurchaseProperties redis,
             PurchaseAdmissionProperties properties, AimdRatePolicy policy, RedisRateLimitStore rates,
-            PurchasePipelineMetrics metrics) {
+            PurchasePipelineMetrics metrics, com.bethere.purchase.PurchaseHandoff handoff,
+            com.bethere.reservation.PurchaseEntryIndex index) {
+        this.brokerIndex = handoff.broker() ? index : null;
         if (properties.adaptive() && (redis.tokensPerSecond() < properties.minimumRate()
                 || redis.tokensPerSecond() > properties.maximumRate())) {
             throw new IllegalArgumentException("bethere.admission.initial-rate 必须在 minimum-rate 和 maximum-rate 之间");
@@ -224,8 +230,9 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
                 return null;
             }
             return new Sample(observed, totals.accepted(), totals.completed(),
-                    metrics.purchaseCount(PurchaseEvent.OVERLOAD_REJECTION));
-        } catch (DataAccessException failure) {
+                    metrics.purchaseCount(PurchaseEvent.OVERLOAD_REJECTION),
+                    brokerIndex == null ? 0 : brokerIndex.holdCount());
+        } catch (DataAccessException | ResultUnavailableException failure) {
             metrics.recordBackground("admission_sample", false, Duration.ofNanos(System.nanoTime() - started));
             resetWindows();
             LOGGER.atWarn().addKeyValue("elapsed_nanos", System.nanoTime() - started).setCause(failure)
@@ -303,14 +310,15 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
      * @param accepted 主库累计受理
      * @param completed 主库累计完成
      * @param rejected 本进程累计真实过载拒绝
+     * @param held 当前所有未结清预占，主库档为零
      */
-    private record Sample(Instant observed, long accepted, long completed, long rejected) {
+    private record Sample(Instant observed, long accepted, long completed, long rejected, long held) {
         /**
-         * 计算本次读视图中的待处理量。
-         * @return 同一读视图的受理总量减完成总量
+         * 原占用涵盖已登记待锁工作，取较大值避免重复累加。
+         * @return 保护使用的待处理量
          */
         long pending() {
-            return accepted - completed;
+            return Math.max(held, accepted - completed);
         }
     }
 }

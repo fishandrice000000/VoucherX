@@ -8,6 +8,14 @@ import java.util.Optional;
 public interface OrderLockProducer {
 
     /**
+     * 为尚未登记的完整购票申请同步申请发送许可并等待刷盘回执。
+     * @param message 原号
+     * @param application 包含全部原占用信息的签名属性
+     * @return 本次投递能否确认，未获许可不发消息
+     */
+    SendResult sendApplication(OrderLockMessage message, String application);
+
+    /**
      * 受理事务确认首次提交后尝试放入有界执行器。执行任务临近发送才取许可，HTTP 线程无需等待 Broker。队满时原申请由主库到期扫描找回。
      *
      * @param message 刚完成首次受理的原号消息

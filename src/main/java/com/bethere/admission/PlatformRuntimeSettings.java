@@ -52,6 +52,8 @@ public class PlatformRuntimeSettings {
         var redis = app.getBean(RedisPurchaseProperties.class);
         var mq = app.getBean(LockDeliveryProperties.class);
         var processing = app.getBean(PurchaseProcessingProperties.class);
+        out.put("bethere.purchase.handoff",
+                app.getBean(com.bethere.purchase.PurchaseHandoff.class).broker() ? "broker" : "mysql");
         var registration = app.getBean(RegistrationSettings.class);
         out.put("bethere.purchase.registration.mode", registration.mode().name().toLowerCase(Locale.ROOT));
         out.put("bethere.purchase.registration.workers", registration.workers());

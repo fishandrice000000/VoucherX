@@ -148,6 +148,11 @@
         WHERE redis_server_id &lt;&gt; #{server} ORDER BY id LIMIT #{limit}
     </select>
 
+    <select id="hasUnboundPausedSession" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM ticket_session
+                      WHERE entry_state = 'PAUSED_FOR_INSPECTION' AND redis_server_id IS NULL)
+    </select>
+
     <update id="revokeBinding">
         UPDATE ticket_session SET entry_state = 'PAUSED_FOR_INSPECTION', redis_server_id = NULL, pause_requested = TRUE
         WHERE id = #{binding.session} AND reservation_version = #{binding.version} AND redis_server_id = #{binding.server}

@@ -60,6 +60,22 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 先在票务库创建 `audience_account` 并给开发凭据配置 `role=user` 和 `user-id`。平台使用 `bethere.redis.uri` 和 `bethere.mq.nameserver` 连接本部署。观众以 Bearer 凭据提交 `POST /api/sessions/{sessionId}/purchase-requests`，正文为 `{"requestId":"<首次发送前保存的 UUIDv4>"}`。收到 202 后按原号调用 `GET /api/purchase-requests/{requestId}`。锁票后可从 `order` 取得原单、来源桶、成交价和绝对付款截止。默认付款窗口为 10 分钟。入口按已受理待锁的积压调速，部署参数 `bethere.admission.mode=fixed` 可切换为固定速率。
 
+### 单 Broker 同步受理试验
+
+默认 `bethere.purchase.handoff=mysql`，申请在主库提交后答复。试验档先为单 Broker 设置 `flushDiskType=SYNC_FLUSH` 并重启，在平台环境提供至少 32 字节的高熵 `BT_PURCHASE_RECEIPT_SECRET`，同一部署重启沿用密钥。平台配置如下。
+
+```properties
+bethere.purchase.handoff=broker
+bethere.purchase.registration.mode=adaptive
+bethere.purchase.registration.workers=4
+```
+
+检查启动日志的 `flushDiskType=SYNC_FLUSH` 和 `BETHERE_RUNTIME_SETTINGS`。仅完整购票申请等待刷盘。LOCK_ORDER 保留 UUID 消息体和 Key，`BT_APPLICATION` 绑定原号、账号、场次、版本、原到达时间和实例。消费端先合批登记，再按原号锁票，终态提交后确认。主库巡检继续补投已登记的纯原号。支付和出票消息已有主库待办，无需等本次刷盘。
+
+收到 202 后保存响应头 `X-BeThere-Receipt`，查询时在同名请求头带回。凭证与本人和原号绑定，仅证明受理。发送超时的当次请求只核实 Redis，无法确认时返回 503 `OUTCOME_UNKNOWN`，保留原号。GET 只读，核实 POST 和后台预占巡检可沿原号补送。等待付款仍以查出的原订单为准。
+
+本档用于固定拓扑的单实例实验。切换前停新购票，保持消费，逐队列核对位点、重试、死信、在途预占与主库待处理，排清后再切换配置、制品和密钥。运行期间不更换节点或刷盘配置。基线丢失时旧版暂停。重建原号位图若发现未绑定的暂停版本，将暂停全局新预占并仅保留有预算的查回。排清重试和死信，逐号核对完整消息、主库和库存，恢复可信绑定后使 `bethere:purchase-filter:ready` 失效并核实重建，再恢复放号。主库登记前无法抵御唯一磁盘永久损坏和消息到期清理。试验入口和原件说明见[远程测试](scripts/remote-test/README.md)。
+
 ## 付款与独立渠道
 
 观众点击付款时调用 `POST /api/orders/{orderId}/payments`，正文为 `{"attemptId":"<本次尝试号>"}`。观众取消同一订单可调用 `POST /api/orders/{orderId}/cancel`。付款结果未知时沿用尝试号，按购票原号查询已提交的进度。
@@ -68,7 +84,7 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 ## 取票与验票
 
-观众轮询原号时，平台可用 Redis 返回已从 MySQL 确认的本人 `PENDING`。锁票成功或失败提交后清除该号缓存，后续查回走主库取得订单或失败原因。默认有效期为 `5000ms` 加均匀随机的 `0..2000ms`（含端点），从开始回源读取计时，命中不续期。可在平台配置中覆盖 `bethere.lookup.pending-cache.base-ttl` 和 `bethere.lookup.pending-cache.max-jitter`，后者设为 `0ms` 即固定 TTL。
+观众轮询原号时，平台可用 Redis 返回已持久受理的本人 `PENDING`。锁票成功或失败提交后清除该号缓存，后续查回走主库取得订单或失败原因。默认有效期为 `5000ms` 加均匀随机的 `0..2000ms`（含端点），从开始回源读取或首次写入 MQ 确认快照计时，命中不续期。可在平台配置中覆盖 `bethere.lookup.pending-cache.base-ttl` 和 `bethere.lookup.pending-cache.max-jitter`，后者设为 `0ms` 即固定 TTL。
 
 平台确认收款后按原订单异步出票。观众用购票原号查询 `GET /api/purchase-requests/{requestId}`。看到 `ISSUED` 时，`order.ticketId` 即为该订单的电子票号。验票后用同一原号可查到 `CHECKED_IN` 和同一张票。
 

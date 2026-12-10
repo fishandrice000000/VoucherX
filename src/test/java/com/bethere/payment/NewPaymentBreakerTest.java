@@ -5,6 +5,7 @@ import static org.mockito.Mockito.*;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
+import org.springframework.http.ResponseEntity;
 import org.junit.jupiter.api.Test;
 import com.bethere.admission.CircuitBreaker;
 import com.bethere.admission.DependencyCircuitBreaker;
@@ -22,8 +23,10 @@ class NewPaymentBreakerTest {
         when(channel.configured()).thenReturn(true);
         var breaker = new DependencyCircuitBreaker(Duration.ofSeconds(10), Duration.ofSeconds(3), 2, 50, 2);
         var meters = new SimpleMeterRegistry();
+        var executor = new PaymentExecutor(new PaymentExecutionSettings(false, 1, 0, Duration.ofMillis(250),
+                Duration.ofMillis(3500), Duration.ofSeconds(10)), meters);
         var http = new PaymentHttp(ledger, channel, breaker, meters, mock(com.bethere.messaging.BusinessMessages.class),
-                mock(PaymentSettings.class));
+                mock(PaymentSettings.class), executor);
         var order = new PaymentLedger.Order(1, 2, 18000, BigDecimal.TEN, "AWAITING_PAYMENT", BigDecimal.ONE, "p", false,
                 "a", "NOT_SENT", null, null);
         var ready = new PaymentLedger.Progress(1, "p", "a", "NOT_SENT", "AWAITING_PAYMENT", null);
@@ -38,7 +41,8 @@ class NewPaymentBreakerTest {
         assertThat(breaker.state()).isEqualTo(CircuitBreaker.State.CLOSED);
         http.pay(2, 1, request);
         assertThat(breaker.state()).isEqualTo(CircuitBreaker.State.OPEN);
-        assertThat(http.pay(2, 1, request).getStatusCode().value()).isEqualTo(503);
+        assertThat(((ResponseEntity<?>) http.pay(2, 1, request)).getStatusCode().value()).isEqualTo(503);
+        executor.shutdown();
         verify(channel, times(2)).call("p", order.binding(), "attempts", "a");
         verify(ledger, times(2)).markSending(1, "a");
         verify(ledger).direct(1, "a", decline);

@@ -8,6 +8,7 @@ import javax.sql.DataSource;
 import com.bethere.order.OrderPaymentWindow;
 import com.bethere.order.lock.LockDeliveryProperties;
 import com.bethere.payment.PaymentSettings;
+import com.bethere.payment.PaymentExecutionSettings;
 import com.bethere.purchase.PurchaseProcessingProperties;
 import com.bethere.order.lock.DeadLetterSettings;
 import com.bethere.reservation.RedisPurchaseProperties;
@@ -45,6 +46,8 @@ class PlatformRuntimeSettingsTest {
         when(app.getBean(com.bethere.messaging.ConsumerSettings.class))
                 .thenReturn(bind.bindOrCreate("bethere.background", com.bethere.messaging.ConsumerSettings.class));
         when(app.getEnvironment()).thenReturn(env);
+        when(app.getBean(PaymentExecutionSettings.class))
+                .thenReturn(bind.bindOrCreate("bethere.payment.executor", PaymentExecutionSettings.class));
         when(app.getBean(PurchaseAdmissionProperties.class))
                 .thenReturn(bind.bindOrCreate("bethere.admission", PurchaseAdmissionProperties.class));
         when(app.getBean(RedisPurchaseProperties.class))
@@ -85,6 +88,15 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.purchase.dead-letter.batch-size").asInt()).isEqualTo(17);
             assertThat(values.get("bethere.breaker.new-payment.cooldown").asString()).isEqualTo("PT7S");
             assertThat(values.get("bethere.recovery.issue-ticket.first-check-delay").asString()).isEqualTo("PT5S");
+            assertThat(values.get("bethere.payment.merge-prepare").asBoolean()).isTrue();
+            assertThat(values.get("bethere.payment.direct-confirm").asBoolean()).isTrue();
+            assertThat(values.get("bethere.payment.callback.fast-ack").asBoolean()).isTrue();
+            assertThat(values.get("bethere.payment.executor.enabled").asBoolean()).isTrue();
+            assertThat(values.get("bethere.payment.executor.concurrency").asInt()).isEqualTo(128);
+            assertThat(values.get("bethere.payment.executor.queue-capacity").asInt()).isEqualTo(64);
+            assertThat(values.get("bethere.payment.executor.queue-timeout").asString()).isEqualTo("PT0.25S");
+            assertThat(values.get("bethere.payment.executor.response-timeout").asString()).isEqualTo("PT3.5S");
+            assertThat(values.get("bethere.payment.executor.shutdown-timeout").asString()).isEqualTo("PT10S");
             assertThat(values.get("bethere.payment.reconcile.concurrency").asInt()).isEqualTo(4);
             assertThat(values.get("bethere.purchase.outcome-store").asString()).isEqualTo("ticket_order");
             assertThat(values.get("bethere.purchase.dead-letter.max-rounds").asInt()).isEqualTo(2);

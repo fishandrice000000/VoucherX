@@ -67,7 +67,7 @@ final class ExperimentProbeTest {
                             return lane;
                         });
                     } finally {
-                        probe.finished(202, "POST", "/api/test");
+                        probe.finished(202, "POST", "/api/test", false);
                     }
                 }));
             }

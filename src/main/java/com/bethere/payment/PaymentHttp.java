@@ -4,6 +4,7 @@ import com.bethere.messaging.BusinessMessages;
 import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import com.bethere.admission.CircuitBreaker;
 import com.bethere.identity.AuthenticatedAudience;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -27,6 +28,8 @@ public class PaymentHttp implements AuthenticatedAudience {
     private final CircuitBreaker breaker;
     /** 收款事务提交后触发首次出票。 */
     private final BusinessMessages messages;
+    /** 在本实例内限制新付款请求的并发和等待。 */
+    private final PaymentExecutor executor;
     /** 启动时确定付款准备事务边界。 */
     private final boolean mergePrepare;
     /** 区分未发出与已经可能送达的调用。 */
@@ -39,15 +42,17 @@ public class PaymentHttp implements AuthenticatedAudience {
      * @param meters 入口计数
      * @param messages 首投与巡检共用的业务消息入口
      * @param settings 本实例付款开关
+     * @param executor 执行用户付款的有界线程与等待预算
      */
     public PaymentHttp(PaymentLedger ledger, ChannelClient channel,
             @Qualifier("newPaymentBreaker") CircuitBreaker breaker, MeterRegistry meters, BusinessMessages messages,
-            PaymentSettings settings) {
+            PaymentSettings settings, PaymentExecutor executor) {
         this.ledger = ledger;
         this.channel = channel;
         this.breaker = breaker;
         this.meters = meters;
         this.messages = messages;
+        this.executor = executor;
         this.mergePrepare = settings.mergePrepare();
     }
 
@@ -57,17 +62,16 @@ public class PaymentHttp implements AuthenticatedAudience {
     public record Attempt(String attemptId) {
     }
 
-    /** 提交意图后，在事务外向 Mock 发出付款。
+    /** 交给付款执行器，在原 HTTP 请求上回复最终可见的已提交进度。
      * @param actor 已认证观众
      * @param orderId 原订单
      * @param attempt 此次或重放的尝试
-     * @return 该次尝试的已提交进展
+     * @return 同步回执或承载同样回执的异步结果
      */
     @PostMapping("/payments")
-    public ResponseEntity<PaymentLedger.Progress> pay(@RequestAttribute(AuthenticatedAudience.USER_ID) long actor,
+    public Object pay(@RequestAttribute(AuthenticatedAudience.USER_ID) long actor,
             @PathVariable long orderId, @RequestBody Attempt attempt) {
-        return ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT,
-                () -> submit(actor, orderId, attempt.attemptId()));
+        return executor.execute(beginSend -> submit(actor, orderId, attempt.attemptId(), beginSend));
     }
 
     /**
@@ -75,9 +79,11 @@ public class PaymentHttp implements AuthenticatedAudience {
      * @param actor 付款人
      * @param orderId 原订单号
      * @param a 付款尝试号
+     * @param beginSend 在调用 Mock 前且仅在此处申请本次发送权
      * @return 原尝试的已提交进展与 HTTP 状态
      */
-    private ResponseEntity<PaymentLedger.Progress> submit(long actor, long orderId, String a) {
+    private ResponseEntity<PaymentLedger.Progress> submit(long actor, long orderId, String a,
+            BooleanSupplier beginSend) {
         // 合并模式先借许可，重放或登记失败时直接归还，不产生渠道调用样本。
         var prepared = mergePrepare ? null : ledger.prepare(orderId, actor, a);
         if (prepared != null && !prepared.sendable(a)) {
@@ -109,6 +115,10 @@ public class PaymentHttp implements AuthenticatedAudience {
             }
             if (dispatch.binding() == null) {
                 return ResponseEntity.ok(dispatch.progress());
+            }
+            // 即使登记事务在 HTTP 等待截止后才提交，也禁止启动新的扣款。原号仍由查单和关单恢复。
+            if (!beginSend.getAsBoolean()) {
+                return ResponseEntity.status(504).build();
             }
             observePermit(dispatch.progress(), permit);
             try {

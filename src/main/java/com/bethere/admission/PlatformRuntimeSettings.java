@@ -151,6 +151,14 @@ public class PlatformRuntimeSettings {
                 out.put(prefix + "first-check-delay", bind.bind(prefix + "first-check-delay", Duration.class).get());
             }
         }
+        var executor = app.getBean(com.bethere.payment.PaymentExecutionSettings.class);
+        key = "bethere.payment.executor.";
+        out.put(key + "enabled", executor.enabled());
+        out.put(key + "concurrency", executor.concurrency());
+        out.put(key + "queue-capacity", executor.queueCapacity());
+        out.put(key + "queue-timeout", executor.queueTimeout());
+        out.put(key + "response-timeout", executor.responseTimeout());
+        out.put(key + "shutdown-timeout", executor.shutdownTimeout());
         out.put("bethere.payment.merge-prepare", payment.mergePrepare());
         out.put("bethere.payment.direct-confirm", payment.directConfirm());
         out.put("bethere.payment.callback.fast-ack", payment.callback().fastAck());

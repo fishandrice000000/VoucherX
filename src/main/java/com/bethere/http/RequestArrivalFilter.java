@@ -46,6 +46,14 @@ public final class RequestArrivalFilter extends OncePerRequestFilter {
         this.clock = clock;
     }
 
+    /** 异步响应在恢复分派后才能记录最终状态。
+     * @return 需要再次进入此过滤器以结束原动作的观测时返回假
+     */
+    @Override
+    protected boolean shouldNotFilterAsyncDispatch() {
+        return experiment == null;
+    }
+
     /**
      * 在调用后续过滤器和解析正文前写入到达时刻。
      *
@@ -58,17 +66,30 @@ public final class RequestArrivalFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        String actionId = request.getHeader("X-BeThere-Action-Id");
+        if (isAsyncDispatch(request)) {
+            try {
+                chain.doFilter(request, response);
+            } finally {
+                if (experiment != null && actionId != null && request.getRequestURI().startsWith("/api/")
+                        && !request.isAsyncStarted()) {
+                    experiment.event("http_finished", "actionId", actionId, "method", request.getMethod(),
+                            "path", request.getRequestURI(), "status", response.getStatus());
+                }
+            }
+            return;
+        }
         Instant arrived = clock.instant();
         request.setAttribute(ARRIVED_AT, arrived);
         response.setHeader("X-BeThere-Received-At", arrived.toString());
-        String actionId = request.getHeader("X-BeThere-Action-Id");
         if (experiment != null && actionId != null && request.getRequestURI().startsWith("/api/")) {
             experiment.arrived(actionId, "1".equals(request.getHeader("X-BeThere-Repeat")),
                     request.getMethod(), request.getRequestURI());
             try {
                 filterEntry(request, response, chain, arrived);
             } finally {
-                experiment.finished(response.getStatus(), request.getMethod(), request.getRequestURI());
+                experiment.finished(response.getStatus(), request.getMethod(), request.getRequestURI(),
+                        request.isAsyncStarted());
             }
         } else {
             filterEntry(request, response, chain, arrived);

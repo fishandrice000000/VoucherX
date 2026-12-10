@@ -157,12 +157,13 @@ public final class ExperimentProbe {
      * @param status 实际 HTTP 状态
      * @param method 实际请求方法
      * @param path 实际请求路径
+     * @param suspended 当前线程已交出请求，结束事件交给恢复分派的线程
      */
-    public void finished(int status, String method, String path) {
-        try {
-            event("http_finished", "actionId", http.get().actionId(), "method", method, "path", path, "status", status);
-        } finally {
-            http.remove();
+    public void finished(int status, String method, String path, boolean suspended) {
+        var arrival = http.get();
+        http.remove();
+        if (!suspended) {
+            event("http_finished", "actionId", arrival.actionId(), "method", method, "path", path, "status", status);
         }
     }
 

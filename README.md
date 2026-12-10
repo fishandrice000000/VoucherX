@@ -79,6 +79,10 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 观众点击付款时调用 `POST /api/orders/{orderId}/payments`，正文为 `{"attemptId":"<本次尝试号>"}`。观众取消同一订单可调用 `POST /api/orders/{orderId}/cancel`。付款结果未知时沿用尝试号，按购票原号查询已提交的进度。
 
+默认在独立虚拟线程中执行付款，原 HTTP 请求等待处理结果。`bethere.payment.executor.` 下的 `enabled=true`、`concurrency=128`、`queue-capacity=64`、`queue-timeout=250ms`、`response-timeout=3500ms`、`shutdown-timeout=10s` 均可配置。关闭执行器会在调用线程同步处理。运行配置见启动回执，执行中数量、队列长度、等待和拒绝原因见 `bethere.payment.executor.*` 指标。
+
+队满、排队超时或停机拒绝返回 503 和 `PAYMENT_BUSY`，该次排队任务不会稍后扣款。HTTP 等待超时返回 504 和 `PAYMENT_RESULT_UNKNOWN`，已经发出的请求仍可完成收款。两种情况均保留原号，不能把本次错误解释为历史付款失败。
+
 付款默认合并发送前登记和可能发送标记，事务提交后才调用渠道。同步成功回执、通知消费和主动核实共用原单裁决，首个确认者记录 DIRECT、NOTICE 或 RECONCILE，提交后才首投出票。结果未知时保留原支付单，等待回调或查单。设置 `bethere.payment.merge-prepare=false` 可拆回两次准备事务，`bethere.payment.direct-confirm=false` 可只登记同步报告，`bethere.payment.callback.fast-ack=false` 可让所有回调持久收悉。三个开关独立生效。
 
 独立的 `mock-channel` 服务使用 `channel-mysql` 和渠道自己的 Flyway V1。默认回调平台的 `/api/payment-notifications`，已确认且完全匹配的成功通知直接返回 204，其余通知持久收悉后按原号经 MQ 核实。变更平台端口时一并修改 `BETHERE_CALLBACK_URL`。渠道池默认为 2–16 个连接。可在票务部署的 `.env` 设置 `BETHERE_MOCK_ENV_FILE` 指向独立的渠道环境文件，覆盖 `BETHERE_MOCK_*`、连接池或回调重试参数。未付关单、已付待出票和全额退款进度均由原订单裁决。

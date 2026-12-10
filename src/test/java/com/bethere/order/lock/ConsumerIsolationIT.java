@@ -208,7 +208,11 @@ class ConsumerIsolationIT {
             assertThat(send("LOCK_ORDER", "LOCK_ORDER", request)).isEqualTo(ConsumeConcurrentlyStatus.CONSUME_SUCCESS);
             assertThat(sessions("locked")).containsOnly(lock);
             long id = jdbc.queryForObject("SELECT id FROM ticket_order WHERE session_id=?", Long.class, sessionId);
-            var start = paymentHttp.pay(1, id, new PaymentHttp.Attempt("attempt")).getBody();
+            var pending = (org.springframework.web.context.request.async.DeferredResult<?>) paymentHttp.pay(1, id,
+                    new PaymentHttp.Attempt("attempt"));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5)).until(pending::hasResult);
+            var reply = (org.springframework.http.ResponseEntity<?>) pending.getResult();
+            var start = (PaymentLedger.Progress) reply.getBody();
             assertThat(sessions("user_paid")).containsOnly(userPayment);
             var sending = payments.markSending(id, "attempt");
             String noticeId = UUID.randomUUID().toString();

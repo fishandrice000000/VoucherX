@@ -56,3 +56,7 @@ VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 
 运行与回收见[评测工具](../scripts/eval/README.md)和[远程测试](../scripts/remote-test/README.md)。
 
 分析已回收的 trace 从 [OTel 归档分析](otel-analysis/README.md)开始。
+
+- [bt-001-idempotency](bt-001-idempotency/README.md) 票务试次与原始证据。
+
+- [bt-002-admission-rate](bt-002-admission-rate/README.md) 票务试次与原始证据。

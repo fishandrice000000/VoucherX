@@ -11,7 +11,7 @@ ORDINARY_MAX = {"shared18": 40, "shared32": 56, "isolated": 48, "isolated32": 64
 PROFILES = tuple(ORDINARY_MAX)
 
 
-def profile_settings(profile, foreground_maxima=None, notice_resources=None, issue_resources=None):
+def profile_settings(profile, foreground_maxima=None, notice_resources=None, issue_resources=None, *, lock_resources=None):
     isolated = profile in ISOLATED_THREADS
     if profile not in PROFILES:
         raise ValueError("未知消费配置 " + profile)
@@ -37,7 +37,8 @@ def profile_settings(profile, foreground_maxima=None, notice_resources=None, iss
             prefix = BASE + tag.lower().replace("_", "-") + "."
             result.update({prefix + "concurrency": threads, prefix + "minimum-idle": minimum,
                            prefix + "maximum-pool-size": threads})
-    for tag, resources in (("payment-notice", notice_resources), ("issue-ticket", issue_resources)):
+    for tag, resources in (("lock-order", lock_resources), ("payment-notice", notice_resources),
+                           ("issue-ticket", issue_resources)):
         if resources is None:
             continue
         if profile != "split32":

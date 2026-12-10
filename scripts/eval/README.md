@@ -199,3 +199,5 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 同场可用 `--payment-notice-resources 32 32` 指定 MQ 确认收款回调线程数和专用池上限，两项可独立覆盖。前台 48/96/32 时，平台池合计 260，数据库上限 296。
 
 搭配 `--payment-notice-resources 24 24 --issue-ticket-resources 24 24` 可把收款和出票各设为 24 个线程和 24 个连接，沿用两池最小空闲 5。相对收款 32、出票 16，总预算相同。跨应用版本复测时可用 `--platform-jar PATH` 指定已校验的平台制品，`runtime.json` 记录实际运行的两份 JAR 摘要。
+
+锁票可通过 `--lock-order-resources THREADS CONNECTIONS` 单独覆盖。`consumer-profile.json` 保存三组覆盖值，`runtime.json` 和 `queue-progress.jsonl` 用于核对生效池容量和 SDK 订阅线程数。[单场启动参数](../remote-test/README.md#票务性能实验设施)

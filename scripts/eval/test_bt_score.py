@@ -81,6 +81,20 @@ class ConsumerResources(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile_settings("split32", notice_resources=(0, 32))
 
+    def test_lock_override_with_three_isolated_groups(self):
+        from bt_consumer_resources import profile_settings, pool_budgets, subscriptions
+        settings = profile_settings("split32", (48, 96, 32), (48, 48), (48, 48), lock_resources=(48, 48))
+        self.assertEqual({"LOCK_ORDER": 48, "PAYMENT_NOTICE": 48, "ISSUE_TICKET": 48},
+                         dict(subscriptions(settings).values()))
+        self.assertEqual(324, sum(pool_budgets(settings).values()))
+        separate = profile_settings("split32", lock_resources=(40, 48))
+        self.assertEqual(40, dict(subscriptions(separate).values())["LOCK_ORDER"])
+        self.assertEqual(48, pool_budgets(separate)["lock-order"])
+        self.assertEqual(10, separate["bethere.background.lock-order.minimum-idle"])
+        for profile, resources in (("shared18", (48, 48)), ("split32", (0, 48)), ("split32", (48, 9))):
+            with self.assertRaises(ValueError):
+                profile_settings(profile, lock_resources=resources)
+
     def test_redistribute_notice_and_issue_budget(self):
         from bt_consumer_resources import profile_settings, pool_budgets, subscriptions
         balanced = profile_settings("split32", (48, 96, 32), (24, 24), (24, 24))

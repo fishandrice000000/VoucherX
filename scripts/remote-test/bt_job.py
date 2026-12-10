@@ -268,7 +268,7 @@ def direct_payment(t):
 
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
           notice_resources=None, issue_resources=None, lock_resources=None, platform_jar=JAR,
-          fixed_admission_rate=None, registration_mode=None):
+          fixed_admission_rate=None, registration_mode=None, registration_workers=None):
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, notice_resources, issue_resources,
                                          lock_resources=lock_resources)
     requested_app = {**settings, **t["app"]}
@@ -277,7 +277,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     if registration_mode is not None:
         requested_app.update({
             "bethere.purchase.registration.mode": registration_mode,
-            "bethere.purchase.registration.workers": 2,
+            "bethere.purchase.registration.workers": 2 if registration_workers is None else registration_workers,
             "bethere.purchase.registration.max-batch-size": 32,
             "bethere.purchase.registration.queue-capacity": 256,
         })
@@ -620,7 +620,9 @@ def main():
     parser.add_argument("--consumer-profile", choices=consumers.PROFILES)
     parser.add_argument("--platform-cpus", type=int, choices=consumers.PLATFORM_CPU_MASKS, default=4)
     parser.add_argument("--registration-mode", choices=("single", "adaptive"),
-                        help="bt-002 正式第 1 场的受理事务策略，合批档 2 个写线程、每批最多 32、队列 256")
+                        help="bt-002 正式第 1 场的受理事务策略，合批档默认 2 个写线程、每批最多 32、队列 256")
+    parser.add_argument("--registration-workers", type=int, metavar="N",
+                        help="覆盖 adaptive 模式的购票受理写线程数，不改变批大小和购票池上限")
     parser.add_argument("--fixed-admission-rate", type=int, metavar="TPS",
                         help="bt-002 正式第 1 场的平台固定令牌补充速率，不改变发生器到达计划")
     parser.add_argument("--foreground-pool-max", nargs=3, type=int, metavar=("PURCHASE", "PAYMENT", "CALLBACK"),
@@ -642,6 +644,11 @@ def main():
                                        lock_resources=args.lock_order_resources)
         except ValueError as error:
             parser.error(str(error))
+    if args.registration_workers is not None:
+        if args.registration_mode != "adaptive":
+            parser.error("--registration-workers 仅适用于 --registration-mode adaptive")
+        if not 1 <= args.registration_workers <= 2**31 - 1:
+            parser.error("受理写线程数必须是正的 32 位整数")
     if args.fixed_admission_rate is not None and not 1 <= args.fixed_admission_rate <= 2**31 - 1:
         parser.error("固定入口速率必须是正的 32 位整数")
     if (args.consumer_profile or args.platform_cpus != 4 or args.registration_mode or args.fixed_admission_rate is not None) and (
@@ -687,7 +694,7 @@ def main():
                       lock_resources=args.lock_order_resources, notice_resources=args.payment_notice_resources,
                       issue_resources=args.issue_ticket_resources,
                       platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
-                      registration_mode=args.registration_mode)
+                      registration_mode=args.registration_mode, registration_workers=args.registration_workers)
                 code = 0
             except Exception as exc:
                 import traceback

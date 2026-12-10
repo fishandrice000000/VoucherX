@@ -128,4 +128,4 @@ scripts/remote-test/start-job.sh bt-smoke python3 scripts/remote-test/bethere-sm
 
 在 bt-002 正式第 1 场追加 `--fixed-admission-rate 150`，只把平台每秒补充的令牌数改为 150。省略时沿用 210。该参数不改变令牌桶容量、积压保护、冻结输入和试次矩阵。请求值写入 `runtime.json` 的 `requestedApp`，评分时与平台实际值核对。
 
-bt-002 健康固定侧正式第 1 场可追加 `--registration-mode adaptive`，专场使用 2 个购票写线程、每批最多 32 笔、等待上限 256。用 `--registration-mode single` 切回逐笔事务。评分对照请求与启动快照的四个配置值。省略时沿用应用默认值，历史归档不强制补字段。合批成功事件 `acceptance_batch` 按原号给出排队纳秒数，按批给出事务、Spring 提交阶段和从事务回调开始至事务退出的近似持连接时长。
+bt-002 健康固定侧正式第 1 场可追加 `--registration-mode adaptive`，专场默认使用 2 个购票写线程、每批最多 32 笔、等待上限 256。合批档追加 `--registration-workers 4` 可只把写线程改为 4，购票池上限不变。用 `--registration-mode single` 切回逐笔事务。评分对照请求与启动快照的四个配置值。省略时沿用应用默认值，历史归档不强制补字段。合批成功事件 `acceptance_batch` 按原号给出排队纳秒数，按批给出事务、Spring 提交阶段和从事务回调开始至事务退出的近似持连接时长。

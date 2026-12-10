@@ -48,7 +48,7 @@ class ConsumerProfileSelection(unittest.TestCase):
             out.mkdir(parents=True)
             args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal", "--consumer-profile", "split32",
                     "--platform-cpus", "8", "--lock-order-resources", "48", "48", "--fixed-admission-rate", "150",
-                    "--registration-mode", "adaptive"]
+                    "--registration-mode", "adaptive", "--registration-workers", "4"]
             with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
                   patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
                   patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
@@ -64,6 +64,20 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual(8, trial.call_args.kwargs["platform_cpus"])
             self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
             self.assertEqual("adaptive", trial.call_args.kwargs["registration_mode"])
+            self.assertEqual(4, trial.call_args.kwargs["registration_workers"])
+
+    def test_registration_workers_require_adaptive_first_formal_trial_and_positive_integer(self):
+        import sys
+        import bt_job
+        for number, mode, count in (("1", None, "4"), ("1", "single", "4"), ("1", "adaptive", "0"),
+                                    ("1", "adaptive", "-1"), ("1", "adaptive", "2147483648"),
+                                    ("2", "adaptive", "4"), ("all", "adaptive", "4")):
+            argv = ["bt_job", "--batch", "bt-002", "--trial", number, "--registration-workers", count]
+            if mode:
+                argv.extend(["--registration-mode", mode])
+            with self.subTest(argv=argv), patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
+                bt_job.main()
+            self.assertEqual(2, exc.exception.code)
 
     def test_fixed_rate_rejects_invalid_values_and_other_trials_before_deploy(self):
         import sys

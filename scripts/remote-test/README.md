@@ -129,3 +129,7 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 现行试次使用单 Broker 同步刷盘受理和 `ticket_order` 裁决。每场生成私有签名密钥和同步刷盘配置，发压前核对 Broker 实际值及应用启动回读。回收原件含刷盘回读、完整申请属性存在标记、凭证收发标记、终态裁决、死信恢复台账、支付发件箱、事件正文和支付履约排空。[Broker 同步刷盘受理专项](../eval/bethere-experiments.md#broker-同步刷盘受理专项)
 
 历史购票合批对照按归档离线复算。历史锁票漏首投侧和依赖独立待锁申请的定向夹具需使用原版本复现。
+
+## BeThere 性能基线
+
+[基线逐场入口](bt_capacity.py)冻结当前试次并按子批次编号启动、查询、回收和复算。基线使用现有 WSL 源码锁、tmux 和校时包装。操作及检查点见[性能基线手册](../eval/bethere-capacity-baseline.md)，原件按[基线索引](../../eval/bt-000-capacity-baseline/README.md)登记。

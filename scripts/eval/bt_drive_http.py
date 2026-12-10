@@ -13,11 +13,12 @@ PURCHASE_RECEIPT = "X-BeThere-Receipt"
 
 
 class Http:
-    def __init__(self, url):
+    def __init__(self, url, *, source_ip=None):
         u = urlsplit(url)
         if u.scheme != "http" or u.hostname not in ("localhost", "127.0.0.1"):
             raise ValueError("仅支持本机实验 HTTP 入口")
         self.host, self.port = u.hostname, u.port or 80
+        self.source_ip = source_ip
         self.idle = []
 
     async def request(self, method, path, headers, body, clock, stop):
@@ -27,18 +28,33 @@ class Http:
                 break
             writer.close()
         else:
-            reader, writer = await asyncio.open_connection(self.host, self.port)
+            if self.source_ip:
+                reader, writer = await asyncio.open_connection(
+                    self.host, self.port, local_addr=(self.source_ip, 0)
+                )
+            else:
+                reader, writer = await asyncio.open_connection(self.host, self.port)
         try:
             raw = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
             head = f"{method} {path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n"
-            clock["sentNs"] = time.time_ns()
-            if stop and clock["sentNs"] >= stop:
-                clock["sentNs"] = None
-                self.idle.append((reader, writer))
-                return 0, {"omitted": True}, None
-            writer.write(
-                (head + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode() + raw
-            )
+            if self.source_ip:
+                wire = (head + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode() + raw
+                clock["socketReadyNs"] = time.time_ns()
+                if stop and clock["socketReadyNs"] >= stop:
+                    self.idle.append((reader, writer))
+                    return 0, {"omitted": True}, None
+                writer.write(wire)
+                # 写入本地 TCP 传输后记时，服务器收到的时刻另由服务器写入回执。
+                clock["sentNs"] = time.time_ns()
+            else:
+                clock["sentNs"] = time.time_ns()
+                if stop and clock["sentNs"] >= stop:
+                    clock["sentNs"] = None
+                    self.idle.append((reader, writer))
+                    return 0, {"omitted": True}, None
+                writer.write(
+                    (head + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode() + raw
+                )
             await writer.drain()
             lines = (await reader.readuntil(b"\r\n\r\n")).decode("latin1").split("\r\n")
             status = int(lines[0].split()[1])
@@ -85,10 +101,12 @@ def log(f, d):
 
 
 class Client:
-    def __init__(self, url, out, suffix="", slots=256, *, follow_slots=None, purchase_slots=None, payment_slots=None):
-        self.http = Http(url)
-        self.events = (out / f"http{suffix}.jsonl").open("x", buffering=256 * 1024)
-        self.plans = (out / f"actions{suffix}.jsonl").open("x", buffering=256 * 1024)
+    def __init__(self, url, out, suffix="", slots=256, *, follow_slots=None, purchase_slots=None,
+                 payment_slots=None, capacity_slots=None, source_ip=None, evidence=None):
+        self.http = Http(url, source_ip=source_ip)
+        self.evidence = evidence
+        self.events = (out / f"http{suffix}.jsonl").open("x", buffering=256 * 1024) if not evidence else None
+        self.plans = (out / f"actions{suffix}.jsonl").open("x", buffering=256 * 1024) if not evidence else None
         self.slot = collections.defaultdict(lambda: asyncio.Semaphore(slots))
         if purchase_slots is not None:
             self.slot["purchase"] = asyncio.Semaphore(purchase_slots)
@@ -97,6 +115,11 @@ class Client:
         self.slot["payment"] = asyncio.Semaphore(payment_slots)
         if follow_slots is not None:
             self.slot["follow"] = asyncio.Semaphore(follow_slots)
+        self.capacity = capacity_slots
+        self.inflight = collections.Counter()
+        self.peaks = collections.Counter()
+        if self.capacity:
+            self.slot.update({name: asyncio.Semaphore(cap) for name, cap in self.capacity.items()})
         self.get_locks = {}
         self.purchase_receipts = {}
         self.counters = collections.Counter()
@@ -104,9 +127,16 @@ class Client:
         self.out = out
 
     def close(self):
-        self.events.close()
-        self.plans.close()
+        if not self.evidence:
+            self.events.close()
+            self.plans.close()
         self.http.close()
+
+    def record(self, stream, row):
+        if self.evidence:
+            self.evidence.write(stream, row)
+        else:
+            log(self.plans if stream == "actions" else self.events, row)
 
     async def control(self, method, path, body=None):
         self.ctl += 1
@@ -144,9 +174,13 @@ class Client:
         if path.startswith("/internal/eval/") or path == "/api/organizer/check-ins":
             record["requestBody"] = body
         if not primary:
-            log(self.plans, record)
+            self.record("actions", record)
         if planned > now:
             await until(planned)
+        actual_lane = lane or action
+        if self.capacity and actual_lane not in self.capacity:
+            raise ValueError(f"未知容量发压分路 {actual_lane}")
+        dispatch = time.time_ns() if self.capacity else None
         target = ORGANIZER if path.startswith("/api/organizer/") else row["accountId"]
         headers = {
             "Authorization": "Bearer " + token(target),
@@ -160,16 +194,21 @@ class Client:
             headers[PURCHASE_RECEIPT] = receipt_to_send
         lock = (
             self.get_locks.setdefault(row["requestId"], asyncio.Lock())
-            if method == "GET" and path.startswith("/api/purchase-requests/")
+            if not self.capacity and method == "GET" and path.startswith("/api/purchase-requests/")
             else asyncio.Lock()
         )
-        async with lock, self.slot[lane or action]:
+        queued = time.time_ns() if self.capacity else None
+        async with lock, self.slot[actual_lane]:
             sent = time.time_ns()
+            timing = {}
+            if self.capacity:
+                timing = dict(lane=actual_lane, dispatchNs=dispatch, slotQueuedNs=queued, slotAcquiredNs=sent)
             if stop and sent >= stop:
-                log(
-                    self.events,
+                self.record(
+                    "http",
                     dict(
                         record,
+                        **timing,
                         sentNs=None,
                         returnedNs=None,
                         status=0,
@@ -180,14 +219,27 @@ class Client:
                 )
                 return {"status": 0, "body": {}, "omitted": True}
             clock = {"sentNs": None}
+            if self.capacity:
+                self.inflight[actual_lane] += 1
+                self.peaks[actual_lane] = max(self.peaks[actual_lane], self.inflight[actual_lane])
             try:
-                status, reply, server = await asyncio.wait_for(
-                    self.http.request(method, path, headers, body, clock, stop), 4
-                )
+                if self.capacity:
+                    async with asyncio.timeout(4):
+                        status, reply, server = await self.http.request(method, path, headers, body, clock, stop)
+                else:
+                    status, reply, server = await asyncio.wait_for(
+                        self.http.request(method, path, headers, body, clock, stop), 4
+                    )
             except (OSError, asyncio.TimeoutError, EOFError, ValueError) as exc:
                 status, reply, server = 0, {"error": type(exc).__name__}, None
+                if self.capacity:
+                    reply.update(errno=getattr(exc, "errno", None), detail=str(exc)[:256])
+            finally:
+                if self.capacity:
+                    self.inflight[actual_lane] -= 1
             result = dict(
                 record,
+                **timing,
                 sentNs=clock["sentNs"],
                 returnedNs=time.time_ns(),
                 status=status,
@@ -196,6 +248,8 @@ class Client:
                 omitted=clock["sentNs"] is None,
                 connectionFailed=clock["sentNs"] is None and not reply.get("omitted"),
             )
+            if self.capacity:
+                result["socketReadyNs"] = clock.get("socketReadyNs")
             if (status == 202 and method == "POST" and path.endswith("/purchase-requests")
                     and isinstance(reply, dict) and reply.get("requestId") == row["requestId"]
                     and (receipt := clock.get("purchaseReceipt"))):
@@ -203,7 +257,7 @@ class Client:
                 result["receiptReceived"] = True
             if receipt_to_send and clock["sentNs"] is not None:
                 result["receiptSent"] = True
-            log(self.events, result)
+            self.record("http", result)
             return result
 
 

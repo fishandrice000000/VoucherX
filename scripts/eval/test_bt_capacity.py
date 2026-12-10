@@ -1,0 +1,220 @@
+import copy
+from collections import Counter
+from itertools import islice
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from bt_capacity_score import audit, check_dispatch_schedule, growth, window_metrics
+from bt_capacity_sequence import next_trial
+from bt_plan import accounts, arrivals, capacity_trial, trial_config, validate_capacity_trial
+from bt_score import NS
+from bt_score_sampling import capacity_samples, coverage
+
+
+class PlanTest(unittest.TestCase):
+    def test_reference_reuses_all_legacy_arrivals_and_accounts(self):
+        baseline = capacity_trial("reference", 150, 1)
+        legacy = trial_config("bt-002", 1, three_quarter_purchase=True)
+        counts = Counter()
+        for left, right in zip(arrivals(baseline), arrivals(legacy), strict=True):
+            self.assertEqual(left, right)
+            counts[left["phase"], left["action"]] += 1
+        self.assertEqual([5063, 29267, 4500], [counts[p, "purchase"] for p in ("warmup", "formal", "valley")])
+        self.assertEqual(accounts(legacy), accounts(baseline))
+
+    def test_open_loop_uses_rational_times_and_separate_accounts(self):
+        # 0.75 × 150 = 112.5/s，第二段 45 秒为 5063 个小于边界的有理时点。
+        t = capacity_trial("coarse", 150, 3)
+        purchase = [r for r in arrivals(t) if r["action"] == "purchase"]
+        counts = Counter(r["phase"] for r in purchase)
+        self.assertEqual({"warmup": 8438, "formal": 27000, "valley": 3600}, counts)
+        offsets = [r["offsetUs"] for r in purchase]
+        self.assertEqual([-90_000_000, -89_986_667], offsets[:2])
+        self.assertEqual([-45_000_000, -44_991_112], offsets[3375:3377])
+        self.assertEqual([0, 6666, 13333], offsets[8438:8441])
+        self.assertEqual(len(purchase), len({r["requestId"] for r in purchase}))
+        self.assertEqual(accounts(t), sorted({r["accountId"] for r in arrivals(t)} | set(accounts(t)[-80:])))
+        retry = capacity_trial("coarse", 150, 4)
+        self.assertTrue(set(accounts(t)).isdisjoint(accounts(retry)))
+        self.assertNotEqual(next(arrivals(retry))["requestId"], purchase[0]["requestId"])
+
+    def test_largest_stock_budget_and_working_rate(self):
+        t = capacity_trial("stable", 300, 8)
+        self.assertEqual((90, 300, 60), tuple(t["load"][k] for k in ("warmupSeconds", "formalSeconds", "valleySeconds")))
+        c = Counter(r["phase"] for r in arrivals(t) if r["action"] == "purchase")
+        self.assertEqual(97200, c["formal"] + c["valley"])
+        normal = capacity_trial("normal", 230, 9, 290)
+        overload = capacity_trial("overload", 435, 10, 290)
+        self.assertEqual((500, 230), (normal["capacity"]["limit"], overload["capacity"]["limit"]))
+        self.assertEqual((20, 30, 10), tuple(capacity_trial("calibration", 300, 2)["load"][k]
+                                             for k in ("warmupSeconds", "formalSeconds", "valleySeconds")))
+
+    def test_refuses_bad_stage_rate_or_mutated_fixture_before_any_row(self):
+        for args in (("unknown", 150, 1), ("coarse", 151, 1), ("fine", True, 1), ("stable", 300, 0),
+                     ("overload", 400, 1, 280), ("normal", 225, 1, 280), ("reference", 150, 1, 150)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                capacity_trial(*args)
+        t = capacity_trial("fine", 160, 4)
+        for root, name, value in (("capacity", "version", True), ("load", "pollMs", 1000),
+                                  ("fixtures", "buckets", 64), ("app", "bethere.admission.protection-limit", "900")):
+            changed = copy.deepcopy(t)
+            changed[root][name] = value
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_capacity_trial(changed)
+            with self.assertRaises(ValueError):
+                list(islice(arrivals(changed), 1))
+
+
+class SequenceTest(unittest.TestCase):
+    def setUp(self):
+        self.history = []
+
+    def advance(self, stage, rate, verdict):
+        trial = next_trial(self.history)["trial"]
+        self.assertEqual((stage, rate), (trial["capacity"]["stage"], trial["capacity"]["rate"]))
+        self.history.append(dict(trial=trial, verdict=verdict))
+
+    def start(self):
+        self.advance("reference", 150, "pass")
+        self.advance("calibration", 300, "pass")
+
+    def test_invalid_round_retries_and_stable_failure_restarts_three_passes(self):
+        self.start()
+        self.advance("coarse", 150, "invalid")
+        self.advance("coarse", 150, "pass")
+        self.advance("coarse", 180, "performance-fail")
+        self.advance("fine", 160, "pass")
+        self.advance("fine", 170, "performance-fail")
+        self.advance("boundary", 170, "invalid")
+        self.advance("boundary", 170, "pass")
+        self.advance("stable", 160, "pass")
+        self.advance("stable", 160, "performance-fail")
+        self.advance("stable", 150, "pass")
+        self.advance("stable", 150, "invalid")
+        self.advance("stable", 150, "pass")
+        self.advance("stable", 150, "pass")
+        self.advance("normal", 120, "performance-fail")
+        self.advance("overload", 225, "pass")
+        result = next_trial(self.history)
+        self.assertEqual(("complete", 150, 120, 170), (result["status"], result["capacity"],
+                                                       result["normalRate"], result["shortFailRate"]))
+        self.assertEqual("performance-fail", result["normal"])
+
+    def test_first_failed_coarse_downshifts_and_retains_failed_floor(self):
+        self.start()
+        self.advance("coarse", 150, "performance-fail")
+        self.advance("coarse", 120, "performance-fail")
+        self.assertEqual("no-passing-floor", next_trial(self.history)["status"])
+
+    def test_fully_passing_grid_can_prove_a_lower_bound(self):
+        self.start()
+        for rate in range(150, 301, 30):
+            self.advance("coarse", rate, "pass")
+        for _ in range(3):
+            self.advance("stable", 300, "pass")
+        result = next_trial(self.history)
+        self.assertTrue(result["capacityIsLowerBound"])
+        self.assertIsNone(result["shortFailRate"])
+        self.assertEqual(240, result["normalRate"])
+
+    def test_reference_waits_for_explicit_retest_and_safety_stops(self):
+        self.advance("reference", 150, "performance-fail")
+        self.assertEqual("reference-stop", next_trial(self.history)["status"])
+        self.history[-1]["retryReference"] = True
+        self.advance("reference", 150, "pass")
+        self.advance("calibration", 300, "safety-fail")
+        self.assertEqual("safety-stop", next_trial(self.history)["status"])
+        self.history.append(dict(self.history[-1]))
+        with self.assertRaises(ValueError):
+            next_trial(self.history)
+
+
+class ScoringTest(unittest.TestCase):
+    def test_commit_window_and_cohort_capture_crossings_exactly_once(self):
+        rows = {"warm": dict(mqAcceptedNs=-NS, lockCommitNs=0, paidNs=29 * NS, confirmedCommitNs=30 * NS,
+                             issueCommitNs=61 * NS),
+                "formal": dict(mqAcceptedNs=31 * NS, lockCommitNs=32 * NS, paidNs=33 * NS,
+                               confirmedCommitNs=34 * NS, issueCommitNs=50 * NS)}
+        calls = {"warm": dict(sentNs=-2 * NS, status=202), "formal": dict(sentNs=30 * NS, status=202)}
+        warm, first, second, valley = window_metrics(rows, calls, {}, 0, 60 * NS, 90 * NS, warmup_start=-30 * NS)
+        self.assertEqual(1, warm["firstSent"]["issued"])
+        self.assertEqual(1, warm["committedLater"]["issued"])
+        self.assertEqual(1, first["fromEarlier"]["locked"])
+        self.assertEqual(0, first["committed"]["issued"])
+        self.assertEqual(2, second["committed"]["confirmed"])
+        self.assertEqual(1, valley["committed"]["issued"])
+        self.assertEqual(1, valley["fromEarlier"]["issued"])
+
+    def test_growth_needs_a_clear_tail_gap_and_continuity_or_debt(self):
+        zero = [0] * 6
+        self.assertTrue(growth([10, 15, 25, 35, 50, 80], zero, zero, 150)["sustained"])
+        self.assertFalse(growth([10, 15, 60, 15, 15, 15], zero, zero, 150)["sustained"])
+        self.assertTrue(growth([0, 0, 60, 61, 59, 60], [0, 0, 60, 1, 0, 5], zero, 150)["sustained"])
+        self.assertIsNone(growth([10, 0, None, 50], zero, zero, 150))
+
+    def test_capacity_samples_preserve_uncertainty_and_refuse_forged_points(self):
+        period = NS
+        samples = [dict(ns=i * period, endedNs=i * period + 1, receivedNs=i * period + 1,
+                        scheduledMonoNs=i * period, startedMonoNs=i * period, endedMonoNs=i * period + 1,
+                        missedIntervals=0)
+                   for i in range(4)]
+        self.assertTrue(coverage(capacity_samples(samples, 0, period), 0, 3 * period, period, bool)["covered"])
+        self.assertFalse(coverage(capacity_samples(samples[:1] + samples[2:], 0, period),
+                                  0, 3 * period, period, bool)["covered"])
+        samples[2]["scheduledMonoNs"] = period
+        self.assertFalse(coverage(capacity_samples(samples, 0, period), 0, 3 * period, period, bool)["covered"])
+
+    def test_missing_fulfillment_is_business_and_low_commits_are_performance(self):
+        issues, thresholds = [], {}
+        start = 100 * NS
+        t = capacity_trial("coarse", 150, 1)
+        plan_call = dict(action="purchase", requestId="old", sentNs=start, status=202)
+        row = dict(acceptedNs=None, mqAcceptedNs=start + 1, sentNs=start, orderId=1, paidNs=None,
+                   confirmedNs=None, lockCommitNs=start + 2, lockTxnMs=1, ticketId=None)
+        s = SimpleNamespace(trial=t, begin=start, end=start + 180 * NS, stop=start + 240 * NS, clock_ok=True,
+                            event={"reserve_overload": []}, calls=[plan_call], extra={"paymentFulfillment": {
+                                "formal": {"paymentHttpMs": {}}}}, thresholds=thresholds, snapshot_complete=lambda: True,
+                            problem=lambda code, *args, business=False: issues.append((code, business)),
+                            threshold=lambda name, actual, bound, minimum=False: thresholds.update({
+                                name: {"pass": actual >= bound if minimum else actual <= bound}}))
+
+        def samples(s, windows):
+            for w in windows:
+                w["samples"] = {"paused": {"peak": 0}}
+            return 0
+
+        with patch("bt_capacity_score.check_configuration"), patch("bt_capacity_score.check_sessions"), \
+                patch("bt_capacity_score.driver_timing"), patch("bt_capacity_score.cpu_windows"), \
+                patch("bt_capacity_score.collect_samples", samples), patch("bt_capacity_score.check_dispatch_schedule"):
+            audit(s, {"old": row})
+        self.assertIn(("capacity-accepted-original-unfulfilled", True), issues)
+        self.assertTrue(thresholds["capacity-http202-rate"]["pass"])
+        self.assertFalse(thresholds["capacity-window-locked"]["pass"])
+        self.assertFalse(thresholds["capacity-window-issued"]["pass"])
+
+    def test_dispatch_schedule_uses_frozen_primary_and_previous_real_response(self):
+        request = dict(requestId="p", status=202, plannedNs=NS + 123_000,
+                       returnedNs=NS + 400_000, body={"requestId": "p"})
+        poll = dict(actionId="purchase-0/poll-1", action="poll-1", lane="follow", path="/api/purchase-requests/p",
+                    plannedNs=request["returnedNs"] + 250_000_000, returnedNs=2 * NS, sentNs=NS + 260_000_000,
+                    receiptSent=True, status=200, body=dict(requestId="p", progress="AWAITING_PAYMENT", order={"id": 7}))
+        pay = dict(actionId="purchase-0/pay", action="pay", plannedNs=2 * NS, path="/api/orders/7/payments")
+        gate = dict(actionId="gate-0", action="gate", plannedNs=NS + 42_000, sentNs=NS + 42_000)
+        plan = [dict(actionId="purchase-0", action="purchase", requestId="p", phase="formal", offsetUs=123),
+                dict(actionId="gate-0", action="gate", phase="formal", offsetUs=42)]
+        issues = []
+        s = SimpleNamespace(trial=capacity_trial("coarse", 150, 1), plan=plan, begin=NS, stop=25 * NS,
+                            calls=[gate], call_by_request={"p": [poll, pay]}, problem=lambda code, *args: issues.append(code))
+        check_dispatch_schedule(s, {"p": request})
+        self.assertFalse(issues)
+        gate["plannedNs"] += 1
+        poll["receiptSent"] = False
+        pay["plannedNs"] += 1
+        check_dispatch_schedule(s, {"p": request})
+        self.assertEqual(["capacity-poll-schedule", "capacity-payment-schedule", "capacity-primary-planned-time"],
+                         issues)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -37,6 +37,21 @@ def coverage(rows, start, end, interval, usable):
     }
 
 
+def capacity_samples(rows, origin, period):
+    """核对容量采样的实际收件与单调网格，保留原时刻发现覆盖缺口。"""
+    last = None
+    for row in rows:
+        due, start, end, missing = (row.get(k) for k in (
+            "scheduledMonoNs", "startedMonoNs", "endedMonoNs", "missedIntervals"))
+        received = row.get("receivedNs")
+        valid = (type(origin) is int and all(type(v) is int for v in (due, start, end, missing))
+                 and due >= origin and (due - origin) % period == 0
+                 and (last is None or due > last) and due <= start <= end and missing >= 0
+                 and ("error" in row or received == row["endedNs"] and row["ns"] <= received))
+        last = due
+        yield row if valid else dict(row, error="invalid-capacity-sample-clock")
+
+
 def audit(s, runtime):
     settings = runtime.get("requestedApp", {})
     roles = {
@@ -86,8 +101,23 @@ def audit(s, runtime):
     elif consumers.BASE + "mode" in settings:
         checks["channel-connections"] = (NS, lambda row: row.get("connections") is not None and mock_pool(row))
     reports = {}
+    begin = s.begin
+    capacity = "capacity" in s.trial
+    if capacity:
+        warm = s.trial["load"]["warmupSeconds"]
+        begin -= warm * NS
+        ready = s.file("observer-readiness.json", {})
+        final = s.file("observer-status.json", {})
+        if (ready.get("ready") is not True or final.get("threadsStillRunning") != []
+                or any(p.get("failed") for p in final.get("probes", {}).values())):
+            s.problem("capacity-observer-readiness-or-exit")
     for name, (period, check) in checks.items():
-        report = coverage(s.rows(name + ".jsonl"), s.begin, s.stop, period, check)
+        rows = s.rows(name + ".jsonl")
+        if capacity:
+            if ready.get("intervalNs", {}).get(name) != period:
+                s.problem("capacity-observer-period", name)
+            rows = capacity_samples(rows, ready.get("originMonoNs"), period)
+        report = coverage(rows, begin, s.stop, period, check)
         reports[name] = report
         if not report["covered"]:
             s.problem("resource-window-not-covered", name)

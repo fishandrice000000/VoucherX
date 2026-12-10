@@ -207,3 +207,7 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 [Broker 同步刷盘受理专项](bethere-experiments.md#broker-同步刷盘受理专项)使用现行单 Broker 同步刷盘及 `ticket_order` 裁决。驱动带回受理凭证，并继续观察发送结果未知的原号。[专项评分](bt_score_handoff.py)将发送结果、确认受理、锁票裁决与死信恢复记录按原号核对。受理时点来自确认事件，裁决提交来自锁票成功或失败探针，主库只读快照提供最终裁决和账实。失败及受理前关闭记录独立计数。
 
 历史 D 和 C1 原件仍按各自的申请表、合批探针及启动回执离线复算。历史 `metrics.registrationBatches` 按提交时刻取正式窗，按笔统计排队，按批统计事务、提交阶段和连接占用。现行输出的 `metrics.mqAcceptance` 使用锁票裁决计数及时间界。
+
+## BeThere 性能基线
+
+[性能基线操作手册](bethere-capacity-baseline.md)列出参照、短校准、容量边界、五分钟长稳态、工作点和过载。入口见[冻结输入](bt_plan.py)、[选场规则](bt_capacity_sequence.py)、[容量评分](bt_capacity_score.py)和[单场运行与复算](../remote-test/bt_capacity.py)。

@@ -5,6 +5,7 @@ import argparse
 import collections
 import functools
 import gzip
+import heapq
 import hashlib
 import hmac
 import json
@@ -56,6 +57,12 @@ BASES = {
     "directed": 700000,
 }
 ORGANIZER = 900001
+CAPACITY_VERSION = 1
+CAPACITY_ARCHIVE = "bt-000-capacity-baseline"
+CAPACITY_RATES = (150, 180, 210, 240, 270, 300)
+CAPACITY_MIN_RATE = 120
+CAPACITY_MAX_RATE = 300
+CAPACITY_STAGES = ("reference", "calibration", "coarse", "fine", "boundary", "stable", "normal", "overload")
 
 
 @functools.lru_cache(maxsize=4)
@@ -205,6 +212,76 @@ def outbox_trial(t):
                                                    if not key.startswith(obsolete)})
 
 
+def working_rate(candidate):
+    return 5 * (4 * candidate // 25)
+
+
+def capacity_trial(stage, rate, number, candidate=None):
+    """冻结一个可独立核验的基线试次，令牌速率与需求速率分别记录。"""
+    if stage not in CAPACITY_STAGES or type(number) is not int or not 1 <= number <= 9999:
+        raise ValueError("基线阶段或原件编号无效")
+    if type(rate) is not int:
+        raise ValueError("基线到达速率须为整数")
+    if stage in ("normal", "overload"):
+        if type(candidate) is not int or not CAPACITY_MIN_RATE <= candidate <= CAPACITY_MAX_RATE or candidate % 10:
+            raise ValueError("正常及过载场需要已确认的长稳态容量")
+        limit = working_rate(candidate)
+        expected = limit if stage == "normal" else 3 * candidate // 2
+        if rate != expected:
+            raise ValueError("正常或过载场需求速率与长稳态容量不符")
+    else:
+        if candidate is not None:
+            raise ValueError("只有正常及过载场冻结长稳态容量")
+        choices = {
+            "reference": (150,), "calibration": (300,), "coarse": (CAPACITY_MIN_RATE, *CAPACITY_RATES),
+        }.get(stage, range(CAPACITY_MIN_RATE, CAPACITY_MAX_RATE + 1, 10))
+        if rate not in choices:
+            raise ValueError("基线到达速率与阶段不符")
+        limit = 150 if stage == "reference" else 500
+    t = outbox_trial(trial_config("bt-002", 1, three_quarter_purchase=stage == "reference"))
+    if stage != "reference":
+        t["random"] = False
+        t["load"].pop("purchaseStride")
+        warm, formal, valley = (20, 30, 10) if stage == "calibration" else (
+            90, 300 if stage in ("stable", "normal") else 180, 60
+        )
+        t["load"].update(
+            warmupSeconds=warm, formalSeconds=formal, valleySeconds=valley, purchasePerSecond=rate,
+        )
+        # 正常场仍用 500/s，过载场由固定预算限制可能扣减的库存。
+        hot_demand = formal * rate + 2 * valley * rate // 5
+        if stage == "overload":
+            hot_demand = min(formal * rate, formal * limit + 100) + 2 * valley * rate // 5
+        if hot_demand >= t["fixtures"]["quantity"]:
+            raise ValueError("热门场次库存不足以区分容量与售罄")
+    t["app"].update({
+        "bethere.admission.fixed-rate": str(limit if stage != "normal" else 500),
+        "bethere.admission.token-capacity": "100",
+        "bethere.admission.protection-limit": "500",
+    })
+    t["capacity"] = dict(
+        version=CAPACITY_VERSION, number=number, stage=stage, rate=rate,
+        limit=500 if stage == "normal" else limit, candidate=candidate,
+    )
+    return t
+
+
+def validate_capacity_trial(t):
+    """只接受当前版本的完整冻结配置，任何改动均在展开或部署前报错。"""
+    try:
+        params = t["capacity"]
+        expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"])
+    except (KeyError, TypeError) as exc:
+        raise ValueError("缺少基线冻结参数") from exc
+    if json.dumps(t, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
+        raise ValueError("基线冻结参数或部署配置与当前版本不符")
+
+
+def capacity_account_offset(t):
+    c = t["capacity"]
+    return 0 if c["stage"] == "reference" else c["number"] * 1_000_000
+
+
 def identifier(seed, account, kind):
     # 逻辑标识不依赖 Python 的随机实现或进程 hash seed。
     digest = hashlib.sha256(f"BeThere/{seed}/{account}/{kind}".encode()).digest()
@@ -218,6 +295,8 @@ def actor_token(account):
 def make_row(t, action, index, offset, phase, target=False):
     source = "payment" if action == "recovery" else action
     account = BASES[source] + index
+    if "capacity" in t:
+        account += capacity_account_offset(t)
     seed = t["seed"]
     return dict(
         actionId=f"{action}-{index:06}",
@@ -236,7 +315,46 @@ def regular(seconds, rate, start=0):
     return ((start * 1000000 + i * 1000000 // rate) for i in range(seconds * rate))
 
 
+def capacity_segments(t):
+    load = t["load"]
+    warm, formal, valley, rate = (load[k] for k in ("warmupSeconds", "formalSeconds", "valleySeconds",
+                                                    "purchasePerSecond"))
+    return (
+        (-warm, warm // 2, rate, 2, "warmup"),
+        (-warm // 2, warm // 2, 3 * rate, 4, "warmup"),
+        (0, formal, rate, 1, "formal"),
+        (formal, valley, 2 * rate, 5, "valley"),
+    )
+
+
+def rational_count(seconds, numerator, denominator):
+    return (seconds * numerator + denominator - 1) // denominator
+
+
+def capacity_arrivals(t):
+    def purchase():
+        index = 0
+        for start, seconds, numerator, denominator, phase in capacity_segments(t):
+            for i in range(rational_count(seconds, numerator, denominator)):
+                offset = start * 1_000_000 + i * denominator * 1_000_000 // numerator
+                yield make_row(t, "purchase", index, offset, phase)
+                index += 1
+
+    def gate():
+        warm, formal, valley = (t["load"][k] for k in ("warmupSeconds", "formalSeconds", "valleySeconds"))
+        for i, offset in enumerate(regular(warm + formal + valley, t["load"]["gatePerSecond"], -warm)):
+            phase = "warmup" if offset < 0 else "formal" if offset < formal * 1_000_000 else "valley"
+            yield make_row(t, "gate", i, offset, phase)
+
+    yield from heapq.merge(purchase(), gate(), key=lambda r: r["offsetUs"])
+
+
 def arrivals(t):
+    if "capacity" in t:
+        validate_capacity_trial(t)
+        if t["capacity"]["stage"] != "reference":
+            yield from capacity_arrivals(t)
+            return
     n = BATCHES.index(t["batch"]) + 1
     warm, formal, valley = (t["load"][k] for k in ("warmupSeconds", "formalSeconds", "valleySeconds"))
     if t["kind"] in ("smoke", "directed"):
@@ -280,8 +398,6 @@ def arrivals(t):
         for seconds in (-5, 5, 15, 25, 35):
             streams["payment"].append((fault_start + seconds) * 1000000)
             streams["pending-get"].append((fault_start + seconds) * 1000000 + 250000)
-    import heapq
-
     def stream(action, offsets):
         def is_target(index):
             return (action == "purchase" and n in (1, 5, 6)
@@ -322,6 +438,15 @@ def write_json(path, value):
 
 
 def accounts(t):
+    if "capacity" in t:
+        validate_capacity_trial(t)
+        if t["capacity"]["stage"] != "reference":
+            purchases = sum(rational_count(seconds, num, den) for _, seconds, num, den, _ in capacity_segments(t))
+            load = t["load"]
+            gates = sum(load[k] for k in ("warmupSeconds", "formalSeconds", "valleySeconds")) * load["gatePerSecond"]
+            base = capacity_account_offset(t)
+            return [account for lane, count in (("purchase", purchases), ("gate", gates), ("directed", 80))
+                    for account in range(base + BASES[lane], base + BASES[lane] + count)]
     ids = {r["accountId"] for r in arrivals(t)}
     # 最多 1700 笔 Mock 整体失联用例；预热/校准与恢复样本独立。
     ids.update(

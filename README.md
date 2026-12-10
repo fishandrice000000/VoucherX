@@ -106,3 +106,5 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 在 WSL 执行 `mvn -B test` 运行单元测试，`mvn -B verify` 同时运行组件测试。远程执行和回收入口见[远程测试指南](scripts/remote-test/README.md)。券版交接源码保存在 Git 提交 `8213fee`，原场实测见[历史评测索引](eval/README.md)。
 
 [BeThere 性能复测操作手册](scripts/eval/bethere-experiments.md)提供十批实验的冻结输入、部署、回收和离线复算入口。限流与分桶复测保留 250 ms 查锁票，首次查见待支付后付款一次。两批的付款至出票时长按原单离线复算。[出票计时与分母](scripts/eval/bethere-experiments.md#付款实发至出票提交)
+
+[BeThere 性能基线](scripts/eval/bethere-capacity-baseline.md)提供固定资源下的参照、容量探查、长稳态、工作点与固定限流过载复测。

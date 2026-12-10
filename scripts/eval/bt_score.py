@@ -16,6 +16,12 @@ from bethere_ledger import (CHANNEL, OUTCOME_PLATFORM, OUTCOME_SETTING, OUTCOME_
 
 NS = 1_000_000_000
 MS = 1_000_000
+CAPACITY_REQUEST_EVENTS = {"accepted", "lock_committed", "lock_tx_start", "lock_failed"}
+CAPACITY_EVENTS = CAPACITY_REQUEST_EVENTS | {
+    "acceptance_batch", "broker_store", "issue_recovered", "message_applied", "mq_acceptance",
+    "notice_committed", "notice_fast_ack", "outbox_published", "payment_confirmed", "reserve_overload",
+    "ticket_issued",
+}
 
 
 def distribution(values, limit=None):
@@ -109,6 +115,11 @@ class Round:
         self.thresholds = {}
         self.extra = {}
         self.trial = read_json(root / "trial.json")
+        if "capacity" in self.trial:
+            from bt_plan import validate_capacity_trial
+
+            validate_capacity_trial(self.trial)
+        self.capacity = "capacity" in self.trial
         self.batch = self.trial["batch"]
         runtime = root / "runtime.json"
         runtime_data = read_json(runtime) if runtime.is_file() else {}
@@ -162,8 +173,10 @@ class Round:
                 self.received[aid] += 1
                 self.arrived_ns[aid] = e["atNs"]
             elif name != "http_finished":
-                self.event[name].append(e)
-                self.event_by_request[str(e.get("requestId", e.get("businessId")))][name].append(e)
+                if not self.capacity or name in CAPACITY_EVENTS:
+                    self.event[name].append(e)
+                if not self.capacity or name in CAPACITY_REQUEST_EVENTS:
+                    self.event_by_request[str(e.get("requestId", e.get("businessId")))][name].append(e)
         from bethere_ledger import OUTBOX_PLATFORM
         platform_schema = OUTBOX_PLATFORM if self.payment_outbox else OUTCOME_PLATFORM if self.order_outcomes else PLATFORM
         self.platform = self.file("snapshot/platform.json", {k: [] for k in platform_schema})
@@ -212,9 +225,18 @@ class Round:
             issues = list(bt_mock.evidence_issues(raw, transport, runtime, end_clock))
             normalized = bt_mock.ledger(raw)
             for name, rows in normalized.items():
-                if json.dumps(rows, default=str, sort_keys=True) != json.dumps(
-                    self.channel[name], default=str, sort_keys=True
-                ):
+                if self.capacity:
+                    # 大场逐行核对，避免同时构造两份完整的账本序列化字符串。
+                    channel = self.channel[name]
+                    different = len(rows) != len(channel) or any(
+                        json.dumps(a, default=str, sort_keys=True) != json.dumps(b, default=str, sort_keys=True)
+                        for a, b in zip(rows, channel)
+                    )
+                else:
+                    different = json.dumps(rows, default=str, sort_keys=True) != json.dumps(
+                        self.channel[name], default=str, sort_keys=True
+                    )
+                if different:
                     issues.append("snapshot-normalization-" + name)
         except (KeyError, TypeError, ValueError, ArithmeticError):
             issues = ["snapshot-evidence-incomplete"]
@@ -776,6 +798,10 @@ class Round:
             from bt_score_outbox import audit
             audit(self, rows)
         batch_metrics(self, rows)
+        if "capacity" in self.trial:
+            from bt_capacity_score import audit as audit_capacity
+
+            audit_capacity(self, rows)
         if (
             self.batch == "bt-009"
             and self.trial["kind"] in ("formal", "rerun", "directed")
@@ -795,6 +821,11 @@ class Round:
             if False in performance_flags
             else ("unverified" if self.invalid else ("pass" if performance_flags else "not-applicable"))
         )
+        if self.capacity:
+            # 双端重算须使用相同的证据顺序，排除哈希种子对问题清单排序的影响。
+            by_evidence = lambda row: json.dumps(row, default=str, sort_keys=True)
+            self.invalid.sort(key=by_evidence)
+            self.incorrect.sort(key=by_evidence)
         return {
             "schema": 1,
             "trial": self.trial,
@@ -822,6 +853,7 @@ def main():
     sub = ap.add_subparsers(dest="command", required=True)
     one = sub.add_parser("round")
     one.add_argument("directory", type=Path)
+    one.add_argument("--capacity-summary", type=Path)
     many = sub.add_parser("compare")
     many.add_argument("reports", type=Path, nargs="+")
     for command in (one, many):
@@ -829,6 +861,12 @@ def main():
     args = ap.parse_args()
     if args.command == "round":
         result = Round(args.directory).build()
+        if args.capacity_summary:
+            from bt_capacity_score import summarize
+
+            with args.capacity_summary.open("x", encoding="utf-8") as out:
+                json.dump(summarize(result), out, ensure_ascii=False, default=str, sort_keys=True)
+                out.write("\n")
     else:
         from bt_score_compare import compare
 

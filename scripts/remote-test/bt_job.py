@@ -593,6 +593,18 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             for k, pid in [("platform", platform.pid), ("proxy", proxy.pid)]:
                 runtime["masks"][k] = mask(pid)
                 runtime["pids"][k] = pid
+            if "capacity" in t:
+                runtime["procStatClockTicks"] = os.sysconf("SC_CLK_TCK")
+                requested_admission = ("mode", "fixed-rate", "token-capacity", "protection-limit")
+                for name in requested_admission:
+                    key = "bethere.admission." + name
+                    if str(platform_settings["settings"].get(key)) != str(requested_app[key]):
+                        raise RuntimeError(f"平台准入实际配置与基线冻结值不符 {key}")
+                deployed_mock = output(*compose, "exec", "-T", "mock-channel", "sha256sum",
+                                       "/srv/channel.jar", timeout=10).split()[0]
+                if deployed_mock != runtime["artifacts"][MOCK.name]:
+                    raise RuntimeError("实际部署的 Mock JAR 摘要与基线制品不同")
+                runtime["deployedMockJarSha256"] = deployed_mock
             otel_environ = {}
             for entry in Path(f"/proc/{platform.pid}/environ").read_bytes().split(b"\0"):
                 key, _, value = entry.partition(b"=")
@@ -637,7 +649,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 EVAL / "bt_drive.py",
                 "--out",
                 raw,
-                *(["--purchase-inflight", "512", "--payment-inflight", "256"] if consumer_profile in ("isolated32", "split32") else []),
+                *(["--purchase-inflight", "512", "--payment-inflight", "256"]
+                  if "capacity" not in t and consumer_profile in ("isolated32", "split32") else []),
                 env=env,
             )
             until(lambda: mask(driver.pid) == driver_mask, driver, 5)
@@ -708,13 +721,34 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         (otel / "traces.jsonl").unlink()
     if use_otel and not (otel / "traces.jsonl.gz").is_file():
         errors.append(["otel", "缺少诊断导出"])
+    if "capacity" in t:
+        write(raw / "execution-errors.json", errors)
     report = raw / "report.json"
     attempt(
-        "score", lambda: run(sys.executable, "-B", EVAL / "bt_score.py", "round", raw, "--output", report)
+        "score", lambda: run(sys.executable, "-B", EVAL / "bt_score.py", "round", raw, "--output", report,
+                             *(["--capacity-summary", raw / "capacity-summary.json"] if "capacity" in t else []))
     )
     write(raw / "execution-errors.json", errors)
     if errors:
         raise RuntimeError(f"本场存在 {len(errors)} 项执行或采集错误，见 {raw.name}/execution-errors.json")
+
+
+def record_round(raw, state, env, t, classes, consumer_profile, **settings):
+    """运行一场并保存逐场退出码和文件摘要，调用方另记实际作业退出。"""
+    error = None
+    try:
+        trial(raw, state, env, t, classes, consumer_profile, **settings)
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc()
+        error = str(exc)
+    raw.mkdir(exist_ok=True)
+    (raw / "exit.status").write_text(str(int(error is not None)) + "\n")
+    with (raw / "sha256.json").open("x") as checks:
+        json.dump({str(p.relative_to(raw)): digest(p) for p in sorted(raw.rglob("*"))
+                   if p.is_file() and p.name != "sha256.json"}, checks, indent=2)
+    return error
 
 
 def main():
@@ -795,34 +829,14 @@ def main():
         failures = []
         for t in series:
             key = f"{args.batch}-{args.kind}-{t['trial']:02}" + ("-" + args.case if args.case else "")
-            raw = out / key
-            try:
-                trial(raw, work / key, os.environ, t, classes, args.consumer_profile or "shared18",
-                      platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
-                      lock_resources=args.lock_order_resources,
-                      issue_resources=args.issue_ticket_resources,
-                      platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
-                      platform_mysql_max=args.platform_mysql_max_connections, mock_pay_delay=args.mock_pay_delay)
-                code = 0
-            except Exception as exc:
-                import traceback
-
-                traceback.print_exc()
-                failures.append([key, str(exc)])
-                code = 1
-            raw.mkdir(exist_ok=True)
-            (raw / "exit.status").write_text(str(code) + "\n")
-            with (raw / "sha256.json").open("x") as checks:
-                json.dump(
-                    {
-                        str(p.relative_to(raw)): digest(p)
-                        for p in sorted(raw.rglob("*"))
-                        if p.is_file() and p.name != "sha256.json"
-                    },
-                    checks,
-                    indent=2,
-                )
-            if failures:
+            error = record_round(out / key, work / key, os.environ, t, classes, args.consumer_profile or "shared18",
+                                 platform_cpus=args.platform_cpus, foreground_maxima=args.foreground_pool_max,
+                                 lock_resources=args.lock_order_resources, issue_resources=args.issue_ticket_resources,
+                                 platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
+                                 platform_mysql_max=args.platform_mysql_max_connections,
+                                 mock_pay_delay=args.mock_pay_delay)
+            if error is not None:
+                failures.append([key, error])
                 break
     write(out / "failures.json", failures)
     return int(bool(failures))

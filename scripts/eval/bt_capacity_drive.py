@@ -1,0 +1,336 @@
+"""健康 bt-002 容量场使用两个独立进程，按原号完成购票、查询和付款。"""
+
+import asyncio
+from collections import Counter, defaultdict
+import gc
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import queue
+import resource
+import shutil
+import signal
+import socket
+import threading
+import time
+
+from bt_drive_http import Client, log
+from bt_plan import arrivals, write_json
+
+
+NS = 10**9
+WORKER_CPUS = (8, 9)
+# 按 4 秒 HTTP 超时，960 个购票槽每进程能覆盖其 225/s 连续超时。各分路连接按需
+# 建立并复用，同一 worker 的总预算小于当前 WSL 每源地址约 4,096 个临时端口。
+SLOTS = {"purchase": 960, "follow": 1152, "payment": 960, "gate": 64}
+EVIDENCE_STREAMS = ("http", "actions", "outcomes")
+EVIDENCE_LIMIT = 32768
+SOURCE_IPS = ("127.0.0.2", "127.0.0.3")
+
+
+class Evidence:
+    """专用线程缓冲写原件，槽位溢出在计量回执中记为错误。"""
+
+    def __init__(self, out, names=EVIDENCE_STREAMS):
+        self.queue = queue.Queue(maxsize=EVIDENCE_LIMIT)
+        self.dropped = Counter()
+        self.errors = []
+        self.counts = defaultdict(Counter)
+        self.streams = {
+            name: (out / (name + ".jsonl")).open("x", buffering=1024 * 1024, encoding="utf-8")
+            for name in names
+        }
+        self.thread = threading.Thread(target=self.drain, name="capacity-evidence", daemon=True)
+        self.thread.start()
+
+    def write(self, name, row):
+        try:
+            self.queue.put_nowait((name, row))
+        except queue.Full:
+            self.dropped[name] += 1
+
+    def drain(self):
+        try:
+            while (item := self.queue.get()) is not None:
+                name, row = item
+                log(self.streams[name], row)
+                if name == "http":
+                    lane = self.counts[row["lane"]]
+                    lane["recorded"] += 1
+                    lane["sent"] += row["sentNs"] is not None
+                    lane["responses"] += bool(row["status"])
+                    lane["serverHeaders"] += row["serverReceivedAt"] is not None
+                    if row.get("connectionFailed"):
+                        lane["connectionFailed"] += 1
+                        errno = row["body"].get("errno")
+                        lane[f"connectionError:{errno or row['body'].get('error')}"] += 1
+        except Exception as exc:
+            self.errors.append(repr(exc))
+        finally:
+            for stream in self.streams.values():
+                try:
+                    stream.close()
+                except OSError as exc:
+                    self.errors.append(repr(exc))
+
+    def close(self):
+        while self.thread.is_alive():
+            try:
+                self.queue.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                pass
+        self.thread.join()
+
+
+def split_rows(rows, workers):
+    """按分路交替分配，每个原号及派生动作由同一进程处理。"""
+    parts = [[] for _ in range(workers)]
+    lanes = Counter()
+    for row in rows:
+        lane = row["action"]
+        if lane not in ("purchase", "gate"):
+            raise ValueError(f"容量场不支持主动作 {lane}")
+        parts[lanes[lane] % workers].append(row)
+        lanes[lane] += 1
+    return parts
+
+
+def limit_files(required):
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < required:
+        if hard != resource.RLIM_INFINITY and hard < required:
+            raise ValueError(f"文件描述符上限 {hard} 低于容量驱动所需的 {required}")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
+    return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+
+
+async def dispatch(exp, rows, epoch, stop):
+    # 逐个按冻结时刻调度，不等待此前 HTTP 或其派生事项。严重滞后时定期让出循环。
+    overdue = 0
+    for row in rows:
+        when = epoch + row["offsetUs"] * 1000
+        delay = when - time.time_ns()
+        if delay > 0:
+            await asyncio.sleep(delay / NS)
+            overdue = 0
+        elif overdue == 32:
+            await asyncio.sleep(0)
+            overdue = 0
+        else:
+            overdue += 1
+        exp.spawn(exp.step(row, when, epoch if row["phase"] == "warmup" else stop))
+
+
+def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version, slots):
+    from bt_drive import Experiment
+
+    os.sched_setaffinity(0, {cpu})
+    port_range = tuple(map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()))
+    if sum(slots.values()) + 256 > port_range[1] - port_range[0] + 1:
+        raise ValueError(f"每个回环源地址的容量连接预算不足 {slots}，临时端口范围 {port_range}")
+    with socket.socket() as connection:
+        connection.bind((source, 0))
+    nofile = limit_files(sum(slots.values()) + 256)
+    evidence = Evidence(out)
+    client = Client(url, out, capacity_slots=slots, source_ip=source, evidence=evidence)
+    exp = Experiment(client, None, t, session, version, out, warm_session=warm_session, evidence=evidence)
+    info = dict(cpu=cpu, cpus=sorted(os.sched_getaffinity(0)), pid=os.getpid(),
+                sourceAddress=source, openFiles=nofile, ephemeralPortRange=list(port_range), slotLimits=slots)
+    # 避免单次扫描冻结的主计划以及准备阶段的长期对象。
+    gc.collect()
+    gc.freeze()
+    gc.set_threshold(20_000, 20, 20)
+    pipe.send(info)
+    try:
+        epoch, stop = pipe.recv()
+        pipe.close()
+        exp.deadline = stop + 30 * NS
+
+        async def run():
+            try:
+                await dispatch(exp, rows, epoch, stop)
+                await exp.close_tasks()
+            finally:
+                client.close()
+
+        asyncio.run(run())
+    finally:
+        evidence.close()
+        stats = {
+            lane: dict(limits=limit, peakInflight=client.peaks[lane], **evidence.counts[lane])
+            for lane, limit in slots.items()
+        }
+        write_json(
+            out / "result.tmp",
+            dict(
+                info,
+                plannedPrimaries=dict(Counter(r["action"] for r in rows)),
+                laneStats=stats,
+                evidenceDropped=dict(evidence.dropped),
+                evidenceErrors=evidence.errors,
+                driverErrors=exp.failures,
+                unresolved=sorted(exp.unresolved),
+                lastPaymentSentNs=exp.latest_payment_sent_ns,
+            ),
+        )
+        (out / "result.tmp").replace(out / "result.json")
+    if exp.failures or evidence.dropped or evidence.errors:
+        raise RuntimeError("发压进程存在执行或原件写入错误")
+
+
+async def workers(out, t, rows, url, session, warm_session, version, slots, start_info):
+    if set(os.sched_getaffinity(0)) != set(WORKER_CPUS):
+        raise ValueError(f"容量发压需要 CPU {WORKER_CPUS}，实际为 {sorted(os.sched_getaffinity(0))}")
+    ctx = multiprocessing.get_context("spawn")
+    running = []
+    ready = {}
+    warm = t["load"]["warmupSeconds"]
+    formal = t["load"]["formalSeconds"]
+    valley = t["load"]["valleySeconds"]
+    try:
+        for cpu, source, part in zip(WORKER_CPUS, SOURCE_IPS, split_rows(rows, len(WORKER_CPUS))):
+            path = out / "workers" / f"cpu{cpu}"
+            path.mkdir(parents=True)
+            pipe, child = ctx.Pipe()
+            process = ctx.Process(
+                target=worker,
+                args=(child, cpu, source, url, path, t, part, session, warm_session, version, slots),
+            )
+            try:
+                process.start()
+            except BaseException:
+                pipe.close()
+                raise
+            finally:
+                child.close()
+            running.append((cpu, path, pipe, process))
+        deadline = time.monotonic() + 30
+        while len(ready) != len(running):
+            for cpu, _, pipe, process in running:
+                if process.exitcode is not None:
+                    raise RuntimeError(f"CPU {cpu} 驱动就绪前退出 {process.exitcode}")
+                if cpu not in ready and pipe.poll():
+                    ready[cpu] = pipe.recv()
+                    if ready[cpu]["cpus"] != [cpu]:
+                        raise ValueError(f"CPU {cpu} 驱动亲和性不符 {ready[cpu]}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("未收到两个容量发压进程的就绪回执")
+            await asyncio.sleep(0.02)
+
+        prepared = time.time_ns()
+        epoch = prepared + (warm + 2) * NS
+        stop = epoch + (formal + valley) * NS
+        write_json(
+            out / "run.json",
+            dict(
+                start_info,
+                epochNs=epoch,
+                stopNs=stop,
+                sessionId=session,
+                warmupSessionId=warm_session,
+                driverCpus=list(WORKER_CPUS),
+                driverLimits=dict(
+                    regularInflight=t["load"]["maxInflight"],
+                    purchaseInflight=slots["purchase"] * len(ready),
+                    paymentInflight=slots["payment"] * len(ready),
+                    followInflight=slots["follow"] * len(ready),
+                    gateInflight=slots["gate"] * len(ready),
+                    openFiles=min(r["openFiles"] for r in ready.values()),
+                ),
+                workers=list(ready.values()),
+                warmupEpochNs=epoch,
+                preparedNs=prepared,
+                warmupStartNs=epoch - warm * NS,
+                warmupEndNs=epoch,
+            ),
+        )
+        for _, _, pipe, _ in running:
+            pipe.send((epoch, stop))
+
+        # 一路异常退出时，另一路继续按冻结时钟发完和排空。
+        deadline = time.monotonic() + warm + formal + valley + 50
+        while any(process.exitcode is None for _, _, _, process in running):
+            if time.monotonic() > deadline:
+                raise TimeoutError("容量发压进程未在截止后完成排空")
+            await asyncio.sleep(0.10)
+    finally:
+        for _, _, pipe, process in running:
+            pipe.close()
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join()
+        # 子进程不改动同一文件。各自已写的行保序归并，失败时仍保留分片。
+        complete = bool(running) and all(process.exitcode == 0 for _, _, _, process in running)
+        worker_rows = []
+        for cpu, path, _, process in running:
+            result_path = path / "result.json"
+            result = json.loads(result_path.read_text()) if result_path.is_file() else {}
+            worker_rows.append(dict(ready.get(cpu, {"cpu": cpu}), exitCode=process.exitcode, result=result))
+        write_json(out / "driver-workers.json", worker_rows)
+        for name in EVIDENCE_STREAMS:
+            filename = name + ".jsonl"
+            with (out / filename).open("ab") as dst:
+                for _, path, _, _ in running:
+                    source = path / filename
+                    if source.is_file():
+                        with source.open("rb") as stream:
+                            shutil.copyfileobj(stream, dst)
+                        if complete:
+                            source.unlink()
+    return worker_rows
+
+
+async def run(raw, t, args):
+    from bt_drive import fixtures, issue_commit_window
+    from bt_fixture import Stores
+
+    loop = asyncio.get_running_loop()
+    owner = asyncio.current_task()
+    loop.add_signal_handler(signal.SIGTERM, owner.cancel)
+    try:
+        out = raw / "client"
+        out.mkdir()
+        slots = dict(SLOTS)
+        for lane, override in (("purchase", args.purchase_inflight), ("payment", args.payment_inflight)):
+            if override is not None:
+                slots[lane] = override
+        if t["capacity"]["stage"] == "calibration":
+            from bt_capacity_drive_calibration import calibrate
+
+            await calibrate(out, t, slots)
+        rows = list(arrivals(t))
+        url = os.environ["BT_BASE_URL"]
+        stores = Stores()
+        d = Client(url, out, slots=t["load"]["maxInflight"])
+        try:
+            start = time.time_ns()
+            session, version, warm_session = await fixtures(d, stores, t, rows)
+        finally:
+            d.close()
+        (out / "witness.jsonl").touch(exist_ok=False)
+        with (out / "plan.jsonl").open("x") as stream:
+            for row in rows:
+                log(stream, row)
+        stats = await workers(out, t, rows, url, session, warm_session, version, slots, dict(prepStartNs=start))
+        errors = [f"CPU {r.get('cpu')} 驱动退出 {r['exitCode']}" for r in stats if r["exitCode"] != 0]
+        errors.extend(error for r in stats for error in r["result"].get("driverErrors", ()))
+        last_send = max((r["result"].get("lastPaymentSentNs", 0) for r in stats), default=0)
+        observation = await issue_commit_window(stores, last_send)
+        write_json(
+            out / "drain.json",
+            dict(
+                atNs=time.time_ns(),
+                unresolved=sorted(rid for row in stats for rid in row["result"].get("unresolved", ())),
+                driverErrors=errors,
+                issueObservation=observation,
+            ),
+        )
+        if errors:
+            raise RuntimeError(errors[:3])
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)

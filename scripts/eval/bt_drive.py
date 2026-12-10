@@ -11,7 +11,7 @@ from pathlib import Path
 import resource
 import time
 from bt_drive_http import Client, log, until
-from bt_fixture import Stores, prepare_order, publish, payment_window, finish_payment_drain
+from bt_fixture import Stores, prepare_order, publish, payment_window, finish_payment_drain, wait_for_admission
 from bt_plan import arrivals, make_row, outbox_trial, trial_config, write_json
 
 NS = 10**9
@@ -56,16 +56,28 @@ async def observed_wire_release(path, offset, kind):
     raise TimeoutError(f"未收到代理真实解除回执 {kind}")
 
 
+async def inventory(stores, session, fixture):
+    check = await stores.sql(
+        f"SELECT COUNT(*),SUM(remaining_quantity),MIN(s.defaulted_buckets),MIN(s.reservation_version) "
+        f"FROM inventory_bucket b JOIN ticket_session s ON s.id=b.session_id WHERE b.session_id={session}"
+    )
+    buckets, qty, defaulted, version = map(int, check.split())
+    if (buckets, qty, bool(defaulted)) != (fixture["buckets"], fixture["quantity"], fixture["omitBuckets"]):
+        raise ValueError(f"场次 {session} 初始库存不符 {check}")
+    return dict(buckets=buckets, quantity=qty, defaultedBuckets=bool(defaulted), version=version)
+
+
 async def fixtures(d, stores, t, rows):
     await stores.seed(t)
     f = t["fixtures"]
+    capacity = t.get("capacity")
     hot = await publish(d, t, "hot", f["quantity"], None if f["omitBuckets"] else f["buckets"])
-    check = await stores.sql(
-        f"SELECT COUNT(*),SUM(remaining_quantity),MIN(s.defaulted_buckets),MIN(s.reservation_version) FROM inventory_bucket b JOIN ticket_session s ON s.id=b.session_id WHERE b.session_id={hot}"
-    )
-    buckets, qty, defaulted, version = map(int, check.split())
-    if (buckets, qty, bool(defaulted)) != (f["buckets"], f["quantity"], f["omitBuckets"]):
-        raise ValueError(check)
+    hot_inventory = await inventory(stores, hot, f)
+    warm_session = hot
+    if capacity and capacity["stage"] != "reference":
+        warm_session = await publish(d, t, "warmup", f["quantity"], f["buckets"])
+        if warm_session == hot:
+            raise ValueError("容量场预热与正式场次的数据库 ID 重合")
     prep = [r for r in rows if r["action"] in ("gate", "pending-get", "issued-get", "payment")]
     bg = (
         await publish(d, t, "gate", max(128, sum(r["action"] == "gate" for r in prep)), 128)
@@ -93,22 +105,41 @@ async def fixtures(d, stores, t, rows):
     for r in rows:
         if r["action"] == "recovery":
             r.update(by_id[r["requestId"]])
-    write_json(
-        d.out / "fixtures.json",
-        dict(
-            sessionId=hot,
-            gateSessionId=bg,
-            buckets=buckets,
-            quantity=qty,
-            defaultedBuckets=bool(defaulted),
-            version=version,
-        ),
-    )
-    return hot, version
+    receipt = dict(sessionId=hot, gateSessionId=bg, **hot_inventory)
+    if capacity:
+        if bg in (hot, warm_session):
+            raise ValueError("验票夹具占用了容量场购票库存")
+        for session in dict.fromkeys((hot, warm_session)):
+            await wait_for_admission(d, session)
+        confirmed_hot = await inventory(stores, hot, f)
+        warm_inventory = confirmed_hot if warm_session == hot else await inventory(stores, warm_session, f)
+        receipt.update(
+            confirmed_hot,
+            warmupSessionId=warm_session,
+            warmupInventory=warm_inventory,
+            verifiedNs=time.time_ns(),
+        )
+    write_json(d.out / "fixtures.json", receipt)
+    return hot, receipt["version"], warm_session
+
+
+async def issue_commit_window(stores, last_send):
+    """依据最后实发与渠道最后实收保留 60 秒出票观察窗口。"""
+    while True:
+        value = (await stores.mock_status())["lastPaidAt"]
+        last_paid = int(Decimal(value) * NS)
+        deadline = max(last_send, last_paid) + 60 * NS
+        observed = time.time_ns()
+        if observed >= deadline:
+            return dict(
+                lastPaymentSentNs=last_send, lastChannelPaidNs=last_paid,
+                deadlineNs=deadline, observedNs=observed,
+            )
+        await until(deadline)
 
 
 class Experiment:
-    def __init__(self, d, stores, t, session, version, out):
+    def __init__(self, d, stores, t, session, version, out, *, warm_session=None, evidence=None):
         self.d, self.stores, self.t, self.session, self.version, self.out = (
             d,
             stores,
@@ -121,12 +152,15 @@ class Experiment:
         self.unresolved = set()
         self.failures = []
         self.payments = {}
+        self.latest_payment_sent_ns = 0
         self.last_payment = 0
         self.recovery_end = 0
         self.stop = 0
         self.deadline = 0
-        self.witness = (out / "witness.jsonl").open("x")
-        self.outcomes = (out / "outcomes.jsonl").open("x")
+        self.warm_session = warm_session if warm_session is not None else session
+        self.evidence = evidence
+        self.witness = (out / "witness.jsonl").open("x") if evidence is None else None
+        self.outcomes = (out / "outcomes.jsonl").open("x") if evidence is None else None
         self.pending = set()
         self.late = []
         self.warmup_accepted = []
@@ -166,16 +200,17 @@ class Experiment:
             await asyncio.gather(*list(self.pending), return_exceptions=True)
 
     def result(self, r, status, resp=None):
-        log(
-            self.outcomes,
-            dict(
-                requestId=r["requestId"],
-                phase=r["phase"],
-                outcome=status,
-                atNs=time.time_ns(),
-                progress=(resp or {}).get("progress"),
-            ),
+        row = dict(
+            requestId=r["requestId"],
+            phase=r["phase"],
+            outcome=status,
+            atNs=time.time_ns(),
+            progress=(resp or {}).get("progress"),
         )
+        if self.evidence is None:
+            log(self.outcomes, row)
+        else:
+            self.evidence.write("outcomes", row)
         if status == "unknown":
             self.unresolved.add(r["requestId"])
 
@@ -190,6 +225,13 @@ class Experiment:
             )
 
     async def follow(self, r, pay, *, after_payment=False, received=None, payment_gate=None):
+        try:
+            await self.poll(r, pay, after_payment=after_payment, received=received, payment_gate=payment_gate)
+        finally:
+            if self.evidence is not None:
+                self.d.purchase_receipts.pop((r["accountId"], r["requestId"]), None)
+
+    async def poll(self, r, pay, *, after_payment, received, payment_gate):
         flag = after_payment
         rid = r["requestId"]
         seq = 0
@@ -220,7 +262,10 @@ class Experiment:
                     return
                 if payment_gate is not None:
                     await payment_gate.wait()
-                payment = await self.pay(r, order["id"])
+                if self.t.get("capacity"):
+                    payment = await self.pay(r, order["id"], planned=resp["returnedNs"])
+                else:
+                    payment = await self.pay(r, order["id"])
                 if not self.t["load"]["pollAfterPayment"]:
                     self.result(r, "payment-request-finished", body)
                     return
@@ -252,17 +297,7 @@ class Experiment:
     async def wait_for_issue_commits(self):
         """派生付款均已结束。按最后一次实发与渠道最后实收留足观察期，迟到实收延长观察。"""
         last_send = max((r["sentNs"] for r in self.payments.values() if r.get("sentNs")), default=0)
-        while True:
-            value = (await self.stores.mock_status())["lastPaidAt"]
-            last_paid = int(Decimal(value) * NS)
-            deadline = max(last_send, last_paid) + 60 * NS
-            observed = time.time_ns()
-            if observed >= deadline:
-                return dict(
-                    lastPaymentSentNs=last_send, lastChannelPaidNs=last_paid,
-                    deadlineNs=deadline, observedNs=observed,
-                )
-            await until(deadline)
+        return await issue_commit_window(self.stores, last_send)
 
     async def pay(self, r, order, primary=False, planned=None, stop=None):
         act = "payment" if primary else "pay"
@@ -277,7 +312,10 @@ class Experiment:
             primary=primary,
             stop=stop,
         )
-        self.payments[r["requestId"]] = resp
+        if self.evidence is None:
+            self.payments[r["requestId"]] = resp
+        elif resp.get("sentNs"):
+            self.latest_payment_sent_ns = max(self.latest_payment_sent_ns, resp["sentNs"])
         return resp
 
     async def step(self, r, planned, stop):
@@ -349,11 +387,12 @@ class Experiment:
                     lane="recovery",
                 )
             return
+        session = self.warm_session if r["phase"] == "warmup" else self.session
         resp = await self.d.call(
             r,
             act,
             "POST",
-            f"/api/sessions/{self.session}/purchase-requests",
+            f"/api/sessions/{session}/purchase-requests",
             {"requestId": rid},
             primary=True,
             planned=planned,
@@ -436,6 +475,12 @@ class Experiment:
 async def execute(args):
     raw = args.out
     t = json.loads((raw / "trial.json").read_text())
+    if t.get("capacity"):
+        from bt_capacity_drive import run
+        from bt_plan import validate_capacity_trial
+
+        validate_capacity_trial(t)
+        return await run(raw, t, args)
     expected = trial_config(t["batch"], t["trial"], t["kind"], t["case"],
                             three_quarter_purchase=t["load"].get("purchaseSampling") == "three-of-four-by-phase")
     if t.get("paymentContract") == "outbox-v1":
@@ -460,7 +505,7 @@ async def execute(args):
     exp = None
     try:
         start = time.time_ns()
-        session, version = await fixtures(d, stores, t, rows)
+        session, version, _ = await fixtures(d, stores, t, rows)
         exp = Experiment(d, stores, t, session, version, out)
         if t["kind"] == "directed":
             from bt_fixture_cases import run_case

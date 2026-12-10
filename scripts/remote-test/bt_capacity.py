@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""持久化、一场一启的 BeThere 容量基线入口，独立于历史批次协调器。"""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+EVAL = ROOT / "scripts/eval"
+RUNNER = Path.home() / "voucherx-runner"
+STATE = Path.home() / ".local/state/bethere-capacity"
+sys.path.insert(0, str(EVAL))
+from bt_archive import remote, transfer_manifest, verify_transfer
+from bt_capacity_sequence import next_trial
+import bt_job
+from bt_plan import CAPACITY_ARCHIVE, CAPACITY_VERSION, validate_capacity_trial
+
+ROUND = "round"
+RAW = ROOT / "eval" / CAPACITY_ARCHIVE / "raw"
+ORIGIN = "capacity-origin.json"
+RECEIPT = "archive-receipt.json"
+PLATFORM = bt_job.JAR.name
+MOCK = bt_job.MOCK.name
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write(path, value):
+    """在同目录写入并原子公布检查点，推断结果只引用完整归档。"""
+    tmp = path.with_suffix(f".tmp-{secrets.token_hex(4)}")
+    with tmp.open("x", encoding="utf-8") as f:
+        json.dump(value, f, indent=2, ensure_ascii=False, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def lock(path):
+    with path.open("a+") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"基线已有操作持锁 {path}") from None
+        yield
+
+
+def revision(clean=False):
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if clean:
+        sources = ["src", "mock-channel", "scripts", "docker", "pom.xml", "compose.yaml",
+                   "eval/013-admission-rate/scenario-6", "eval/otel-analysis"]
+        changes = subprocess.check_output(["git", "status", "--porcelain", "--", *sources], cwd=ROOT, text=True)
+        if changes.strip():
+            raise ValueError("基线待运行的源码含未提交改动")
+    return head
+
+
+def serialized(descriptor):
+    return json.dumps(descriptor, sort_keys=True, separators=(",", ":"))
+
+
+def identity(descriptor):
+    validate_capacity_trial(descriptor["trial"])
+    series = descriptor["series"]
+    if (descriptor["version"] != CAPACITY_VERSION or not re.fullmatch(r"[a-f0-9]{12}", series)
+            or not re.fullmatch(r"[a-f0-9]{40}", descriptor["revision"])):
+        raise ValueError("基线来源格式无效")
+    number = descriptor["trial"]["capacity"]["number"]
+    digest = sha256(serialized(descriptor).encode()).hexdigest()[:16]
+    return f"btc-{series}-{number:04}-{digest}"
+
+
+def archive_for(descriptor):
+    return RAW / f"bt-000-{descriptor['trial']['capacity']['number']:03}"
+
+
+def worker(operation, descriptor):
+    """WSL 一次性确保启动或读取状态，使用独立状态目录和已有源码锁。"""
+    if ROOT != (RUNNER / "src").resolve() or not (RUNNER / ".source-replica").is_file():
+        raise ValueError("基线 worker 只允许从 WSL 源码副本调用")
+    token = identity(descriptor)
+    results = RUNNER / "results"
+    private = RUNNER / "state" / CAPACITY_ARCHIVE
+    os.umask(0o077)
+
+    def existing():
+        folders = list(results.glob(token + "-*"))
+        if len(folders) > 1:
+            raise ValueError("一个冻结试次对应多个 WSL 任务")
+        return folders[0] if folders else None
+
+    def ensure_origin(folder):
+        marker = folder / ORIGIN
+        expected = dict(token=token, job=folder.name, descriptor=descriptor)
+        if marker.is_file():
+            if read(marker) != expected:
+                raise ValueError("WSL 作业来源与冻结计划不符")
+        else:
+            write(marker, expected)
+
+    if operation == "execute":
+        out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
+        if out.parent != results or not out.name.startswith(token + "-") or existing() != out:
+            raise ValueError("基线作业上下文与冻结试次不符")
+        if revision(clean=True) != descriptor["revision"]:
+            raise ValueError("取得源码锁后的 WSL 源码版本与冻结计划不符")
+        write(out / "selection.json", [descriptor["trial"]])
+        work = private / "work" / out.name
+        work.mkdir(parents=True, exist_ok=False)
+        series = private / descriptor["series"]
+        series.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=work) as temp:
+            classes = Path(temp)
+            jar = bt_job.freeze_build(classes)
+            artifacts = {p.name: bt_job.digest(p) for p in (jar, bt_job.MOCK)}
+            build = dict(revision=descriptor["revision"], artifacts=artifacts)
+            write(out / "build.json", build)
+            pin = series / "artifacts.json"
+            if not pin.exists():
+                write(pin, build)
+            if read(pin) != build:
+                raise ValueError("平台或 Mock 的 JAR 与本基线首场构建摘要不一致")
+            error = bt_job.record_round(
+                out / ROUND, work / ROUND, os.environ, descriptor["trial"], classes, "split32",
+                platform_cpus=8, foreground_maxima=(48, 96, 32), issue_resources=(32, 32),
+                lock_resources=(32, 32), platform_jar=jar, platform_mysql_max=312, mock_pay_delay=(100, 120),
+            )
+        write(out / "failures.json", [] if error is None else [error])
+        return int(error is not None)
+
+    if operation == "ensure":
+        private.mkdir(parents=True, exist_ok=True)
+        with lock(private / ".launch.lock"):
+            folder = existing()
+            if folder is None:
+                if revision(clean=True) != descriptor["revision"]:
+                    raise ValueError("WSL 源码版本与冻结计划不符，尚未启动")
+                cmd = [str(HERE / "start-job.sh"), token, "scripts/remote-test/with-clock-sync-paused.sh",
+                       sys.executable, "-B", "scripts/remote-test/bt_capacity.py", "worker", "execute",
+                       serialized(descriptor)]
+                job = subprocess.check_output(cmd, cwd=ROOT, text=True).strip()
+                folder = existing()
+                if folder is None or folder.name != job:
+                    raise ValueError("WSL 启动回执与冻结试次不符")
+            ensure_origin(folder)
+
+    folder = existing()
+    if folder is None:
+        return dict(status="missing", token=token)
+    result = dict(job=folder.name, token=token)
+    marker = folder / ORIGIN
+    if marker.is_file() and read(marker) != dict(result, descriptor=descriptor):
+        raise ValueError("WSL 作业来源与冻结计划不符")
+    if (folder / "exit.status").is_file():
+        return dict(result, status="ended", exit=int((folder / "exit.status").read_text()))
+    running = subprocess.run(["tmux", "has-session", "-t", "=" + folder.name], capture_output=True).returncode == 0
+    if operation == "stop" and running:
+        if not marker.is_file():
+            raise ValueError("缺少本轮启动回执，请先通过 launch 重新连接")
+        pid = int(subprocess.check_output(
+            ["tmux", "display-message", "-p", "-t", "=" + folder.name, "#{pane_pid}"], text=True,
+        ).strip())
+        try:
+            args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+            if b"voucherx-job" not in args or os.fsencode(folder) not in args:
+                raise ValueError("tmux pane 进程与本轮任务路径不符")
+            os.kill(pid, signal.SIGTERM)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        return dict(result, status="stop-requested")
+    if running or time.time() - folder.stat().st_mtime < 15:
+        return dict(result, status="running")
+    result["status"] = "orphaned"
+    if operation == "manifest":
+        if not marker.is_file():
+            raise ValueError("部分原件缺少来源，请通过 launch 恢复此作业的启动回执")
+        result["sha256"] = orphan_manifest(folder)
+    return result
+
+
+def rpc(operation, descriptor):
+    command = shlex.join(["python3", "-B", "scripts/remote-test/bt_capacity.py", "worker",
+                          operation, serialized(descriptor)])
+    return json.loads(remote("cd ~/voucherx-runner/src && " + command))
+
+
+def orphan_manifest(folder):
+    files = {}
+    for p in sorted(folder.rglob("*")):
+        if p.is_symlink():
+            raise ValueError("部分原件含符号链接")
+        if p.is_file() and p != folder / RECEIPT:
+            files[p.relative_to(folder).as_posix()] = bt_job.digest(p)
+    if ORIGIN not in files or "exit.status" in files:
+        raise ValueError("部分原件缺少来源或已有退出码")
+    return files
+
+
+def check_receipt(folder, receipt):
+    job, manifest = receipt["job"], receipt["sha256"]
+    if receipt["exit"] is None:
+        if manifest != orphan_manifest(folder):
+            raise ValueError("部分原件与已验证的 SHA-256 清单不一致")
+        actual = dict(job=job, exit=None, files=len(manifest), sha256=manifest)
+    else:
+        actual = verify_transfer(folder, manifest, job)
+    if actual != receipt:
+        raise ValueError("归档回执与原件不一致")
+    origin = read(folder / ORIGIN)
+    descriptor = origin["descriptor"]
+    if (origin != {"job": job, "token": identity(descriptor), "descriptor": descriptor}
+            or not job.startswith(origin["token"] + "-")):
+        raise ValueError("归档来源与冻结试次不符")
+    return descriptor
+
+
+def collect_files(descriptor):
+    dest = archive_for(descriptor)
+    if dest.is_dir():
+        receipt = read(dest / RECEIPT)
+        if check_receipt(dest, receipt) != descriptor:
+            raise ValueError("该子批编号已由其他试次占用")
+        return dest
+    state = rpc("manifest", descriptor)
+    job = state.get("job")
+    if state["status"] not in ("ended", "orphaned"):
+        raise ValueError(f"WSL 作业尚不能回收 {state['status']}")
+    if not re.fullmatch(re.escape(identity(descriptor)) + r"-[A-Za-z0-9-]+", job or ""):
+        raise ValueError("WSL 作业名与冻结试次不符")
+    manifest = transfer_manifest(job) if state["status"] == "ended" else state["sha256"]
+    receipt = dict(job=job, exit=state.get("exit"), files=len(manifest), sha256=manifest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp) / "job"
+        ssh = os.environ.get("VOUCHERX_RUNNER_SSH", "voucherx-runner")
+        subprocess.run(["rsync", "-a", "--safe-links", "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+                        f"{ssh}:voucherx-runner/results/{job}/", str(stage)], check=True)
+        if check_receipt(stage, receipt) != descriptor:
+            raise ValueError("已回收原件与冻结计划不符")
+        write(stage / RECEIPT, receipt)
+        stage.rename(dest)
+    return dest
+
+
+def dependencies_match(folder, descriptor, receipt):
+    """验证冻结输入、实际退出码、运行制品及关键证据的绑定。"""
+    raw = folder / ROUND
+    problems = []
+    if receipt["exit"] != 0:
+        problems.append("wslexit-missing" if receipt["exit"] is None else "wslexit-nonzero")
+    def available(dir, file, default):
+        return read(dir / file) if (dir / file).is_file() else default
+    if (available(folder, "selection.json", None) != [descriptor["trial"]]
+            or available(raw, "trial.json", None) != descriptor["trial"]):
+        problems.append("frozen-trial-mismatch")
+    build = available(folder, "build.json", {})
+    runtime = available(raw, "runtime.json", {})
+    artifacts = build.get("artifacts", {})
+    if (set(artifacts) != {PLATFORM, MOCK} or any(not re.fullmatch(r"[a-f0-9]{64}", v) for v in artifacts.values())
+            or build.get("revision") != descriptor["revision"] or runtime.get("revision") != descriptor["revision"]
+            or runtime.get("artifacts") != artifacts):
+        problems.append("build-artifacts-unverified")
+    for name in ("exit.status", "driver.exit"):
+        path = raw / name
+        if not path.is_file() or path.read_text().strip() != "0":
+            problems.append(name + "-nonzero-or-missing")
+    if not (folder / "boot.id").is_file() or not (raw / "sha256.json").is_file():
+        problems.append("missing-boot-or-round-manifest")
+    else:
+        tracked = {f.relative_to(raw).as_posix() for f in raw.rglob("*")
+                   if f.is_file() and f.name != "sha256.json"}
+        if set(read(raw / "sha256.json")) != tracked:
+            problems.append("incomplete-round-sha256-manifest")
+    return problems, artifacts
+
+
+def verdict(summary, issues):
+    if summary.get("provenSafetyIssues"):
+        return "safety-fail"
+    if issues or summary.get("measurement") is not True:
+        return "invalid"
+    if summary.get("business") is not True:
+        return "safety-fail"
+    if summary["trial"]["capacity"]["stage"] == "calibration":
+        return "pass"
+    return "pass" if summary["performance"]["verdict"] == "pass" else "performance-fail"
+
+
+def recount(folder, output):
+    receipt = read(folder / RECEIPT)
+    descriptor = check_receipt(folder, receipt)
+    raw = folder / ROUND
+    issues, artifacts = dependencies_match(folder, descriptor, receipt)
+    score, summary_path = output / "report.json", output / "capacity-summary.json"
+    summary = {}
+    output.mkdir(parents=True, exist_ok=False)
+    # 启动失败或突然断电也能回收，缺失计时原件时保存无效判定。
+    minimum = (raw / "client/run.json", raw / "trial.json")
+    if all(p.is_file() for p in minimum):
+        command = [sys.executable, "-B", EVAL / "bt_score.py", "round", raw, "--output", score,
+                   "--capacity-summary", summary_path]
+        rebuilt = subprocess.run(list(map(str, command)), check=False)
+        if rebuilt.returncode:
+            issues.append("offline-score-failed")
+        else:
+            summary = read(summary_path)
+    else:
+        issues.append("missing-trial-clock")
+    for path in (score, summary_path):
+        original = raw / path.name
+        if not path.is_file() or not original.is_file() or bt_job.digest(path) != bt_job.digest(original):
+            issues.append(path.name + "-not-reproduced")
+    result = dict(trial=descriptor["trial"], source=str(folder), job=receipt["job"], exit=receipt["exit"],
+                  artifacts=artifacts, evidenceIssues=issues, summary=summary, verdict=verdict(summary, issues))
+    write(output / "decision.json", result)
+    return result
+
+
+def index_result(folder, decision):
+    path = folder.parent.parent / "README.md"
+    txt = path.read_text(encoding="utf-8")
+    label = f"[{folder.name}](raw/{folder.name}/{RECEIPT})"
+    c = decision["trial"]["capacity"]
+    if label not in txt:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"\n- {label}　{c['stage']} {c['rate']}/s · {decision['verdict']} · `{decision['job']}`\n")
+
+
+def local(args):
+    state = args.state / "series.json"
+    args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock(args.state / ".lock"):
+        if args.command == "init":
+            if state.exists() or not 1 <= args.first_number <= 9999:
+                raise ValueError("已有基线检查点或首个编号无效")
+            info = dict(version=CAPACITY_VERSION, revision=revision(clean=True), series=secrets.token_hex(6),
+                        firstNumber=args.first_number, history=[], pending=None, artifacts=None)
+            write(state, info)
+            return info
+        info = read(state)
+        if info["version"] != CAPACITY_VERSION:
+            raise ValueError("基线检查点版本错误")
+        proposed = next_trial(info["history"], info["firstNumber"])
+        pending = info["pending"]
+        if args.command == "next":
+            return dict(proposed, pending=pending, revision=info["revision"], artifacts=info["artifacts"])
+        if args.command == "retry-reference":
+            if proposed["status"] != "reference-stop" or pending is not None:
+                raise ValueError("当前没有可手动重测的有效 reference 性能失败")
+            info["history"][-1]["retryReference"] = True
+            write(state, info)
+            return next_trial(info["history"], info["firstNumber"])
+        if args.command == "freeze":
+            if pending is None:
+                t = proposed["trial"]
+                if t is None:
+                    raise ValueError(f"当前没有可冻结的试次 {proposed['status']}")
+                pending = dict(trial=t, series=info["series"], revision=info["revision"], version=CAPACITY_VERSION)
+                if archive_for(pending).exists():
+                    raise ValueError("子批次编号已归档，先核对基线检查点")
+                write(args.state / (identity(pending) + ".json"), pending)
+                info["pending"] = pending
+                write(state, info)
+            return pending
+        if args.command == "collect" and pending is None and info["history"]:
+            completed = info["history"][-1]
+            path = args.state / "reports" / Path(completed["source"]).name / "decision.json"
+            return dict(decision=str(path), verdict=completed["verdict"], next=proposed, alreadyArchived=True)
+        if pending is None or pending["trial"] != proposed["trial"]:
+            raise ValueError("请先冻结当前试次")
+        if args.command == "launch":
+            if archive_for(pending).exists():
+                raise ValueError("该试次已归档，请继续 collect")
+            return rpc("ensure", pending)
+        if args.command in ("status", "stop"):
+            return rpc(args.command, pending)
+        folder = collect_files(pending)
+        output = args.state / "reports"
+        output.mkdir(exist_ok=True)
+        dest = output / folder.name
+        with TemporaryDirectory(dir=output) as temp:
+            stage = Path(temp) / "recount"
+            decision = recount(folder, stage)
+            if info["artifacts"] and decision["artifacts"] != info["artifacts"]:
+                decision["evidenceIssues"].append("cross-round-artifact-mismatch")
+                decision["verdict"] = verdict(decision["summary"], decision["evidenceIssues"])
+                write(stage / "decision.json", decision)
+            elif not decision["evidenceIssues"] and info["artifacts"] is None:
+                info["artifacts"] = decision["artifacts"]
+            if not dest.exists():
+                stage.rename(dest)
+            elif read(dest / "decision.json") != decision:
+                raise ValueError("此前回收的判定与本次复算不符")
+        index_result(folder, decision)
+        info["history"].append({k: decision[k] for k in ("trial", "source", "job", "exit", "verdict")})
+        info["pending"] = None
+        write(state, info)
+        return dict(decision=str(dest / "decision.json"), verdict=decision["verdict"],
+                    next=next_trial(info["history"], info["firstNumber"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, default=STATE)
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init")
+    init.add_argument("--first-number", type=int, default=1)
+    for name in ("next", "freeze", "launch", "status", "stop", "collect", "retry-reference"):
+        commands.add_parser(name)
+    check = commands.add_parser("recount")
+    check.add_argument("directory", type=Path)
+    check.add_argument("--output", type=Path, required=True)
+    shell = commands.add_parser("worker", help=argparse.SUPPRESS)
+    shell.add_argument("operation", choices=("ensure", "status", "stop", "manifest", "execute"))
+    shell.add_argument("descriptor", type=json.loads)
+    args = parser.parse_args()
+    if args.command == "worker" and args.operation == "execute":
+        def interrupted(*_):
+            raise KeyboardInterrupt()
+
+        signal.signal(signal.SIGTERM, interrupted)
+        return worker(args.operation, args.descriptor)
+    if args.command == "worker":
+        result = worker(args.operation, args.descriptor)
+    elif args.command == "recount":
+        result = recount(args.directory.resolve(strict=True), args.output)
+    else:
+        result = local(args)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

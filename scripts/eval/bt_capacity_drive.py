@@ -26,8 +26,7 @@ SLOTS = {"purchase": 960, "follow": 1152, "payment": 960, "gate": 64}
 EVIDENCE_STREAMS = ("http", "actions", "outcomes")
 EVIDENCE_LIMIT = 32768
 SOURCE_IPS = ("127.0.0.2", "127.0.0.3")
-# 每 worker 在既有 256 个预留端口内预绑。回环校准每 worker 约有 153 个同时在途请求。
-SOURCE_SOCKET_RESERVE = 192
+WORKER_READY_TIMEOUT_SECONDS = 240
 
 
 class Evidence:
@@ -129,15 +128,16 @@ def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version,
 
     os.sched_setaffinity(0, {cpu})
     port_range = tuple(map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()))
-    if sum(slots.values()) + 256 > port_range[1] - port_range[0] + 1:
+    reserve = sum(slots.values())
+    if reserve + 256 > port_range[1] - port_range[0] + 1:
         raise ValueError(f"每个回环源地址的容量连接预算不足 {slots}，临时端口范围 {port_range}")
-    nofile = limit_files(sum(slots.values()) + 256)
+    nofile = limit_files(reserve + 256)
     evidence = Evidence(out)
     client = Client(url, out, capacity_slots=slots, source_ip=source, evidence=evidence)
     exp = Experiment(client, None, t, session, version, out, warm_session=warm_session, evidence=evidence)
     info = dict(cpu=cpu, cpus=sorted(os.sched_getaffinity(0)), pid=os.getpid(),
                 sourceAddress=source, openFiles=nofile, ephemeralPortRange=list(port_range), slotLimits=slots,
-                sourceSocketReserve=SOURCE_SOCKET_RESERVE)
+                sourceSocketReserve=reserve)
     # 避免单次扫描冻结的主计划以及准备阶段的长期对象。
     gc.collect()
     gc.freeze()
@@ -146,7 +146,9 @@ def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version,
         async def run():
             try:
                 # WSL 的源地址绑定可能同步等待。首批预绑只准备本地 socket，不连接平台。
-                await client.http.prepare_source_sockets(SOURCE_SOCKET_RESERVE)
+                begin = time.monotonic()
+                await client.http.prepare_source_sockets(reserve)
+                info["sourceSocketPrepareSeconds"] = time.monotonic() - begin
                 pipe.send(info)
                 epoch, stop = pipe.recv()
                 pipe.close()
@@ -209,7 +211,7 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
             finally:
                 child.close()
             running.append((cpu, path, pipe, process))
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + WORKER_READY_TIMEOUT_SECONDS
         while len(ready) != len(running):
             for cpu, _, pipe, process in running:
                 if process.exitcode is not None:

@@ -20,10 +20,13 @@ class SourceSockets:
 
     def __init__(self, source_ip, reserve):
         self.source = (source_ip, 0)
+        self.reserve = reserve
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capacity-bind")
         self.prepared = collections.deque(self.executor.submit(self.bind) for _ in range(reserve))
         self.bind_ms = []
         self.bind_waits = 0
+        self.peak_checked_out = 0
+        self.closed = False
 
     def bind(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -47,23 +50,31 @@ class SourceSockets:
 
     async def take(self):
         future = self.prepared.popleft()
-        self.prepared.append(self.executor.submit(self.bind))
+        self.peak_checked_out = max(self.peak_checked_out, self.reserve - len(self.prepared))
         self.bind_waits += not future.done()
         try:
             sock, bind_ms = await asyncio.wrap_future(future)
-        except asyncio.CancelledError:
+        except BaseException:
             future.add_done_callback(self.discard)
+            self.replace_closed()
             raise
         self.bind_ms.append(bind_ms)
         return sock
 
+    def replace_closed(self):
+        # 已借出的连接与预绑库存使用同一预算，只在该连接关闭或取用失败后补位。
+        if not self.closed:
+            self.prepared.append(self.executor.submit(self.bind))
+
     def stats(self):
         values = sorted(self.bind_ms)
         return dict(acquired=len(values), waits=self.bind_waits,
+                    peakCheckedOut=self.peak_checked_out,
                     p99Ms=values[math.ceil(len(values) * .99) - 1] if values else None,
                     maxMs=values[-1] if values else None)
 
     def close(self):
+        self.closed = True
         while self.prepared:
             future = self.prepared.popleft()
             if not future.cancel():
@@ -92,19 +103,26 @@ class Http:
             return await asyncio.open_connection(sock=sock)
         except BaseException:
             sock.close()
+            self.sources.replace_closed()
             raise
+
+    def discard_connection(self, writer):
+        writer.close()
+        if self.sources:
+            self.sources.replace_closed()
 
     async def request(self, method, path, headers, body, clock, stop):
         while self.idle:
             reader, writer = self.idle.pop()
             if not reader.at_eof():
                 break
-            writer.close()
+            self.discard_connection(writer)
         else:
             if self.source_ip:
                 reader, writer = await self.connect_source_socket()
             else:
                 reader, writer = await asyncio.open_connection(self.host, self.port)
+        reusable = False
         try:
             raw = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
             head = f"{method} {path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n"
@@ -112,7 +130,7 @@ class Http:
                 wire = (head + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode() + raw
                 clock["socketReadyNs"] = time.time_ns()
                 if stop and clock["socketReadyNs"] >= stop:
-                    self.idle.append((reader, writer))
+                    reusable = True
                     return 0, {"omitted": True}, None
                 writer.write(wire)
                 # 写入本地 TCP 传输后记时，服务器收到的时刻另由服务器写入回执。
@@ -121,7 +139,7 @@ class Http:
                 clock["sentNs"] = time.time_ns()
                 if stop and clock["sentNs"] >= stop:
                     clock["sentNs"] = None
-                    self.idle.append((reader, writer))
+                    reusable = True
                     return 0, {"omitted": True}, None
                 writer.write(
                     (head + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode() + raw
@@ -146,20 +164,19 @@ class Http:
             else:
                 raw = await reader.read()
                 fields["connection"] = "close"
-            if fields.get("connection", "").lower() == "close":
-                writer.close()
-            else:
-                self.idle.append((reader, writer))
             try:
                 result = json.loads(raw) if raw else {}
             except (UnicodeDecodeError, ValueError):
                 result = {"raw": raw.decode(errors="replace")}
             if status == 202 and (receipt := fields.get(PURCHASE_RECEIPT.lower())):
                 clock["purchaseReceipt"] = receipt
+            reusable = fields.get("connection", "").lower() != "close"
             return status, result, fields.get("x-bethere-received-at")
-        except BaseException:
-            writer.close()
-            raise
+        finally:
+            if reusable:
+                self.idle.append((reader, writer))
+            else:
+                self.discard_connection(writer)
 
     def close(self):
         for _, writer in self.idle:

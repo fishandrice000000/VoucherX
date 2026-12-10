@@ -163,15 +163,20 @@ class CapacityDispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(event["omitted"])
             self.assertIsNone(event["sentNs"])
 
-    async def test_source_sockets_prebind_without_connecting_and_keep_source_on_refill(self):
+    async def test_source_sockets_share_budget_with_reused_connections_and_refill_on_close(self):
         peers = []
 
         async def reply(reader, writer):
             try:
                 peers.append(writer.get_extra_info("peername")[0])
                 await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+                await reader.readuntil(b"\r\n\r\n")
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 await writer.drain()
+            except asyncio.IncompleteReadError:
+                pass
             finally:
                 writer.close()
                 await writer.wait_closed()
@@ -183,13 +188,15 @@ class CapacityDispatchTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await client.prepare_source_sockets(2)
                 self.assertFalse(peers)
-                for _ in range(3):
+                for expected_ready in (1, 2, 1):
                     clock = {}
                     status, _, _ = await client.request("GET", "/", {}, None, clock, None)
                     self.assertEqual(200, status)
                     self.assertLessEqual(clock["socketReadyNs"], clock["sentNs"])
-                self.assertEqual(["127.0.0.2"] * 3, peers)
-                self.assertEqual(3, client.sources.stats()["acquired"])
+                    self.assertEqual(expected_ready, len(client.sources.prepared))
+                self.assertEqual(["127.0.0.2"] * 2, peers)
+                self.assertEqual(2, client.sources.stats()["acquired"])
+                self.assertEqual(1, client.sources.stats()["peakCheckedOut"])
             finally:
                 client.close()
 

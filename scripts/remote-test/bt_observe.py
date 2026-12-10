@@ -40,6 +40,14 @@ LOCKS_SQL = """SELECT JSON_OBJECT('waits', (SELECT COALESCE(JSON_ARRAYAGG(JSON_O
           'ticket_payment_notice','ticket_payment_attempt','inventory_bucket')),
           'connections',(SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME='Threads_connected'));"""
 
+# 容量场从实际等待边开始，并按锁 ID 查两侧记录。无等待边时可跳过活跃锁扫描。
+CAPACITY_LOCKS_STATEMENT = (
+    LOCKS_SQL.replace("SELECT ", "SELECT /*+ MAX_EXECUTION_TIME(500) */ ", 1)
+    .replace("JOIN performance_schema.data_locks ", "STRAIGHT_JOIN performance_schema.data_locks ")
+    .replace("data_locks l ON", "data_locks l FORCE INDEX (PRIMARY) ON")
+    .encode() + b"\n"
+)
+
 
 def sample_until(stop, path, interval, read):
     due = time.monotonic()
@@ -107,8 +115,7 @@ class CapacityMysql:
         proc = self.proc
         try:
             # 客户端截止包含冷连接开销。服务端略长的限时用于收尾，不会提前截断客户端窗口。
-            statement = LOCKS_SQL.replace("SELECT ", "SELECT /*+ MAX_EXECUTION_TIME(500) */ ", 1).encode() + b"\n"
-            if os.write(proc.stdin.fileno(), statement) != len(statement):
+            if os.write(proc.stdin.fileno(), CAPACITY_LOCKS_STATEMENT) != len(CAPACITY_LOCKS_STATEMENT):
                 raise OSError("MySQL 探针未完整送出查询")
             answer = bytearray()
             while True:

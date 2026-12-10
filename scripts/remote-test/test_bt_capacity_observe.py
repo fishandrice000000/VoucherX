@@ -111,7 +111,10 @@ class CapacityObserverTests(unittest.TestCase):
             self.assertIsNone(reader.proc)
             self.assertEqual({"waits": [], "connections": "3"}, reader.read())
             self.assertEqual(2, open_mysql.call_count)
-            self.assertIn(b"MAX_EXECUTION_TIME(500)", send.call_args.args[1])
+            statement = send.call_args.args[1]
+            self.assertIn(b"MAX_EXECUTION_TIME(500)", statement)
+            self.assertIn(b"STRAIGHT_JOIN performance_schema.data_locks l FORCE INDEX (PRIMARY)", statement)
+            self.assertIn(b"STRAIGHT_JOIN performance_schema.data_locks b", statement)
         reader.close()
 
     def test_mysql_accepts_a_282_ms_read_without_restarting(self):

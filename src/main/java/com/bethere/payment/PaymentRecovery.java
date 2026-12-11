@@ -127,6 +127,7 @@ public class PaymentRecovery {
      * @param original 领取工作时已提交的原单
      */
     private void verify(PaymentLedger.Order original) {
+        long deadline = confirmation.deadline();
         try {
             boolean close = "CLOSE_VERIFYING".equals(original.status());
             var receipt = close ? channel.call(original.paymentId(), original.binding(), "close")
@@ -134,7 +135,7 @@ public class PaymentRecovery {
             if (receipt == null) {
                 return;
             }
-            confirmation.reconcile(original, receipt, () -> settle(original.orderId(), receipt),
+            confirmation.reconcile(original, receipt, deadline, executor, () -> settle(original.orderId(), receipt),
                     () -> resolveConfirmed(original.orderId(), receipt));
         } catch (IOException ex) {
             LOG.info("channel operation=verify payment={} result=unknown", original.paymentId());
@@ -145,17 +146,17 @@ public class PaymentRecovery {
      * 持原单锁核实整单回执，收款和相关查单结果共同提交。
      * @param id 查关单所用的原订单
      * @param receipt 渠道整单回执
-     * @return 回执匹配原单且可以提交处理结果时为真
+     * @return 该事务核实到的成功付款进度，无匹配实收时为空
      */
-    private boolean settle(long id, ChannelProtocol.Statement receipt) {
-        return Boolean.TRUE.equals(tx.execute(t -> {
+    private PaymentLedger.Progress settle(long id, ChannelProtocol.Statement receipt) {
+        return tx.execute(t -> {
             var o = ledger.lock(id);
-            if (!ledger.apply(o, receipt, "RECONCILE", null)) {
-                return false;
+            var result = ledger.apply(o, receipt, "RECONCILE", null);
+            if (result.applied()) {
+                resolve(o);
             }
-            resolve(o);
-            return true;
-        }));
+            return result.paid();
+        });
     }
 
     /**

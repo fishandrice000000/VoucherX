@@ -12,21 +12,21 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param http 单次调用预算
  * @param reconcile 主动查单和关单的共享额度
  * @param mergePrepare 是否在一次事务登记付款并标记可能已发出
- * @param confirmationWait 同笔实收跟随者最多等待首次提交的时间
+ * @param confirmationWaiterCapacity 本实例尚未取得同笔确认结果的订阅数上限
  */
 @ConfigurationProperties("bethere.payment")
 public record PaymentSettings(URI channelBaseUrl, @DefaultValue Http http, @DefaultValue Reconcile reconcile,
-        @DefaultValue("true") boolean mergePrepare, @DefaultValue("250ms") Duration confirmationWait) {
+        @DefaultValue("true") boolean mergePrepare, @DefaultValue("512") int confirmationWaiterCapacity) {
     /** 验证部署提供的渠道地址。
      * @param channelBaseUrl 渠道根地址
      * @param http 调用预算
      * @param reconcile 查关单预算
      * @param mergePrepare 发送前事务合并开关
-     * @param confirmationWait 跟随者等待上限
+     * @param confirmationWaiterCapacity 本实例跟随订阅的容量
      */
     public PaymentSettings {
-        if (!confirmationWait.isPositive()) {
-            throw new IllegalArgumentException("bethere.payment.confirmation-wait 必须为正");
+        if (confirmationWaiterCapacity <= 0) {
+            throw new IllegalArgumentException("bethere.payment.confirmation-waiter-capacity 必须为正");
         }
         if (channelBaseUrl != null && (channelBaseUrl.getHost() == null
                 || !List.of("http", "https").contains(channelBaseUrl.getScheme()))) {

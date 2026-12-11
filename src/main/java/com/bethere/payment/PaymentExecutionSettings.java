@@ -16,7 +16,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 @ConfigurationProperties("bethere.payment.executor")
 public record PaymentExecutionSettings(@DefaultValue("true") boolean enabled, @DefaultValue("128") int concurrency,
         @DefaultValue("64") int queueCapacity, @DefaultValue("250ms") Duration queueTimeout,
-        @DefaultValue("3500ms") Duration responseTimeout, @DefaultValue("10s") Duration shutdownTimeout) {
+        @DefaultValue("5s") Duration responseTimeout, @DefaultValue("10s") Duration shutdownTimeout) {
     /**
      * 启动时排除无界等待、非法容量和不能留出执行时间的配置。
      * @param enabled 付款异步开关

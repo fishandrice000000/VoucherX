@@ -5,33 +5,39 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.opentelemetry.context.Context;
 import jakarta.annotation.PreDestroy;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.async.DeferredResult;
 
-/** 只接收用户付款。使用固定数量的虚拟工作线程和有界 FIFO 队列，排队阶段不持有数据库连接或渠道许可。 */
+/** 用户付款共用的有界执行预算和独立 HTTP 等待生命周期。 */
 @Component
 public final class PaymentExecutor {
-    /** 调用渠道前的最后一次放行与超时共用同一状态，超时不能撤销已经发出的请求。 */
+    /** 同一次状态转换裁决发送、等待终止和响应。 */
     private enum Phase {
         WAITING, PREPARING, SENDING, FINISHED
     }
 
     /** 单实例付款预算。 */
     private final PaymentExecutionSettings settings;
-    /** 队列深度、等待时间和本地拒绝原因。 */
+    /** 队列等待、拒绝与响应到期计量。 */
     private final MeterRegistry meters;
-    /** 只在工作名额内启动付款，队满时抛出异常交给入口收悉。 */
+    /** 固定数量的付款工作名额。 */
     private final ThreadPoolExecutor workers;
-    /** 独立触发排队到期和 HTTP 超时，避免依赖已被占满的付款线程。 */
+    /** 排队与 HTTP 计时独立于付款工作名额。 */
     private final ScheduledThreadPoolExecutor deadlines;
+    /** 停机时仍需结束的原 HTTP 请求，含已异步订阅的请求。 */
+    private final Set<Task> pending = ConcurrentHashMap.newKeySet();
+    /** 使停止接受请求与授予发送权按同一顺序裁决。 */
+    private final Object sendGate = new Object();
+    /** 已停止接受新付款，发送权只可在标记前取得。 */
+    private boolean stopping;
 
     /**
-     * 建立付款专用执行器，零容量时仅允许直接交接空闲工作线程。
+     * 建立付款执行器，零容量时仅允许直接交接空闲工作线程。
      * @param settings 已校验的线程、排队和等待预算
      * @param meters 本实例指标表
      */
@@ -50,149 +56,280 @@ public final class PaymentExecutor {
         meters.gauge("bethere.payment.executor.queued", queue, BlockingQueue::size);
     }
 
+    /** 一次用户付款的发送权、时限及异步交接。 */
+    interface Request {
+        /** @return 本次调用成功取得唯一发送权时为真 */
+        boolean beginSend();
+
+        /** @return 从原请求提交时刻起算的单调截止时间 */
+        long deadline();
+
+        /**
+         * 在原请求结束时撤销本次订阅。若请求已结束，则立即执行撤销。
+         * @param detach 只释放等待状态的操作
+         */
+        void onEnd(Runnable detach);
+
+        /**
+         * 为仅重做平台确认的延续工作申请付款执行名额。
+         * @param confirmation 已登记的确认任务
+         * @throws RejectedExecutionException 队列已满或执行器已关闭
+         */
+        void resume(Runnable confirmation);
+    }
+
     /**
-     * 使用同一条 HTTP 请求返回本次付款结果，关闭异步时直接在调用线程执行业务。
-     * @param payment 在扣款前检查发送许可的付款逻辑
-     * @return 同步响应或交给 Spring MVC 恢复分派的异步响应
+     * 使用原 HTTP 请求等待付款进度。关闭执行器时在调用线程开始处理，后续仍可异步订阅确认。
+     * @param payment 在扣款前申请发送权的付款操作
+     * @return 交给 Spring MVC 恢复分派的结果
      */
-    public Object execute(Function<BooleanSupplier, ResponseEntity<PaymentLedger.Progress>> payment) {
-        if (!settings.enabled()) {
-            return ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT, () -> payment.apply(() -> true));
-        }
+    DeferredResult<ResponseEntity<?>> execute(
+            Function<Request, CompletableFuture<ResponseEntity<?>>> payment) {
         Task task = new Task(payment);
+        synchronized (sendGate) {
+            if (stopping) {
+                task.reject("shutdown");
+                return task.response;
+            }
+            pending.add(task);
+        }
         try {
-            task.queueTimer = deadlines.schedule(task::expireQueue, settings.queueTimeout().toNanos(),
+            task.responseTimer = deadlines.schedule(task::timeout, task.deadline() - System.nanoTime(),
                     TimeUnit.NANOSECONDS);
-            workers.execute(task);
+            if (settings.enabled()) {
+                task.queueTimer = deadlines.schedule(task::expireQueue,
+                        settings.queueTimeout().toNanos() - (System.nanoTime() - task.submitted), TimeUnit.NANOSECONDS);
+                workers.execute(task);
+                if (task.phase.get() == Phase.FINISHED) {
+                    workers.remove(task);
+                }
+            } else {
+                task.run();
+            }
         } catch (RejectedExecutionException rejected) {
             task.reject(workers.isShutdown() ? "shutdown" : "full");
+        } finally {
+            if (task.phase.get() == Phase.FINISHED) {
+                task.cancelTimers();
+            }
         }
         return task.response;
     }
 
-    /** 一次付款的等待凭据。执行许可只可从排队转为准备一次，超时和渠道发起竞争同一次状态转换。 */
-    private final class Task implements Runnable {
-        /** 业务代码只在取得执行名额后调用。 */
-        private final Function<BooleanSupplier, ResponseEntity<PaymentLedger.Progress>> payment;
-        /** 先捕获入口追踪上下文，切回工作线程时恢复。 */
+    /**
+     * 将可证本次未发送的拒绝交还给观众。
+     * @return 带稳定错误码的 503 响应
+     */
+    static ResponseEntity<?> busy() {
+        return ResponseEntity.status(503).body(Map.of("code", "PAYMENT_BUSY"));
+    }
+
+    /**
+     * 保留可能有实收的原尝试，客户端可按原号读取此后的提交结果。
+     * @return 带稳定错误码的 504 响应
+     */
+    static ResponseEntity<?> unknown() {
+        return ResponseEntity.status(504).body(Map.of("code", "PAYMENT_RESULT_UNKNOWN"));
+    }
+
+    /** 一次付款从排队至异步响应结束的状态。 */
+    private final class Task implements Runnable, Request {
+        /** 取得执行名额后运行的业务逻辑，可返回尚未完成的结果。 */
+        private final Function<Request, CompletableFuture<ResponseEntity<?>>> payment;
+        /** 恢复入口请求的追踪上下文。 */
         private final Context trace = Context.current();
-        /** 排队和整个 HTTP 等待共用的单调起点。 */
+        /** 排队、发送和等待共用的单调起点。 */
         private final long submitted = System.nanoTime();
-        /** 负责仲裁排队取消、渠道调用和最后一次响应。 */
+        /** 付款与 HTTP 生命周期的裁决状态。 */
         private final AtomicReference<Phase> phase = new AtomicReference<>(Phase.WAITING);
-        /** 由工作任务、超时或拒绝最先完成的 HTTP 结果。 */
+        /** 仅用于撤销该请求挂接的异步订阅。 */
+        private final CompletableFuture<Void> ended = new CompletableFuture<>();
+        /** 由任务、拒绝或计时器最先完成的结果。 */
         private final DeferredResult<ResponseEntity<?>> response = new DeferredResult<>(
                 settings.responseTimeout().toMillis());
-        /** 撤销排队时从计时队列移除过期操作。 */
-        private ScheduledFuture<?> queueTimer;
+        /** 排队时限，开始执行后取消。 */
+        private volatile ScheduledFuture<?> queueTimer;
+        /** 与原 HTTP 请求绑定的总时限，工作线程归还后仍然生效。 */
+        private volatile ScheduledFuture<?> responseTimer;
 
         /**
-         * 注册容器超时和断开通知，避免 HTTP 生命周期结束后才开始扣款。
-         * @param payment 当前观众的付款操作
+         * 登记容器超时与连接关闭通知。
+         * @param payment 待执行付款
          */
-        Task(Function<BooleanSupplier, ResponseEntity<PaymentLedger.Progress>> payment) {
+        Task(Function<Request, CompletableFuture<ResponseEntity<?>>> payment) {
             this.payment = payment;
             response.onTimeout(this::timeout);
-            response.onError(error -> abandon());
-            response.onCompletion(this::abandon);
+            response.onError(error -> end());
+            response.onCompletion(this::end);
         }
 
-        /** 连接关闭时移除等待任务，已经取得发送许可的工作仍需按原单完成裁决。 */
-        private void abandon() {
-            if (phase.getAndSet(Phase.FINISHED) == Phase.WAITING) {
-                workers.remove(this);
-                queueTimer.cancel(false);
+        /** @return 原提交起点加总等待时限 */
+        @Override
+        public long deadline() {
+            return submitted + settings.responseTimeout().toNanos();
+        }
+
+        /**
+         * 在响应结束时移除订阅，不修改已开始的收款事务。
+         * @param detach 当前付款的订阅撤销动作
+         */
+        @Override
+        public void onEnd(Runnable detach) {
+            ended.thenRun(detach);
+        }
+
+        /**
+         * 占用一个付款工作名额执行接管。裁决工作自身恢复正确路由与追踪。
+         * @param confirmation 随其他付款一同排队的确认任务
+         * @throws RejectedExecutionException 执行器已满或已停止
+         */
+        @Override
+        public void resume(Runnable confirmation) {
+            workers.execute(confirmation);
+        }
+
+        /** 清理本次请求的队列位置、计时任务和独立订阅。 */
+        private void cleanup() {
+            workers.remove(this);
+            pending.remove(this);
+            cancelTimers();
+            ended.complete(null);
+        }
+
+        /** 释放尚存的计时任务。 */
+        private void cancelTimers() {
+            cancel(queueTimer);
+            cancel(responseTimer);
+        }
+
+        /**
+         * 已安装的计时任务才需要取消。
+         * @param timer 对应排队或原响应的计时任务
+         */
+        private void cancel(ScheduledFuture<?> timer) {
+            if (timer != null) {
+                timer.cancel(false);
             }
         }
 
-        /** 仅撤销仍在队列中的任务。 */
+        /** @return 本次调用结束前的阶段，据此避免第二次完成响应 */
+        private Phase end() {
+            Phase old = phase.getAndSet(Phase.FINISHED);
+            if (old != Phase.FINISHED) {
+                cleanup();
+            }
+            return old;
+        }
+
+        /** 排队超时只影响仍未开始的任务。 */
         private void expireQueue() {
             reject("queue_timeout");
         }
 
         /**
-         * 原子拒绝未启动的请求。不改动历史支付事实，不把本次本地拒绝计入渠道熔断。
-         * @param reason 队满、排队超时或执行器关闭
+         * 以本地忙拒绝尚未开始的请求。
+         * @param reason 本次未执行的原因
          */
         private void reject(String reason) {
             if (phase.compareAndSet(Phase.WAITING, Phase.FINISHED)) {
-                workers.remove(this);
-                if (queueTimer != null) {
-                    queueTimer.cancel(false);
-                }
-                meters.counter("bethere.payment.executor.rejected", "reason", reason).increment();
-                response.setResult(ResponseEntity.status(503).body(Map.of("code", "PAYMENT_BUSY")));
+                cleanup();
+                rejectResponse(reason);
             }
-        }
-
-        /** 响应等待耗尽时只结束 HTTP 等待，先前已获发送许可的调用仍可持久确认和交接出票。 */
-        private void timeout() {
-            Phase old = phase.getAndSet(Phase.FINISHED);
-            if (old == Phase.FINISHED) {
-                return;
-            }
-            if (old == Phase.WAITING) {
-                workers.remove(this);
-                queueTimer.cancel(false);
-            }
-            meters.counter("bethere.payment.executor.response.timeout", "phase", old.name()).increment();
-            response.setResult(ResponseEntity.status(504).body(Map.of("code", "PAYMENT_RESULT_UNKNOWN")));
         }
 
         /**
-         * 在实际访问渠道前，要求本次请求仍在有效期内。
-         * @return 此任务先于超时获得唯一发送权时为真
+         * 输出执行器的明确拒绝，供运行侧区分队满、排队超时及停机。
+         * @param reason 可证本次未获得发送权的执行器拒绝原因
          */
-        private boolean beginSend() {
-            if (System.nanoTime() - submitted >= settings.responseTimeout().toNanos()) {
-                timeout();
-            }
-            return phase.compareAndSet(Phase.PREPARING, Phase.SENDING);
+        private void rejectResponse(String reason) {
+            meters.counter("bethere.payment.executor.rejected", "reason", reason).increment();
+            response.setResult(busy());
         }
 
-        /** 双重检查排队时限，恢复付款路由并在工作结束时归还追踪上下文。 */
+        /** HTTP 到期结束等待，已获得发送权时原资金义务继续履行。 */
+        private void timeout() {
+            Phase old = end();
+            if (old == Phase.WAITING) {
+                rejectResponse("queue_timeout");
+            } else if (old != Phase.FINISHED) {
+                meters.counter("bethere.payment.executor.response.timeout", "phase", old.name()).increment();
+                response.setResult(unknown());
+            }
+        }
+
+        /** @return 尚未超时、断开或进入停机时授予本次唯一发送权 */
+        @Override
+        public boolean beginSend() {
+            synchronized (sendGate) {
+                if (deadline() - System.nanoTime() <= 0) {
+                    timeout();
+                }
+                if (stopping && phase.compareAndSet(Phase.PREPARING, Phase.FINISHED)) {
+                    cleanup();
+                    rejectResponse("shutdown");
+                }
+                return phase.compareAndSet(Phase.PREPARING, Phase.SENDING);
+            }
+        }
+
+        /** 确认排队时限后开始付款，挂接异步结果即归还工作名额。 */
         @Override
         public void run() {
-            queueTimer.cancel(false);
+            cancel(queueTimer);
             long waited = System.nanoTime() - submitted;
-            if (workers.isShutdown()) {
-                reject("shutdown");
-                return;
-            }
-            if (waited >= settings.queueTimeout().toNanos()) {
+            if (settings.enabled() && waited >= settings.queueTimeout().toNanos()) {
                 expireQueue();
                 return;
             }
-            if (!phase.compareAndSet(Phase.WAITING, Phase.PREPARING)) {
-                return;
+            synchronized (sendGate) {
+                if (stopping) {
+                    reject("shutdown");
+                    return;
+                }
+                if (!phase.compareAndSet(Phase.WAITING, Phase.PREPARING)) {
+                    return;
+                }
             }
-            meters.timer("bethere.payment.executor.wait").record(waited, TimeUnit.NANOSECONDS);
-            // 容器超时从异步分派开始计时。这里使用提交时刻，包含排队和进入异步模式之前的时间。
-            ScheduledFuture<?> responseTimer = deadlines.schedule(this::timeout,
-                    settings.responseTimeout().toNanos() - waited, TimeUnit.NANOSECONDS);
+            if (settings.enabled()) {
+                meters.timer("bethere.payment.executor.wait").record(waited, TimeUnit.NANOSECONDS);
+            }
             try (var ignored = trace.makeCurrent()) {
-                var answer = ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT,
-                        () -> payment.apply(this::beginSend));
-                if (phase.getAndSet(Phase.FINISHED) != Phase.FINISHED) {
+                ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT, () -> payment.apply(this))
+                        .whenComplete(this::finish);
+            } catch (RuntimeException | Error failure) {
+                finish(null, failure);
+            }
+        }
+
+        /**
+         * 将已提交付款结果或应用异常交还原 HTTP 请求。
+         * @param answer 本次付款的可见结果
+         * @param failure 未映射的应用或业务异常
+         */
+        private void finish(ResponseEntity<?> answer, Throwable failure) {
+            if (deadline() - System.nanoTime() <= 0) {
+                timeout();
+            }
+            if (end() != Phase.FINISHED) {
+                if (failure == null) {
                     response.setResult(answer);
+                } else {
+                    response.setErrorResult(failure instanceof CompletionException && failure.getCause() != null
+                            ? failure.getCause()
+                            : failure);
                 }
-            } catch (RuntimeException failure) {
-                if (phase.getAndSet(Phase.FINISHED) != Phase.FINISHED) {
-                    response.setErrorResult(failure);
-                }
-            } finally {
-                responseTimer.cancel(false);
             }
         }
     }
 
-    /** 拒绝新请求和排队任务，限时等待正在执行的付款。中断后通过平台已持久化的原号恢复。 */
+    /** 停止授予新发送权，清退排队任务并限时等候已开始的资金裁决。 */
     @PreDestroy
     public void shutdown() {
-        workers.shutdown();
-        for (Runnable queued : workers.getQueue().toArray(Runnable[]::new)) {
-            ((Task) queued).reject("shutdown");
+        synchronized (sendGate) {
+            stopping = true;
+            workers.shutdown();
         }
+        pending.forEach(task -> task.reject("shutdown"));
         try {
             if (!workers.awaitTermination(settings.shutdownTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
                 workers.shutdownNow();
@@ -201,6 +338,7 @@ public final class PaymentExecutor {
             workers.shutdownNow();
             Thread.currentThread().interrupt();
         } finally {
+            pending.forEach(Task::timeout);
             deadlines.shutdownNow();
         }
     }

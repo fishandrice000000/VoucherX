@@ -98,7 +98,9 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.payment.executor.concurrency").asInt()).isEqualTo(128);
             assertThat(values.get("bethere.payment.executor.queue-capacity").asInt()).isEqualTo(64);
             assertThat(values.get("bethere.payment.executor.queue-timeout").asString()).isEqualTo("PT0.25S");
-            assertThat(values.get("bethere.payment.executor.response-timeout").asString()).isEqualTo("PT3.5S");
+            assertThat(values.get("bethere.payment.executor.response-timeout").asString()).isEqualTo("PT5S");
+            assertThat(values.get("bethere.payment.confirmation-waiter-capacity").asInt()).isEqualTo(512);
+            assertThat(values.has("bethere.payment.confirmation-wait")).isFalse();
             assertThat(values.get("bethere.payment.executor.shutdown-timeout").asString()).isEqualTo("PT10S");
             assertThat(values.get("bethere.payment.reconcile.concurrency").asInt()).isEqualTo(4);
             assertThat(values.get("bethere.purchase.outcome-store").asString()).isEqualTo("ticket_order");

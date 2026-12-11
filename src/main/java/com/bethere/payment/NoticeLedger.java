@@ -46,17 +46,16 @@ public class NoticeLedger {
     /**
      * 在同一已提交快照内核对成功尝试、平台实收和订单归属。已存同号通知继续走原文冲突检查。
      * @param n 格式合法的原通知
-     * @return 可安全跳过通知写入和投递时为真
+     * @return 可安全跳过通知写入时返回核实到的付款进度，其余情况为空
      */
-    boolean matchesConfirmed(Notice n) {
+    PaymentLedger.Progress matchesConfirmed(Notice n) {
         Statement s = n.statement();
         if (!"PAID".equals(s.status()) || !"PAID".equals(s.attemptResult()) || !s.timelyPayment()) {
-            return false;
+            return null;
         }
         return db
                 .sql("""
-                        SELECT EXISTS(
-                            SELECT 1 FROM ticket_payment p JOIN ticket_order o ON o.id=p.order_id
+                        SELECT o.status FROM ticket_payment p JOIN ticket_order o ON o.id=p.order_id
                             JOIN ticket_payment_attempt a ON a.payment_id=p.payment_id AND a.attempt_id=p.current_attempt
                             WHERE p.payment_id=? AND o.id=? AND p.current_attempt=? AND a.status='PAID'
                             AND p.confirmed_at IS NOT NULL AND p.possibly_sent
@@ -65,11 +64,13 @@ public class NoticeLedger {
                             AND BINARY p.transaction_id=BINARY ? AND BINARY a.reported_transaction=BINARY p.transaction_id
                             AND a.reported_paid_at=p.paid_at AND a.reported_received_cents=p.received_cents
                             AND NOT EXISTS (SELECT 1 FROM ticket_payment_notice WHERE notice_id=?)
-                        )
                         """)
                 .params(s.paymentId(), s.orderId(), s.attemptId(), s.amountCents(), s.deadline(), s.paidAt(),
                         s.receivedCents(), s.transactionId(), n.noticeId())
-                .query(Boolean.class).single();
+                .query(String.class).optional()
+                .map(status -> new PaymentLedger.Progress(s.orderId(), s.paymentId(), s.attemptId(), "PAID", status,
+                        s.transactionId()))
+                .orElse(null);
     }
 
     /**
@@ -102,6 +103,16 @@ public class NoticeLedger {
     }
 
     /**
+     * 本次通知的处理路径及由同一快照核实的已提交实收。
+     * @param result 确认或收悉路径
+     * @param paid 原尝试付款进度，仅在匹配实收时提供
+     */
+    record Account(Result result, PaymentLedger.Progress paid) {
+        /** 已保存通知或核实义务，尚无可共享的实收。 */
+        static final Account DURABLE = new Account(Result.DURABLE, null);
+    }
+
+    /**
      * 通知原文及当前审计处理进度。
      * @param paymentId 通知记录当前关联的支付号
      * @param payload 第一次见到该通知号时的原文
@@ -118,7 +129,7 @@ public class NoticeLedger {
      * @return 当前事务已提交的确认或收悉路径
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public Result receive(Notice n, boolean verifyOnly) {
+    public Account receive(Notice n, boolean verifyOnly) {
         var s = n.statement();
         String body = json.writeValueAsString(n);
         Long id = ledger.orderFor(s.paymentId());
@@ -145,24 +156,27 @@ public class NoticeLedger {
         if (conflict || verifyOnly || row.conflict()) {
             String originalPayment = "RECEIVED".equals(row.status()) && o != null ? o.paymentId() : row.paymentId();
             markVerification(n.noticeId(), originalPayment);
-            return Result.DURABLE;
+            return Account.DURABLE;
         }
         if ("DONE".equals(row.status()) || "VERIFY".equals(row.status()) || "UNMATCHED".equals(row.status())) {
-            return Result.DURABLE;
+            return Account.DURABLE;
         }
         if (o == null) {
             db.sql("UPDATE ticket_payment_notice SET status='UNMATCHED',next_retry_at=NULL WHERE notice_id=?")
                     .param(n.noticeId()).update();
-            return Result.DURABLE;
+            return Account.DURABLE;
         }
-        if (!ledger.apply(o, s, "NOTICE", n.noticeId())) {
+        var settlement = ledger.apply(o, s, "NOTICE", n.noticeId());
+        if (!settlement.applied()) {
             markVerification(n.noticeId(), o.paymentId());
-            return Result.DURABLE;
+            return Account.DURABLE;
         }
         db.sql("UPDATE ticket_payment_notice SET status='DONE',next_retry_at=NULL WHERE notice_id=?")
                 .param(n.noticeId())
                 .update();
-        return s.timelyPayment() && "PAID".equals(s.status()) ? Result.CONFIRMED : Result.DURABLE;
+        return settlement.paid() != null && "PAID".equals(s.status())
+                ? new Account(Result.CONFIRMED, settlement.paid())
+                : Account.DURABLE;
     }
 
     /**

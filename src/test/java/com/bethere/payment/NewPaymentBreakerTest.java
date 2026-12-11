@@ -6,6 +6,8 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.context.request.async.DeferredResult;
+import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 import com.bethere.admission.CircuitBreaker;
 import com.bethere.admission.DependencyCircuitBreaker;
@@ -24,7 +26,7 @@ class NewPaymentBreakerTest {
         var breaker = new DependencyCircuitBreaker(Duration.ofSeconds(10), Duration.ofSeconds(3), 2, 50, 2);
         var meters = new SimpleMeterRegistry();
         var executor = new PaymentExecutor(new PaymentExecutionSettings(false, 1, 0, Duration.ofMillis(250),
-                Duration.ofMillis(3500), Duration.ofSeconds(10)), meters);
+                Duration.ofSeconds(5), Duration.ofSeconds(10)), meters);
         var confirmation = mock(PaymentConfirmation.class);
         var http = new PaymentHttp(ledger, channel, breaker, meters, confirmation,
                 mock(PaymentSettings.class), executor);
@@ -37,16 +39,20 @@ class NewPaymentBreakerTest {
         var decline = new ChannelProtocol.Statement("p", 1, 18000, BigDecimal.TEN, "OPEN", "a", "DECLINED", null, null,
                 null, null, null, null);
         when(channel.call("p", order.binding(), "attempts", "a")).thenReturn(decline).thenThrow(new IOException("断开"));
+        when(confirmation.direct(eq(ready), eq(order.binding()), eq(decline), any()))
+                .thenReturn(CompletableFuture.completedFuture(ready));
         var request = new PaymentHttp.Attempt("a");
         http.pay(2, 1, request);
         assertThat(breaker.state()).isEqualTo(CircuitBreaker.State.CLOSED);
         http.pay(2, 1, request);
         assertThat(breaker.state()).isEqualTo(CircuitBreaker.State.OPEN);
-        assertThat(((ResponseEntity<?>) http.pay(2, 1, request)).getStatusCode().value()).isEqualTo(503);
+        assertThat(
+                ((ResponseEntity<?>) ((DeferredResult<?>) http.pay(2, 1, request)).getResult()).getStatusCode().value())
+                .isEqualTo(503);
         executor.shutdown();
         verify(channel, times(2)).call("p", order.binding(), "attempts", "a");
         verify(ledger, times(2)).markSending(1, "a");
-        verify(confirmation).direct(ready, decline);
+        verify(confirmation).direct(eq(ready), eq(order.binding()), eq(decline), any());
         assertThat(meters.counter("bethere.payment.calls", "outcome", "local_rejection").count()).isOne();
         assertThat(meters.counter("bethere.payment.calls", "outcome", "unknown").count()).isOne();
     }

@@ -62,8 +62,7 @@ class PaymentLedgerIT {
         db = JdbcClient.create(jdbc);
         settings = new PaymentSettings(null,
                 new PaymentSettings.Http(Duration.ofMillis(300), Duration.ofSeconds(1)),
-                new PaymentSettings.Reconcile(20, 20, 4, Duration.ofSeconds(5), Duration.ofSeconds(5)), true,
-                Duration.ofMillis(250));
+                new PaymentSettings.Reconcile(20, 20, 4, Duration.ofSeconds(5), Duration.ofSeconds(5)), true, 512);
         outbox = new PaymentOutbox(db, event -> {
         }, boxSettings());
         ledger = new PaymentLedger(db, inventory, settings, outbox, Duration.ofSeconds(30), Duration.ofSeconds(10));
@@ -134,16 +133,22 @@ class PaymentLedgerIT {
         assertThat(tx.execute(t -> direct.prepareAndMark(id, ACTOR, "other")).binding()).isNull();
         var paid = receipt(id, start.progress().paymentId(), "a", "PAID");
         tx.executeWithoutResult(t -> {
-            assertThat(direct.direct(id, "a", paid)).isTrue();
+            assertThat(direct.direct(id, "a", paid)).isEqualTo(
+                    new PaymentLedger.Progress(id, paid.paymentId(), "a", "PAID", "PAID_PENDING_ISSUE",
+                            paid.transactionId()));
             t.setRollbackOnly();
         });
         assertThat(direct.snapshot(id).transactionId()).isNull();
+        assertThat(direct.confirmed(paid)).isNull();
         assertThat(direct.snapshot(id).nextVerifyAt()).isNotNull();
-        assertThat((Boolean) tx.execute(t -> direct.direct(id, "different", paid))).isFalse();
-        assertThat((Boolean) tx.execute(t -> direct.direct(id, "a", paid))).isTrue();
-        assertThat((Boolean) tx.execute(t -> direct.direct(id, "a", paid))).isTrue();
+        assertThat(tx.<PaymentLedger.Progress>execute(t -> direct.direct(id, "different", paid))).isNull();
+        assertThat(tx.<PaymentLedger.Progress>execute(t -> direct.direct(id, "a", paid))).isNotNull();
+        assertThat(tx.<PaymentLedger.Progress>execute(t -> direct.direct(id, "a", paid))).isNotNull();
         assertThat(tx.execute(t -> direct.prepareAndMark(id, ACTOR, "a")).binding()).isNull();
         assertThat(direct.snapshot(id).status()).isEqualTo("PAID_PENDING_ISSUE");
+        assertThat(direct.confirmed(paid)).isEqualTo(
+                new PaymentLedger.Progress(id, paid.paymentId(), "a", "PAID", "PAID_PENDING_ISSUE",
+                        paid.transactionId()));
         assertThat(direct.snapshot(id).nextVerifyAt()).isNull();
         assertThat(db.sql(
                 "SELECT confirmation_source FROM ticket_payment WHERE order_id=? AND confirmation_notice_id IS NULL")
@@ -151,7 +156,9 @@ class PaymentLedgerIT {
 
         var n = new ChannelProtocol.Notice(UUID.randomUUID().toString(), paid);
         try {
-            var confirmation = new PaymentConfirmation(direct, notices, settings, new SimpleMeterRegistry(), 2, 4);
+            var confirmation = new PaymentConfirmation(direct, notices, settings, new PaymentExecutionSettings(true, 1,
+                    0, Duration.ofMillis(250), Duration.ofSeconds(5), Duration.ofSeconds(2)), new SimpleMeterRegistry(),
+                    2, 4);
             try {
                 var endpoint = new PaymentNotifications(confirmation, new SimpleMeterRegistry());
                 assertThat(endpoint.receive(n).join().getStatusCode().value()).isEqualTo(204);
@@ -166,10 +173,10 @@ class PaymentLedgerIT {
         }
 
         var other = new ChannelProtocol.Notice(n.noticeId(), receipt(id, paid.paymentId(), "a", "PAID"));
-        assertThat((NoticeLedger.Result) tx.execute(t -> notices.receive(other, false)))
+        assertThat(tx.execute(t -> notices.receive(other, false)).result())
                 .isEqualTo(NoticeLedger.Result.DURABLE);
         // 已存同号原文不能被匹配的后来回调绕过。
-        assertThat(notices.matchesConfirmed(n)).isFalse();
+        assertThat(notices.matchesConfirmed(n)).isNull();
         tx.execute(t -> notices.receive(n, false));
         assertThat(noticeStatus(n.noticeId())).isEqualTo("VERIFY");
         assertThat(direct.snapshot(id).transactionId()).isEqualTo(paid.transactionId());
@@ -199,8 +206,8 @@ class PaymentLedgerIT {
             });
             gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
             tx.execute(t -> direct.cancel(id, ACTOR));
-            assertThat(answer.get(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-            assertThat(callback.get(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertThat(answer.get(10, java.util.concurrent.TimeUnit.SECONDS).attemptStatus()).isEqualTo("PAID");
+            assertThat(callback.get(10, java.util.concurrent.TimeUnit.SECONDS).result())
                     .isEqualTo(NoticeLedger.Result.CONFIRMED);
             assertThat(db.sql("SELECT confirmation_source FROM ticket_payment WHERE order_id=?")
                     .param(id).query(String.class).single()).isIn("DIRECT", "NOTICE");
@@ -226,11 +233,12 @@ class PaymentLedgerIT {
         var wrong = new ChannelProtocol.Notice(UUID.randomUUID().toString(), receipt(id, p, "foreign", "PAID"));
         tx.execute(t -> notices.receive(wrong, false));
         assertThat(noticeStatus(wrong.noticeId())).isEqualTo("VERIFY");
-        assertThat((Boolean) tx.execute(t -> direct.direct(id, "a", paid))).isTrue();
+        assertThat(tx.<PaymentLedger.Progress>execute(t -> direct.direct(id, "a", paid))).isNotNull();
         assertThat(direct.snapshot(id).nextVerifyAt()).isNotNull();
         db.sql("UPDATE ticket_payment SET next_verify_at=-1 WHERE order_id=?").param(id).update();
         when(channel.call(p, null)).thenReturn(paid);
-        var confirmation = new PaymentConfirmation(direct, notices, settings, new SimpleMeterRegistry(), 2, 4);
+        var confirmation = new PaymentConfirmation(direct, notices, settings, new PaymentExecutionSettings(true, 1, 0,
+                Duration.ofMillis(250), Duration.ofSeconds(5), Duration.ofSeconds(2)), new SimpleMeterRegistry(), 2, 4);
         var recovery = new PaymentRecovery(db, direct, confirmation, channel,
                 new PaymentLookupGate(db, new ReconcileBudget(settings.reconcile(), System::nanoTime), settings),
                 tx.getTransactionManager(), settings, 1, Duration.ofSeconds(1));
@@ -283,7 +291,7 @@ class PaymentLedgerIT {
             jdbc.execute("DROP TRIGGER fail_outbox");
         }
         open();
-        assertThat((NoticeLedger.Result) tx.execute(t -> notices.receive(n, false)))
+        assertThat(tx.execute(t -> notices.receive(n, false)).result())
                 .isEqualTo(NoticeLedger.Result.CONFIRMED);
         assertThat(noticeStatus(n.noticeId())).isEqualTo("DONE");
         assertThat(eventCount(id)).isOne();
@@ -407,7 +415,7 @@ class PaymentLedgerIT {
         var start = tx.execute(t -> ledger.prepareAndMark(id, ACTOR, "near-admission"));
         var paid = receipt(id, start.progress().paymentId(), "near-admission", "PAID");
         jdbc.update("UPDATE ticket_session SET sale_end=2,admission_end=UNIX_TIMESTAMP(NOW(6))+8 WHERE id=?", id);
-        assertThat((Boolean) tx.execute(t -> ledger.direct(id, "near-admission", paid))).isTrue();
+        assertThat(tx.<PaymentLedger.Progress>execute(t -> ledger.direct(id, "near-admission", paid))).isNotNull();
         assertThat(db.sql("SELECT next_retry_at<=UNIX_TIMESTAMP(NOW(6)) FROM ticket_order WHERE id=?")
                 .param(id).query(Boolean.class).single()).isTrue();
         jdbc.update("UPDATE ticket_session SET admission_end=3 WHERE id=?", id);
@@ -491,7 +499,7 @@ class PaymentLedgerIT {
         String p = tx.execute(t -> ledger.prepare(id, ACTOR, "lost-refund")).paymentId();
         tx.execute(t -> ledger.markSending(id, "lost-refund"));
         var paid = receipt(id, p, "lost-refund", "PAID");
-        assertThat((Boolean) tx.execute(t -> ledger.apply(ledger.lock(id), paid, "RECONCILE", null))).isTrue();
+        assertThat(tx.execute(t -> ledger.apply(ledger.lock(id), paid, "RECONCILE", null)).paid()).isNotNull();
         tx.executeWithoutResult(t -> refunds.register(id));
         assertThat(balance(id)).isEqualTo(1);
         var refundRequest = new ChannelProtocol.Refund(paid.transactionId(), 18000);

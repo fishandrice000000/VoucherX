@@ -343,29 +343,53 @@ public class PaymentLedger {
     }
 
     /**
+     * 原订单锁内形成的资金裁决，调用方须等待事务提交后再公开其中的付款进度。
+     * @param applied 回执是否匹配已登记的业务事实且已处理
+     * @param paid 原尝试已确认的付款进度，无确认时为空
+     */
+    record Settlement(boolean applied, Progress paid) {
+        /** 回执不匹配或尚未核实。 */
+        static final Settlement UNRESOLVED = new Settlement(false, null);
+        /** 已处理拒付或关闭等非实收结果。 */
+        static final Settlement APPLIED = new Settlement(true, null);
+    }
+
+    /**
+     * 在原单锁保护下形成当前成功尝试的响应。
+     * @param o 原订单和支付关联
+     * @param s 已核对的实收事实及尝试
+     * @param status 该事务提交时可见的订单状态
+     * @return 已确认的资金裁决与原尝试进度
+     */
+    private Settlement paid(Order o, Statement s, String status) {
+        return new Settlement(true, new Progress(o.orderId(), o.paymentId(), s.attemptId(), "PAID", status,
+                s.transactionId()));
+    }
+
+    /**
      * 三条收款路径在原单锁下共用校验与状态推进，首次实收时原子登记支付事件。
      * @param o 已锁定原订单
      * @param s 渠道资金事实
      * @param source DIRECT、NOTICE 或 RECONCILE
      * @param noticeId 确认由回调完成时本事务提交的通知证据
-     * @return 资金事实可核实且与本地记录一致时为真
+     * @return 原子裁决结果，只有匹配已确认实收时包含付款进度
      */
-    boolean apply(Order o, Statement s, String source, String noticeId) {
+    Settlement apply(Order o, Statement s, String source, String noticeId) {
         boolean whole = "RECONCILE".equals(source);
         if (s == null || !Objects.equals(o.paymentId(), s.paymentId()) || !s.matches(o.binding())
                 || !o.possiblySent()) {
-            return false;
+            return Settlement.UNRESOLVED;
         }
         String known = s.attemptId() == null ? null : attemptStatus(o.paymentId(), s.attemptId());
         if (!whole && (known == null || "NOT_SENT".equals(known))) {
-            return false;
+            return Settlement.UNRESOLVED;
         }
         if (s.timelyPayment() && s.paidAt().compareTo(o.lockedAt()) >= 0) {
             if (!"PAID".equals(s.attemptResult())) {
-                return false;
+                return Settlement.UNRESOLVED;
             }
             if (o.transactionId() != null) {
-                return confirmedReceipt(o, s);
+                return confirmedReceipt(o, s) ? paid(o, s, o.status()) : Settlement.UNRESOLVED;
             }
             if ("REPORTED_PAID".equals(known) && !whole) {
                 int matching = db.sql("""
@@ -374,12 +398,12 @@ public class PaymentLedger {
                         """).params(o.paymentId(), s.attemptId(), s.transactionId(), s.paidAt(), s.receivedCents())
                         .query(Integer.class).single();
                 if (matching != 1) {
-                    return false;
+                    return Settlement.UNRESOLVED;
                 }
             }
             if (!"PAID".equals(s.status()) || !Objects.equals(s.attemptId(), o.attemptId()) || !o.unsettled()
                     || !("REPORTED_PAID".equals(known) || "SENT_UNKNOWN".equals(known))) {
-                return false;
+                return Settlement.UNRESOLVED;
             }
             // 先到的冲突通知仍须查原单。只有整单核实会在同一事务中结清 VERIFY，直接回执不能抹去其查单起点。
             db.sql("""
@@ -403,11 +427,11 @@ public class PaymentLedger {
                     WHERE o.id=?
                     """).params(issueDelay, issueLead, o.orderId()).update();
             outbox.register(s, source, noticeId);
-            return true;
+            return paid(o, s, "PAID_PENDING_ISSUE");
         }
         if (s.confirmedClosed(whole) && closeMatches(o, s, known)) {
             if (!o.unsettled()) {
-                return "CLOSED".equals(o.status());
+                return "CLOSED".equals(o.status()) ? Settlement.APPLIED : Settlement.UNRESOLVED;
             }
             if ("DECLINED".equals(s.attemptResult()) && "SENT_UNKNOWN".equals(known)) {
                 db.sql("UPDATE ticket_payment_attempt SET status='DECLINED' WHERE payment_id=? AND attempt_id=?")
@@ -416,7 +440,7 @@ public class PaymentLedger {
             inventory.release(o.orderId(), o.status(), "CLOSED");
             db.sql("UPDATE ticket_payment SET next_verify_at=NULL WHERE payment_id=?").param(o.paymentId()).update();
             closeAttempt(o);
-            return true;
+            return Settlement.APPLIED;
         }
         if ("OPEN".equals(s.status()) && "DECLINED".equals(s.attemptResult())
                 && ("SENT_UNKNOWN".equals(known) || "DECLINED".equals(known))
@@ -428,9 +452,9 @@ public class PaymentLedger {
                 db.sql("UPDATE ticket_payment SET next_verify_at=NULL WHERE payment_id=?").param(o.paymentId())
                         .update();
             }
-            return true;
+            return Settlement.APPLIED;
         }
-        return false;
+        return Settlement.UNRESOLVED;
     }
 
     /** 对照关闭事实中的尝试与平台永久保存的尝试结果。渠道整单可以保留上次拒付的尝试号。
@@ -499,27 +523,43 @@ public class PaymentLedger {
      * @param id 原订单
      * @param attempted 发往渠道的尝试号
      * @param s 渠道 HTTP 回执
-     * @return 此回执指向已确认的原实收时为真
+     * @return 原尝试已确认的付款进度或明确业务结果，无可靠结论时为空
      */
     @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
-    public boolean direct(long id, String attempted, Statement s) {
+    public Progress direct(long id, String attempted, Statement s) {
         Order o = lock(id);
         if (s != null && Objects.equals(o.paymentId(), s.paymentId()) && Objects.equals(attempted, s.attemptId())
                 && s.matches(o.binding())) {
             if ("PAID".equals(s.status()) && "PAID".equals(s.attemptResult()) && s.timelyPayment()
                     && s.paidAt().compareTo(o.lockedAt()) >= 0 && Objects.equals(attempted, o.attemptId())) {
-                if (apply(o, s, "DIRECT", null)) {
-                    return true;
+                var result = apply(o, s, "DIRECT", null);
+                if (result.paid() != null) {
+                    return result.paid();
                 }
-            } else if (!"PAID".equals(s.status()) && !"REFUNDED".equals(s.status()) && apply(o, s, "DIRECT", null)) {
-                return false;
+            } else if (!"PAID".equals(s.status()) && !"REFUNDED".equals(s.status())
+                    && apply(o, s, "DIRECT", null).applied()) {
+                return progress(id, attempted);
             }
         }
         if (o.possiblySent()) {
             db.sql("UPDATE ticket_payment SET next_verify_at=COALESCE(next_verify_at,UNIX_TIMESTAMP(NOW(6))+?) WHERE payment_id=?")
                     .params(verifyDelay, o.paymentId()).update();
         }
-        return false;
+        return null;
     }
 
+    /**
+     * 在独立一致性快照中核实提交结果不明确的本次实收，只读已登记的成功尝试。
+     * @param s 待核实的完整实收事实
+     * @return 与该事实精确匹配且已提交的付款进度，其余结果为空
+     */
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public Progress confirmed(Statement s) {
+        Order o = snapshot(s.orderId());
+        if (!o.possiblySent() || s.paidAt().compareTo(o.lockedAt()) < 0
+                || !Objects.equals(o.attemptId(), s.attemptId()) || !confirmedReceipt(o, s)) {
+            return null;
+        }
+        return paid(o, s, o.status()).paid();
+    }
 }

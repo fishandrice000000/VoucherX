@@ -161,7 +161,7 @@ public class PlatformRuntimeSettings {
         out.put(key + "response-timeout", executor.responseTimeout());
         out.put(key + "shutdown-timeout", executor.shutdownTimeout());
         out.put("bethere.payment.merge-prepare", payment.mergePrepare());
-        out.put("bethere.payment.confirmation-wait", payment.confirmationWait());
+        out.put("bethere.payment.confirmation-waiter-capacity", payment.confirmationWaiterCapacity());
         out.put("bethere.payment.callback.threads",
                 bind.bind("bethere.payment.callback.threads", Integer.class).orElse(32));
         out.put("bethere.payment.callback.queue-capacity",

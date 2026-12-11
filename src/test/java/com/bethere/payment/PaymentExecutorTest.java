@@ -113,7 +113,8 @@ class PaymentExecutorTest {
         release.complete(null);
         assertThat(status(running)).isEqualTo(200);
         assertThat(status(executor.execute(send -> completedFuture(ResponseEntity.ok().build())))).isEqualTo(200);
-        verifyNoInteractions(ledger, channel, breaker);
+        verifyNoInteractions(ledger, channel);
+        verify(breaker, never()).tryAcquire();
         for (String reason : new String[] { "full", "queue_timeout" }) {
             assertThat(meters.get("bethere.payment.executor.rejected").tag("reason", reason).counter().count()).isOne();
         }

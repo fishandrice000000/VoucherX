@@ -188,7 +188,7 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three
         if random_mq:
             seed, start, condition = 131702, 20, "random"
         if n != 10:
-            key = ["redis-reserve", "mq-send", "new-payment"][n - 7]
+            key = ["redis", "rocketmq", "payment-channel"][n - 7]
             app["bethere.breaker." + key + ".enabled"] = str(arm == "enabled").lower()
         else:
             app["bethere.eval.fallback-bypass"] = str(arm == "bypass").lower()
@@ -207,7 +207,7 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three
         app["bethere.payment.direct-confirm"] = "false"
         app["bethere.payment.callback.fast-ack"] = "false"
     if kind == "directed" and n == 9:
-        app["bethere.breaker.new-payment.enabled"] = "true"
+        app["bethere.breaker.payment-channel.enabled"] = "true"
     if kind == "prerun":
         fault_kind = "none"
     random = n in (2, 3) or random_mq

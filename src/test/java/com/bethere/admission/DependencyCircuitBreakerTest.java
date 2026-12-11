@@ -55,4 +55,26 @@ final class DependencyCircuitBreakerTest {
         assertThat(breaker.state()).isEqualTo(CircuitBreaker.State.OPEN);
         assertThat(breaker.tryAcquire()).isEmpty();
     }
+
+    /** 实际死信读可发现待恢复原号，并把共享位置归还给真实发送试探。 */
+    @Test
+    void auxiliaryReadDoesNotCloseCircuitAfterSendFailure() {
+        var clock = new AtomicLong();
+        var breaker = new DependencyCircuitBreaker(Duration.ofSeconds(10), Duration.ofSeconds(1), 1, 100, 1,
+                clock::get);
+        var queued = breaker.tryAcquire().orElseThrow();
+        breaker.tryAcquire().orElseThrow().complete(false);
+        assertThat(queued.revoked()).isTrue();
+        assertThat(breaker.rejecting()).isTrue();
+        assertThat(breaker.tryAcquire(false)).isEmpty();
+
+        clock.addAndGet(Duration.ofSeconds(1).toNanos());
+        assertThat(breaker.rejecting()).isFalse();
+        var read = breaker.tryAcquire(false).orElseThrow();
+        assertThat(breaker.tryAcquire()).isEmpty();
+        read.complete(true);
+        assertThat(breaker.state()).isEqualTo(CircuitBreaker.State.HALF_OPEN);
+        breaker.tryAcquire().orElseThrow().complete(true);
+        assertThat(breaker.state()).isEqualTo(CircuitBreaker.State.CLOSED);
+    }
 }

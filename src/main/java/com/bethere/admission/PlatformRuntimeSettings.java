@@ -129,9 +129,8 @@ public class PlatformRuntimeSettings {
                 out.put(property, bind.bind(property, Integer.class).get());
             }
         }
-        breaker(out, "redis-reserve", new BreakerConfiguration.Settings(redis.breakerEnabled(), redis.breakerWindow(),
-                redis.breakerCooldown(), redis.breakerMinimum(), redis.breakerFailurePercent(), redis.breakerProbes()));
-        for (String name : new String[] { "mq-send", "new-payment" }) {
+        out.put("bethere.breaker.scope", "dependency-v1");
+        for (String name : new String[] { "redis", "rocketmq", "payment-channel" }) {
             breaker(out, name, bind.bindOrCreate("bethere.breaker." + name, BreakerConfiguration.Settings.class));
         }
 

@@ -2,6 +2,11 @@ package com.bethere.payment;
 
 import static com.bethere.payment.ChannelProtocol.*;
 import java.io.IOException;
+import java.net.http.HttpTimeoutException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.net.URI;
@@ -26,14 +31,18 @@ class ChannelClient {
     private final HttpClient client;
     /** 与平台回调相同的协议编解码。 */
     private final ObjectMapper json;
+    /** 分操作记录完整传输的实际结果和本地延期。 */
+    private final MeterRegistry meters;
 
     /** 设置建连预算。
      * @param settings 平台支付配置
      * @param json JSON 编解码器
+     * @param meters 渠道调用指标
      */
-    ChannelClient(PaymentSettings settings, ObjectMapper json) {
+    ChannelClient(PaymentSettings settings, ObjectMapper json, MeterRegistry meters) {
         this.settings = settings;
         this.json = json;
+        this.meters = meters;
         client = HttpClient.newBuilder().connectTimeout(settings.http().connectTimeout()).build();
     }
 
@@ -78,24 +87,66 @@ class ChannelClient {
         if (experiment != null) {
             experiment.event("channel_call_start", "paymentId", p, "operation", operation);
         }
+        // JDK 21 的请求超时可能在读到响应头后取消。单独等待完整响应，并在到期时撤销传输。
+        long deadline = System.nanoTime() + settings.http().callTimeout().toNanos();
+        var response = client.sendAsync(req.build(), HttpResponse.BodyHandlers.ofString());
         try {
-            var res = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
+            var res = response.get(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             if (res.statusCode() == 404 && body == null) {
+                record(operation, "responded");
                 return null;
             }
             if (res.statusCode() != 200) {
                 throw new IOException("渠道响应状态 " + res.statusCode());
             }
-            return json.readValue(res.body(), Statement.class);
+            var result = json.readValue(res.body(), Statement.class);
+            if (result == null || !p.equals(result.paymentId()) || result.status() == null
+                    || (body instanceof Binding binding && !result.matches(binding))) {
+                throw new IOException("渠道回执缺少原支付单或订单绑定不符");
+            }
+            record(operation, "responded");
+            return result;
+        } catch (TimeoutException timeout) {
+            response.cancel(true);
+            record(operation, "timeout");
+            throw new HttpTimeoutException("渠道未在总预算内完成响应");
         } catch (InterruptedException ex) {
+            response.cancel(true);
             Thread.currentThread().interrupt();
+            record(operation, "interrupted");
             throw new IOException("渠道通信被中断", ex);
-        } catch (tools.jackson.core.JacksonException ex) {
-            throw new IOException("渠道响应无法解析", ex);
+        } catch (ExecutionException ex) {
+            if (ex.getCause() instanceof HttpTimeoutException timeout) {
+                record(operation, "timeout");
+                throw timeout;
+            }
+            record(operation, "failed");
+            throw new IOException("渠道通信失败", ex.getCause());
+        } catch (IOException | tools.jackson.core.JacksonException ex) {
+            record(operation, "failed");
+            throw new IOException("渠道未提供可信回执", ex);
         } finally {
             if (experiment != null) {
                 experiment.event("channel_call_end", "paymentId", p, "operation", operation);
             }
         }
+    }
+
+    /**
+     * 记录预检或实际出站边界的本机延期，未访问渠道。
+     * @param operation 固定渠道操作分类
+     */
+    void deferred(String operation) {
+        record(operation, "breaker_rejected");
+    }
+
+    /**
+     * 记录同一次逻辑渠道调用的实际结果。
+     * @param operation 固定渠道操作分类
+     * @param outcome 本地拒绝、应答、超时或通信失败
+     */
+    private void record(String operation, String outcome) {
+        meters.counter("bethere.dependency.operations", "dependency", "payment-channel", "operation", operation,
+                "outcome", outcome).increment();
     }
 }

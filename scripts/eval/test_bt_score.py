@@ -639,10 +639,11 @@ class ScoreTest(unittest.TestCase):
             dict(payment, **actual),
             dict(payment, status=0, body={"error": "TimeoutError"}),
             dict(payment, status=503, body={"code": "PAYMENT_BUSY", "reason": "PREPARATION_CONNECTION"}),
+            dict(payment, status=503, body={"code": "PAYMENT_BUSY", "reason": "CHANNEL_CIRCUIT_OPEN"}),
         ])
         payment_http(score, {"clientHttpTimeoutsMs": defaults})
         self.assertEqual([], problems)
-        self.assertEqual({"platformUnknown": 1, "clientTimeout": 1, "preparationConnection": 1},
+        self.assertEqual({"platformUnknown": 1, "clientTimeout": 1, "preparationConnection": 1, "channelCircuitOpen": 1},
                          extra["paymentHttp"]["outcomes"])
 
     def test_successful_original_and_exact_quantile(self):

@@ -53,7 +53,8 @@ final class RedisRateLimitIT {
         String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
         Clock clock = Clock.systemUTC();
         var store = new LuaReservationStore(properties(endpoint, 10, 8), clock,
-                new PurchasePipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock));
+                new PurchasePipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock),
+                breaker());
         var client = RedisClient.create(endpoint);
         try (var connection = client.connect()) {
             UUID target = UUID.randomUUID();
@@ -96,10 +97,10 @@ final class RedisRateLimitIT {
     @Test
     void appliesNewRateOnceWithoutRefillingOnOldOrRepeatedRounds() throws Exception {
         String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
-        var config = new RedisPurchaseProperties(endpoint, Duration.ofSeconds(1), 10, 100, Duration.ofSeconds(15),
-                Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2, 8, 32, true);
+        var config = new RedisPurchaseProperties(endpoint, Duration.ofSeconds(1), 10, 100, Duration.ofSeconds(15), 8,
+                32);
         var store = new LuaReservationStore(config, Clock.systemUTC(), new PurchasePipelineMetrics(
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Clock.systemUTC()));
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), Clock.systemUTC()), breaker());
         var client = RedisClient.create(endpoint);
         try (var connection = client.connect()) {
             assertThat(store.current()).isEmpty();
@@ -148,7 +149,8 @@ final class RedisRateLimitIT {
         String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
         Clock clock = Clock.systemUTC();
         var store = new LuaReservationStore(properties(endpoint, 10, 8), clock,
-                new PurchasePipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock));
+                new PurchasePipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock),
+                breaker());
         var client = RedisClient.create(endpoint);
         try (var connection = client.connect()) {
             var commands = connection.sync();
@@ -209,7 +211,8 @@ final class RedisRateLimitIT {
         String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
         Clock clock = Clock.systemUTC();
         var store = new LuaReservationStore(properties(endpoint, 10, 1), clock,
-                new PurchasePipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock));
+                new PurchasePipelineMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), clock),
+                breaker());
         var client = RedisClient.create(endpoint);
         try (var connection = client.connect()) {
             Instant now = clock.instant();
@@ -249,6 +252,43 @@ final class RedisRateLimitIT {
     }
 
     /**
+     * 真实预占 Lua 和只读 Lua 使用同一个许可。开路不增加占用，恢复后仍检查原实例。
+     * @throws Exception Redis 容器或脚本执行失败
+     */
+    @Test
+    void sharedBreakerBlocksReadsAndReservationsUntilRedisRecovers() throws Exception {
+        String endpoint = "redis://" + REDIS.getHost() + ":" + REDIS.getMappedPort(6379);
+        Clock clock = Clock.systemUTC();
+        var meters = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        var breaker = new com.bethere.admission.DependencyCircuitBreaker(Duration.ofSeconds(10),
+                Duration.ofSeconds(1), 1, 50, 1);
+        var store = new LuaReservationStore(properties(endpoint, 10, 8), clock,
+                new PurchasePipelineMetrics(meters, clock), breaker);
+        try {
+            String server = store.serverId();
+            var version = new SessionVersion(81, 1);
+            var command = new SubmitPurchaseCommand(82, 81, java.util.UUID.randomUUID(), clock.instant(), false);
+            breaker.tryAcquire().orElseThrow().complete(false);
+            assertThatThrownBy(store::serverId).isInstanceOf(com.bethere.common.ResultUnavailableException.class);
+            assertThat(store.reserveOrReuse(command, version, server, true))
+                    .isEqualTo(PurchaseReservationResult.Problem.BREAKER_OPEN);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4)).until(() -> !breaker.rejecting());
+            assertThat(store.serverId()).isEqualTo(server);
+            assertThat(breaker.state()).isEqualTo(com.bethere.admission.CircuitBreaker.State.CLOSED);
+            assertThat(meters.find("bethere.dependency.operations").tag("outcome", "breaker_rejected")
+                    .counters()).hasSize(2);
+        } finally {
+            store.shutdown();
+        }
+    }
+
+    /** @return 与部署默认值一致的独立 Redis 熔断器 */
+    private static com.bethere.admission.CircuitBreaker breaker() {
+        return new com.bethere.admission.DependencyCircuitBreaker(Duration.ofSeconds(10), Duration.ofSeconds(3),
+                8, 50, 2);
+    }
+
+    /**
      * 创建使用真实 Redis 地址和指定巡检、清理预算的属性。
      * @param endpoint Redis URI 或校验用空值
      * @param perVersion 单版预算
@@ -257,6 +297,6 @@ final class RedisRateLimitIT {
      */
     private static RedisPurchaseProperties properties(String endpoint, int perVersion, int cleanupCount) {
         return new RedisPurchaseProperties(endpoint, Duration.ofSeconds(1), 100, 100, Duration.ofSeconds(15),
-                Duration.ofSeconds(10), Duration.ofSeconds(3), 8, 50, 2, perVersion, cleanupCount, true);
+                perVersion, cleanupCount);
     }
 }

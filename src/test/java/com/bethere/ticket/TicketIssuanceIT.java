@@ -52,7 +52,8 @@ final class TicketIssuanceIT {
         jdbc = new JdbcTemplate(source);
         var manager = new JdbcTransactionManager(source);
         var refunds = new RefundSettlement(new OrderInventoryReturn(jdbc), null, JdbcClient.create(jdbc), null, null,
-                manager, 32, Duration.ofSeconds(10), Duration.ofSeconds(1));
+                manager, com.bethere.admission.BreakerConfiguration.Bypass.INSTANCE,
+                32, Duration.ofSeconds(10), Duration.ofSeconds(1));
         issuance = new TicketIssuance(jdbc, manager, refunds, new SimpleMeterRegistry(),
                 tools.jackson.databind.json.JsonMapper.builder().build());
         jdbc.update("INSERT INTO organizer(id,name) VALUES (2,'入场主办方')");

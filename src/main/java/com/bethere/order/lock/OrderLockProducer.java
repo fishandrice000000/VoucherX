@@ -1,7 +1,7 @@
 package com.bethere.order.lock;
 
 /**
- * 向 RocketMQ 投递已受理申请号。首次投递与到期补发共享本进程的 lockMessageSendBreaker，实际发送前每笔只取得一份许可。
+ * 向 RocketMQ 投递已受理申请号。首次投递与到期补发共享本进程的 RocketMQ 熔断器，实际发送前每笔只取得一份许可。
  */
 public interface OrderLockProducer {
 
@@ -55,6 +55,9 @@ public interface OrderLockProducer {
          * 连接等原因导致消息确定未发出。
          */
         NOT_SENT,
+
+        /** 开路或试探名额不足。本次在访问 Broker 前延期。 */
+        BREAKER_REJECTED,
 
         /**
          * 已发出但未收到可靠确认，原号可能已到达消费者。

@@ -82,7 +82,7 @@ class PlatformRuntimeSettingsTest {
                 .withProperty("bethere.purchase.delivery.consumer-concurrency", "3")
                 .withProperty("bethere.purchase.dead-letter.batch-size", "17")
                 .withProperty("bethere.lookup.pending-cache.max-jitter", "1777ms")
-                .withProperty("bethere.breaker.new-payment.cooldown", "7s")
+                .withProperty("bethere.breaker.payment-channel.cooldown", "7s")
                 .withProperty("bethere.redis.uri", "redis://private-key@private-address:6379")
                 .withProperty("bethere.payment.channel-base-url", "https://private-address")
                 .withProperty("spring.datasource.password", "private-db-password")
@@ -135,7 +135,7 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.lookup.pending-cache.base-ttl").asString()).isEqualTo("PT5S");
             assertThat(values.get("bethere.background.concurrency").asInt()).isEqualTo(3);
             assertThat(values.get("bethere.purchase.dead-letter.batch-size").asInt()).isEqualTo(17);
-            assertThat(values.get("bethere.breaker.new-payment.cooldown").asString()).isEqualTo("PT7S");
+            assertThat(values.get("bethere.breaker.payment-channel.cooldown").asString()).isEqualTo("PT7S");
             assertThat(values.get("bethere.recovery.issue-ticket.first-check-delay").asString()).isEqualTo("PT30S");
             assertThat(values.get("bethere.payment.merge-prepare").asBoolean()).isTrue();
             assertThat(values.get("bethere.payment.confirmation-contract").asString()).isEqualTo("outbox-v1");

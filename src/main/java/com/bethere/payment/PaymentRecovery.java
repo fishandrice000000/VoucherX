@@ -1,5 +1,7 @@
 package com.bethere.payment;
 
+import com.bethere.admission.CircuitBreaker;
+import org.springframework.beans.factory.annotation.Qualifier;
 import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.time.Duration;
@@ -27,6 +29,8 @@ public class PaymentRecovery {
     private final PaymentConfirmation confirmation;
     /** 平台到渠道的 HTTP。 */
     private final ChannelClient channel;
+    /** 所有主动渠道调用共用的状态，开路时原查关义务保持到期。 */
+    private final CircuitBreaker breaker;
     /** 查与关共享调用许可。 */
     private final PaymentLookupGate lookup;
     /** 仅覆盖本地业务读写的短事务。 */
@@ -41,6 +45,7 @@ public class PaymentRecovery {
      * @param ledger 原订单裁决
      * @param confirmation 已有收款事实的合并裁决
      * @param channel HTTP 渠道客户端
+     * @param breaker 所有主动渠道调用的熔断器
      * @param lookup 主动查关单持久租约和实例预算
      * @param manager 普通池事务管理器
      * @param settings 支付参数
@@ -49,12 +54,14 @@ public class PaymentRecovery {
      */
     public PaymentRecovery(JdbcClient db, PaymentLedger ledger, PaymentConfirmation confirmation, ChannelClient channel,
             PaymentLookupGate lookup, PlatformTransactionManager manager, PaymentSettings settings,
+            @Qualifier("paymentChannelBreaker") CircuitBreaker breaker,
             @Value("${bethere.order.close.batch-size}") int closeBatch,
             @Value("${bethere.order.close.scan-delay}") Duration closeScan) {
         this.db = db;
         this.ledger = ledger;
         this.confirmation = confirmation;
         this.channel = channel;
+        this.breaker = breaker;
         this.lookup = lookup;
         this.tx = new TransactionTemplate(manager);
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -88,7 +95,9 @@ public class PaymentRecovery {
     /** 批量选择原 P，条件延期避免多实例同时发出同一项核实。 */
     @Scheduled(fixedDelayString = "${bethere.order.close.scan-delay}")
     public void reconcile() {
-        ConsumerDataSource.paymentRecovery(this::claimVerifications);
+        if (channel.configured()) {
+            ConsumerDataSource.paymentRecovery(this::claimVerifications);
+        }
     }
 
     /** 在付款池领取需主动核实的原单并提交给虚拟线程。 */
@@ -106,13 +115,7 @@ public class PaymentRecovery {
             try {
                 var original = ledger.snapshot(id);
                 if (original.nextVerifyAt() != null) {
-                    executor.execute(() -> ConsumerDataSource.paymentRecovery(() -> {
-                        try {
-                            verify(original);
-                        } finally {
-                            lookup.release(lease, true);
-                        }
-                    }));
+                    executor.execute(() -> ConsumerDataSource.paymentRecovery(() -> verify(original, lease)));
                     continue;
                 }
             } catch (RuntimeException failure) {
@@ -123,22 +126,38 @@ public class PaymentRecovery {
         }
     }
 
-    /** 已延期的原单在事务外调用渠道，再以最新订单锁核实其结果。
+    /**
+     * 已领取的原单使用共享渠道许可在事务外查关，再以最新订单锁核实结果。
      * @param original 领取工作时已提交的原单
+     * @param lease 本轮持久租约及本机额度
      */
-    private void verify(PaymentLedger.Order original) {
+    private void verify(PaymentLedger.Order original, PaymentLookupGate.Lease lease) {
         long deadline = confirmation.deadline();
-        try {
-            boolean close = "CLOSE_VERIFYING".equals(original.status());
-            var receipt = close ? channel.call(original.paymentId(), original.binding(), "close")
-                    : channel.call(original.paymentId(), null);
-            if (receipt == null) {
+        boolean close = "CLOSE_VERIFYING".equals(original.status());
+        String operation = close ? "close" : "lookup";
+        boolean sent = false;
+        try (var permit = breaker.tryAcquire().orElse(null)) {
+            if (permit == null || permit.revoked()) {
+                channel.deferred(operation);
                 return;
             }
-            confirmation.reconcile(original, receipt, deadline, executor, () -> settle(original.orderId(), receipt),
-                    () -> resolveConfirmed(original.orderId(), receipt));
-        } catch (IOException ex) {
-            LOG.info("channel operation=verify payment={} result=unknown", original.paymentId());
+            ChannelProtocol.Statement receipt;
+            try {
+                sent = true;
+                receipt = close ? channel.call(original.paymentId(), original.binding(), "close")
+                        : channel.call(original.paymentId(), null);
+            } catch (IOException ex) {
+                permit.complete(false);
+                LOG.info("channel operation={} payment={} result=unknown", operation, original.paymentId());
+                return;
+            }
+            permit.complete(true);
+            if (receipt != null) {
+                confirmation.reconcile(original, receipt, deadline, executor, () -> settle(original.orderId(), receipt),
+                        () -> resolveConfirmed(original.orderId(), receipt));
+            }
+        } finally {
+            lookup.release(lease, sent);
         }
     }
 

@@ -12,8 +12,8 @@ final class BreakerConfigurationTest {
     void countsOnlyTheSelectedDependency() {
         var config = new BreakerConfiguration();
         var env = new MockEnvironment();
-        CircuitBreaker mq = config.mqSendBreaker(env);
-        CircuitBreaker payment = config.newPaymentBreaker(env);
+        CircuitBreaker mq = config.rocketMqBreaker(env);
+        CircuitBreaker payment = config.paymentChannelBreaker(env);
         for (int i = 0; i < 8; i++) {
             try (var permit = mq.tryAcquire().orElseThrow()) {
                 permit.complete(i < 4);
@@ -26,11 +26,11 @@ final class BreakerConfigurationTest {
     /** 单独旁路一个依赖，其他依赖仍校验自己的失败比例。 */
     @Test
     void bindsTheNamedOverrideAndRejectsInvalidPercentage() {
-        var env = new MockEnvironment().withProperty("bethere.breaker.mq-send.enabled", "false")
-                .withProperty("bethere.breaker.new-payment.failure-percent", "101");
+        var env = new MockEnvironment().withProperty("bethere.breaker.rocketmq.enabled", "false")
+                .withProperty("bethere.breaker.payment-channel.failure-percent", "101");
         var config = new BreakerConfiguration();
-        assertThat(config.mqSendBreaker(env)).isSameAs(BreakerConfiguration.Bypass.INSTANCE);
-        assertThatThrownBy(() -> config.newPaymentBreaker(env)).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("bethere.breaker.new-payment.");
+        assertThat(config.rocketMqBreaker(env)).isSameAs(BreakerConfiguration.Bypass.INSTANCE);
+        assertThatThrownBy(() -> config.paymentChannelBreaker(env)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("bethere.breaker.payment-channel.");
     }
 }

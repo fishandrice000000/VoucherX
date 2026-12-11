@@ -88,12 +88,15 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 默认在独立虚拟线程中执行付款。原 HTTP 请求的总预算为 5 秒，从提交起包含排队、渠道调用及等待平台确认。`bethere.payment.executor.` 下的 `enabled=true`、`concurrency=128`、`queue-capacity=64`、`queue-timeout=250ms`、`response-timeout=5s`、`shutdown-timeout=10s` 均可配置。关闭执行器时在请求线程开始处理，仍可异步等待已在执行的确认。实际预算见启动回执。
 
 - 队满、排队超时、停机拒绝或付款准备借连接失败时，返回 503 `PAYMENT_BUSY`。准备借连接失败另带 `reason=PREPARATION_CONNECTION`。本次调用没有发起渠道扣款，允许退避后按原尝试号重试。
+- 渠道熔断时，新的付款尝试直接给出 503 `PAYMENT_BUSY` 和 `reason=CHANNEL_CIRCUIT_OPEN`。平台在独立额度内只读核实订单归属及原尝试，最多同时核实 8 笔。已付同号可查回原结果，可能已发的尝试仍待确认。此路径无付款执行排队、支付意图写入或出站扣款。
 - 可能已发送且平台未核实结论，或原 HTTP 等待到期时，返回 504 `PAYMENT_RESULT_UNKNOWN`。保留原单、原尝试及已锁票额。客户端断开或先超时时可能收不到响应，可用购票原号查询平台已经提交的进度。按原尝试重放，明确拒付且原单仍可付款时才可使用新尝试号。
 - 平台已提交匹配的实收后，返回 200，原尝试的 `attemptStatus=PAID`，附订单、支付号、尝试号及交易号。出票由已提交的事件后台驱动，按购票原号查票。
 
 付款意图和可能发送标记默认合并提交，可用 `bethere.payment.merge-prepare=false` 改为两次事务。事务提交后要取得当前请求的发送权才调用渠道。同步回执、回调和主动查关单可共享逐字段匹配的实收结果。付款跟随期间释放执行名额和数据库资源。全实例 `bethere.payment.confirmation-waiter-capacity` 默认 512。预算耗尽时撤销本次订阅，继续保留在途裁决。明确未执行或已回滚时可选一位跟随者接管一次平台确认。移除旧部署的 `bethere.payment.confirmation-wait`。跨实例通过原订单行锁和数据库唯一约束裁决。首次确认记录 DIRECT、NOTICE 或 RECONCILE，同事务登记唯一 `PAYMENT_CONFIRMED` 事件及待出票义务。
 
 发件箱提交后立即异步首投，使用独立 8 线程和 256 项队列。单 Broker 必须实际启用同步刷盘，发送需取得 `SEND_OK` 才记录发布时间。默认由一个线程合批更新，最多 32 条或等待 100 ms。首投、写回失败或重启后按稳定事件 ID 恢复。出票消费和待履约巡检复用原单裁决。巡检直接出票或在到达入场截止时原子返桶并登记全额退款。运行参数由 `bethere.payment.outbox.*` 和 `bethere.recovery.issue-ticket.*` 配置，实际值写入启动回执。
+
+每个实例按 Redis、RocketMQ 和付款渠道分别共享熔断状态，配置前缀为 `bethere.breaker.redis.`、`bethere.breaker.rocketmq.`、`bethere.breaker.payment-channel.`。Redis 开路后，已有购票原号可按有界预算回查主库。MQ 开路期间，已有消息仍按本地事务裁决，待补送的死信和支付事件保留原身份。付款渠道默认 300 ms 建连、1 s 完整 HTTP 响应。渠道开路时暂停扣款、主动查关单和退款，仍接收回调，现有订单和资金义务按原号恢复。
 
 独立的 [mock-channel](mock-channel/README.md) 在进程内保存支付、关单、退款和回调事实，重启后账本清空。默认回调平台的 `/api/payment-notifications`。平台完成资金确认、核实一致的已提交实收或持久登记异常证据后返回 204。同号通知冲突保留原文并触发主动查单。变更平台端口时一并修改 `BETHERE_MOCK_CALLBACKURL`。票务部署的 `.env` 可通过 `BETHERE_MOCK_ENV_FILE` 加载独立的 Mock 模拟耗时、故障、回调预算和评测凭据。
 

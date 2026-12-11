@@ -154,6 +154,10 @@ public class PaymentOutboxPublisher {
             String outcome = result.name().toLowerCase(Locale.ROOT);
             meters.counter("bethere.payment.outbox.send", "outcome", outcome, "path", first ? "first" : "retry")
                     .increment();
+            if (result == SendResult.BREAKER_REJECTED) {
+                // 本机尚未发送。保留原事件，按扫描间隔继续尝试。
+                return;
+            }
             if (result != SendResult.CONFIRMED) {
                 ConsumerDataSource.paymentRecovery(() -> outbox.failed(id, outcome));
             } else if (first && experiment != null && ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT,

@@ -62,7 +62,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
      * @param evaluationGeneration 评测启动器传入的进程代次，默认空字符串
      */
     RocketMqLockProducer(LockDeliveryProperties properties, PurchasePipelineMetrics metrics,
-            @Qualifier("mqSendBreaker") CircuitBreaker breaker, ObjectMapper json,
+            @Qualifier("rocketMqBreaker") CircuitBreaker breaker, ObjectMapper json,
             @Value("${bethere.eval.delivery-generation:}") String evaluationGeneration) {
         this.evaluationGeneration = evaluationGeneration;
         this.properties = properties;
@@ -105,7 +105,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
     }
 
     /**
-     * 完整申请不进入本地首投队列，沿用三类消息共用的发送熔断预算。
+     * 完整申请不进入本地首投队列，沿用两类消息共用的发送熔断预算。
      * @param message 预占原号
      * @param application 携带签名的完整申请
      * @return 只有 SEND_OK 可确认同步受理
@@ -145,7 +145,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         var allowed = acquire("LOCK_ORDER", message.purchaseRequestId().toString(), round == 0, application, round,
                 null);
         if (allowed.isEmpty()) {
-            return SendResult.NOT_SENT;
+            return SendResult.BREAKER_REJECTED;
         }
         try (var permit = allowed.orElseThrow()) {
             return permit.send();
@@ -165,7 +165,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         }
         var allowed = acquire(PaymentConfirmed.TAG, event.eventId(), first, null, 0, json.writeValueAsBytes(event));
         if (allowed.isEmpty()) {
-            return SendResult.NOT_SENT;
+            return SendResult.BREAKER_REJECTED;
         }
         try (var permit = allowed.get()) {
             return permit.send();
@@ -197,6 +197,7 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
         }
         if (permit.isEmpty()) {
             metrics.recordBreakerRejection(Operation.MQ_SEND);
+            metrics.recordDependencyOperation("rocketmq", kind, "breaker_rejected");
             metrics.recordMessage(kind, firstAttempt ? "first" : "retry", "rejected");
             LOGGER.atDebug().addKeyValue("event", "lock_send_rejected")
                     .addKeyValue("business_id", id).addKeyValue("kind", kind).addKeyValue("first", firstAttempt)
@@ -339,15 +340,23 @@ final class RocketMqLockProducer implements OrderLockProducer, BusinessMessages 
                 throw new IllegalStateException("锁票许可已结束");
             }
             finished = true;
+            if (permit.revoked()) {
+                permit.close();
+                metrics.recordBreakerRejection(Operation.MQ_SEND);
+                metrics.recordDependencyOperation("rocketmq", kind, "breaker_rejected");
+                return SendResult.BREAKER_REJECTED;
+            }
             long started = System.nanoTime();
             SendResult result = sendOnce(kind, id, firstAttempt, application, round, body);
             CallOutcome outcome = switch (result) {
                 case CONFIRMED -> CallOutcome.RESPONDED;
                 case NOT_SENT -> CallOutcome.CONNECTION_FAILED;
                 case CONFIRMATION_UNKNOWN -> CallOutcome.CONFIRMATION_UNKNOWN;
+                case BREAKER_REJECTED -> throw new IllegalStateException("发送已开始，不可再本地拒绝");
             };
             permit.complete(result == SendResult.CONFIRMED);
             metrics.recordMessage(kind, firstAttempt ? "first" : "retry", result.name());
+            metrics.recordDependencyOperation("rocketmq", kind, result.name());
             metrics.recordCall(Operation.MQ_SEND, permit.phaseAtAcquisition(), outcome,
                     Duration.ofNanos(System.nanoTime() - started));
             metrics.recordBreakerState(Operation.MQ_SEND, breaker.state());

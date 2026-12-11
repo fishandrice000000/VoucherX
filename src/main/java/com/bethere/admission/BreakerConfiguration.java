@@ -9,7 +9,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
-/** 分别加载 Redis 新预占、MQ 发送和新付款的滚动窗口；每个实例只采样自己的调用。 */
+/** 分别为 Redis、RocketMQ 和支付渠道装配每实例共用的熔断状态。 */
 @Configuration(proxyBeanMethods = false)
 public class BreakerConfiguration {
     /** 供 Spring 创建独立熔断器。 */
@@ -17,23 +17,33 @@ public class BreakerConfiguration {
     }
 
     /**
-     * 根据部署参数建立新付款独有的熔断器。
+     * 根据部署参数建立付款渠道全部主动操作共用的熔断器。
      * @param environment 平台启动配置
-     * @return 仅在新付款实际发出前取得许可的熔断器
+     * @return 付款、查关单和退款共用的熔断器
      */
     @Bean
-    CircuitBreaker newPaymentBreaker(Environment environment) {
-        return load(environment, "new-payment");
+    CircuitBreaker paymentChannelBreaker(Environment environment) {
+        return load(environment, "payment-channel");
     }
 
     /**
-     * 建立三类业务消息共用的发送熔断器。
+     * 建立两类消息投递和主动读取死信共用的熔断器。
      * @param environment 平台启动配置
-     * @return MQ 发送端熔断器
+     * @return 应用主动访问 MQ 的熔断器
      */
     @Bean
-    CircuitBreaker mqSendBreaker(Environment environment) {
-        return load(environment, "mq-send");
+    CircuitBreaker rocketMqBreaker(Environment environment) {
+        return load(environment, "rocketmq");
+    }
+
+    /**
+     * 根据部署参数建立 Redis 全部主动业务命令共用的熔断器。
+     * @param environment 平台启动配置
+     * @return Redis 业务命令熔断器
+     */
+    @Bean
+    CircuitBreaker redisBreaker(Environment environment) {
+        return load(environment, "redis");
     }
 
     /**
@@ -57,7 +67,7 @@ public class BreakerConfiguration {
     }
 
     /**
-     * MQ 和新付款建立各自的熔断器时采用的绑定契约，启动快照按相同契约读取。
+     * 三个依赖共用的配置绑定契约，启动快照按相同契约读取。
      * @param enabled 是否启用熔断
      * @param window 故障样本窗口
      * @param cooldown 打开后的冷却时间

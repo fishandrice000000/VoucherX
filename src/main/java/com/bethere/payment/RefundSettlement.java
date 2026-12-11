@@ -1,5 +1,7 @@
 package com.bethere.payment;
 
+import com.bethere.admission.CircuitBreaker;
+import org.springframework.beans.factory.annotation.Qualifier;
 import static com.bethere.payment.ChannelProtocol.*;
 import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
@@ -29,6 +31,8 @@ public class RefundSettlement {
     private final JdbcClient db;
     /** 渠道 HTTP。 */
     private final ChannelClient channel;
+    /** 退款与其他主动渠道操作共用的熔断器。 */
+    private final CircuitBreaker breaker;
     /** 查询退款结果与主动查、关单共用额度。 */
     private final PaymentLookupGate lookup;
     /** 原单更新和本地退款结清同一事务。 */
@@ -43,6 +47,7 @@ public class RefundSettlement {
      * @param ledger 原订单锁和进度
      * @param db 绑定调用方事务的主库 SQL 入口
      * @param channel 渠道客户端
+     * @param breaker 所有主动渠道调用的熔断器
      * @param lookup 与普通查、关单共享的持久租约及实例预算
      * @param manager 平台默认事务管理器
      * @param batch 每轮退款数
@@ -51,6 +56,7 @@ public class RefundSettlement {
      */
     public RefundSettlement(OrderInventoryReturn inventory, PaymentLedger ledger, JdbcClient db,
             ChannelClient channel, PaymentLookupGate lookup, PlatformTransactionManager manager,
+            @Qualifier("paymentChannelBreaker") CircuitBreaker breaker,
             @Value("${bethere.refund.batch-size}") int batch,
             @Value("${bethere.refund.retry-interval}") Duration interval,
             @Value("${bethere.refund.scan-delay}") Duration delay) {
@@ -58,6 +64,7 @@ public class RefundSettlement {
         this.ledger = ledger;
         this.db = db;
         this.channel = channel;
+        this.breaker = breaker;
         this.lookup = lookup;
         this.tx = new TransactionTemplate(manager);
         if (batch <= 0) {
@@ -100,7 +107,9 @@ public class RefundSettlement {
     /** 首次直接发起原单退款，回复未知时下次先查 P，已退即在本地结清。 */
     @Scheduled(fixedDelayString = "${bethere.refund.scan-delay}")
     public void scan() {
-        ConsumerDataSource.paymentRecovery(this::scanRefunds);
+        if (channel.configured()) {
+            ConsumerDataSource.paymentRecovery(this::scanRefunds);
+        }
     }
 
     /** 在付款池扫描待执行退款并按原交易结清。 */
@@ -126,9 +135,14 @@ public class RefundSettlement {
             return;
         }
         try {
-            Statement s = null;
-            boolean queried = false;
-            try {
+            String operation = lease == null ? "refund" : "lookup";
+            Statement s;
+            boolean sent = false;
+            try (var permit = breaker.tryAcquire().orElse(null)) {
+                if (permit == null || permit.revoked()) {
+                    channel.deferred(operation);
+                    return;
+                }
                 int claimed = db.sql("""
                         UPDATE ticket_refund SET next_retry_at=UNIX_TIMESTAMP(NOW(6))+?,attempts=attempts+1
                         WHERE order_id=? AND attempts=? AND next_retry_at<=UNIX_TIMESTAMP(NOW(6))
@@ -136,17 +150,29 @@ public class RefundSettlement {
                 if (claimed == 0) {
                     return;
                 }
-                if (lease != null) {
-                    queried = true;
-                    s = channel.call(row.paymentId(), null);
+                if (permit.revoked()) {
+                    db.sql("""
+                            UPDATE ticket_refund SET next_retry_at=UNIX_TIMESTAMP(NOW(6)),attempts=?
+                            WHERE order_id=? AND attempts=? AND refund_id IS NULL
+                            """).params(row.attempts(), row.orderId(), row.attempts() + 1).update();
+                    channel.deferred(operation);
+                    return;
                 }
+                sent = true;
+                s = call(row, permit, lease != null);
             } finally {
                 if (lease != null) {
-                    lookup.release(lease, queried);
+                    lookup.release(lease, sent);
                 }
             }
-            if (s == null || s.refundId() == null) {
-                s = channel.call(row.paymentId(), new Refund(row.transactionId(), row.amountCents()), "refund");
+            if (lease != null && (s == null || s.refundId() == null)) {
+                try (var permit = breaker.tryAcquire().orElse(null)) {
+                    if (permit == null || permit.revoked()) {
+                        channel.deferred("refund");
+                        return;
+                    }
+                    s = call(row, permit, false);
+                }
             }
             Statement result = s;
             tx.executeWithoutResult(t -> {
@@ -165,6 +191,26 @@ public class RefundSettlement {
             });
         } catch (IOException ex) {
             LOG.info("channel operation=refund payment={} result=unknown", row.paymentId());
+        }
+    }
+
+    /**
+     * 从实际发出的查单或退款取一次熔断样本。
+     * @param row 定位原单和原交易的退款信息
+     * @param permit 渠道许可
+     * @param query 为真时只查原号资金事实
+     * @return 渠道答复，可信查无时为空
+     * @throws IOException 渠道结果未知或回执无法读取
+     */
+    private Statement call(Due row, CircuitBreaker.Permit permit, boolean query) throws IOException {
+        try {
+            Statement result = query ? channel.call(row.paymentId(), null)
+                    : channel.call(row.paymentId(), new Refund(row.transactionId(), row.amountCents()), "refund");
+            permit.complete(true);
+            return result;
+        } catch (IOException failure) {
+            permit.complete(false);
+            throw failure;
         }
     }
 }

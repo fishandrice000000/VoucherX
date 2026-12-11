@@ -18,8 +18,6 @@ import com.bethere.session.SessionEntryState;
 import com.bethere.session.TicketSessionMapper;
 import com.bethere.session.TicketSessionMapper.PurchaseEntry;
 import com.bethere.purchase.PurchaseRequestMapper;
-import com.bethere.admission.CircuitBreaker;
-import com.bethere.admission.DependencyCircuitBreaker;
 import com.bethere.common.ResultUnavailableException;
 
 import jakarta.annotation.PreDestroy;
@@ -36,8 +34,6 @@ public final class PurchaseEntryIndex {
     private final PurchaseRequestMapper requests;
     /** 撤销被替换进程的场次绑定。 */
     private final TicketSessionMapper sessions;
-    /** 过滤器查询的通信熔断器，可信缺键算作依赖正常应答。 */
-    private final CircuitBreaker breaker;
     /** 应用于前台等待、持有者租约和每类分页的启动配置。 */
     private final PurchaseFilterRebuildProperties rebuildConfig;
     /** 本人待锁票 GET 的回填期限。 */
@@ -50,16 +46,15 @@ public final class PurchaseEntryIndex {
     private Thread worker;
 
     /**
-     * 装配实际 Lua 连接、主库和独立熔断窗口。
+     * 装配共享熔断的 Lua 存储与主库。
      * @param store 预占脚本
      * @param requests 普通池主库原号扫描
      * @param sessions 原实例基线及条件撤销
-     * @param properties Redis 通信参数
      * @param pendingCache 待锁票缓存过期配置
      * @param rebuildConfig 前台等待与后台重建参数
      */
     PurchaseEntryIndex(LuaReservationStore store, PurchaseRequestMapper requests, TicketSessionMapper sessions,
-            RedisPurchaseProperties properties, PurchaseFilterRebuildProperties rebuildConfig,
+            PurchaseFilterRebuildProperties rebuildConfig,
             PendingCacheSettings pendingCache) {
         this.pendingCache = pendingCache;
         this.store = store;
@@ -67,8 +62,6 @@ public final class PurchaseEntryIndex {
         this.sessions = sessions;
         this.rebuildConfig = rebuildConfig;
         this.leaseMillis = Long.toString(rebuildConfig.leaseDuration().toMillis());
-        breaker = new DependencyCircuitBreaker(properties.breakerWindow(), properties.breakerCooldown(),
-                properties.breakerMinimum(), properties.breakerFailurePercent(), properties.breakerProbes());
     }
 
     /**
@@ -220,20 +213,7 @@ public final class PurchaseEntryIndex {
             throws ResultUnavailableException, InterruptedException, TimeoutException {
         long deadline = System.nanoTime() + TimeUnit.NANOSECONDS.convert(rebuildConfig.waitTimeout());
         while (true) {
-            var acquired = breaker.tryAcquire();
-            if (acquired.isEmpty()) {
-                throw new ResultUnavailableException(new IllegalStateException("过滤器查询熔断"));
-            }
-            String answer;
-            try (var permit = acquired.orElseThrow()) {
-                try {
-                    answer = store.call(arguments);
-                    permit.complete(true);
-                } catch (ResultUnavailableException failure) {
-                    permit.complete(false);
-                    throw failure;
-                }
-            }
+            String answer = store.call(arguments);
             if ("RECOVERING".equals(answer)) {
                 throw new ResultUnavailableException(new IllegalStateException("旧版消息未核账，限制为故障查回"));
             }

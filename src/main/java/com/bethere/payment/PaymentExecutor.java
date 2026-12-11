@@ -56,6 +56,11 @@ public final class PaymentExecutor {
         meters.gauge("bethere.payment.executor.queued", queue, BlockingQueue::size);
     }
 
+    /** @return 用户付款响应的总等待上限，开路只读路径沿用这个预算 */
+    long responseTimeoutMillis() {
+        return settings.responseTimeout().toMillis();
+    }
+
     /** 一次用户付款的发送权、时限及异步交接。 */
     interface Request {
         /** @return 本次调用成功取得唯一发送权时为真 */

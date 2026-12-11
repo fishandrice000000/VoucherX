@@ -5,6 +5,10 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.rocketmq.client.consumer.DefaultMQPullConsumer;
+import org.springframework.beans.factory.annotation.Qualifier;
+import com.bethere.admission.CircuitBreaker;
+import com.bethere.observation.PurchasePipelineMetrics;
+import java.util.concurrent.Callable;
 import org.apache.rocketmq.client.exception.MQClientException;
 import org.apache.rocketmq.common.MixAll;
 import org.apache.rocketmq.common.message.MessageExt;
@@ -43,6 +47,10 @@ public final class LockDeadLetters {
     private final PurchaseRequestMapper outcomes;
     /** 与正常受理共享熔断器的同步投递服务。 */
     private final OrderLockProducer producer;
+    /** 发送和主动死信读取共用的熔断状态。 */
+    private final CircuitBreaker breaker;
+    /** 记录各主动 I/O 的实际结果与本地拒绝。 */
+    private final PurchasePipelineMetrics metrics;
     /** 只使用显式物理位点，不提交业务消费组进度。 */
     private DefaultMQPullConsumer reader;
     /** 上次实际发送的单调时间，跨扫描轮次限速。 */
@@ -57,9 +65,12 @@ public final class LockDeadLetters {
      * @param db 普通池异常账本
      * @param outcomes 原号查询
      * @param producer 受理生产者
+     * @param breaker 共享 RocketMQ 依赖许可
+     * @param metrics 死信读取依赖指标
      */
     public LockDeadLetters(ConsumerSettings groups, LockDeliveryProperties delivery, DeadLetterSettings settings,
-            PurchaseHandoff signatures, JdbcClient db, PurchaseRequestMapper outcomes, OrderLockProducer producer) {
+            PurchaseHandoff signatures, JdbcClient db, PurchaseRequestMapper outcomes, OrderLockProducer producer,
+            @Qualifier("rocketMqBreaker") CircuitBreaker breaker, PurchasePipelineMetrics metrics) {
         topic = MixAll.getDLQTopic(groups.subscriptions(delivery).getFirst().group());
         this.delivery = delivery;
         this.settings = settings;
@@ -67,6 +78,8 @@ public final class LockDeadLetters {
         this.db = db;
         this.outcomes = outcomes;
         this.producer = producer;
+        this.breaker = breaker;
+        this.metrics = metrics;
     }
 
     /** 逐位点登记死信。拉取失败仍处理已持久化的冷却记录。 */
@@ -77,8 +90,10 @@ public final class LockDeadLetters {
         }
         try {
             discover();
+        } catch (ReadDeferred deferred) {
+            // 仍可按已有死信记录查主库，不前移尚未读取的位点。
         } catch (MQClientException failure) {
-            if (failure.getResponseCode() != ResponseCode.TOPIC_NOT_EXIST) {
+            if (!missingTopic(failure)) {
                 LOG.warn("未能读取锁票死信路由 {}", topic, failure);
             }
         } catch (InterruptedException stopped) {
@@ -125,26 +140,37 @@ public final class LockDeadLetters {
      */
     private void discover() throws Exception {
         if (reader == null) {
+            if (breaker.rejecting()) {
+                metrics.recordDependencyOperation("rocketmq", "dlq_route", "breaker_rejected");
+                throw new ReadDeferred();
+            }
             var candidate = new DefaultMQPullConsumer("bt-dlq-observer-" + UUID.randomUUID());
             candidate.setNamesrvAddr(delivery.nameserver());
             candidate.setInstanceName(candidate.getConsumerGroup());
             candidate.setVipChannelEnabled(false);
-            candidate.start();
-            reader = candidate;
+            try {
+                // 启动 SDK 客户端只准备通信，路由请求才产生第一条业务样本。
+                candidate.start();
+                reader = candidate;
+            } catch (Exception failure) {
+                candidate.shutdown();
+                throw failure;
+            }
         }
-        var queues = reader.fetchSubscribeMessageQueues(topic);
+        var queues = read("dlq_route", () -> reader.fetchSubscribeMessageQueues(topic));
         if (queues.size() != 1) {
             throw new IllegalStateException("要求单 Broker 单死信队列");
         }
         var queue = queues.iterator().next();
         long next = db.sql("SELECT COALESCE(MAX(queue_offset)+1,0) FROM lock_dead_letter WHERE dlq=?")
                 .param(topic).query(Long.class).single();
-        long min = reader.minOffset(queue);
-        if (next < min || next > reader.maxOffset(queue)) {
+        long min = read("dlq_min_offset", () -> reader.minOffset(queue));
+        if (next < min || next > read("dlq_max_offset", () -> reader.maxOffset(queue))) {
             LOG.error("锁票死信位点不连续，需人工核账 主题={} 下一位={} 最早={}", topic, next, min);
             return;
         }
-        var result = reader.pull(queue, "*", next, settings.batchSize());
+        long start = next;
+        var result = read("dlq_pull", () -> reader.pull(queue, "*", start, settings.batchSize()));
         if (result.getMsgFoundList() != null) {
             for (var message : result.getMsgFoundList()) {
                 if (message.getQueueOffset() != next++) {
@@ -153,6 +179,63 @@ public final class LockDeadLetters {
                 register(message);
             }
         }
+    }
+
+    /** 未访问 Broker 时停止本轮读取，保留已落库的连续位点。 */
+    private static final class ReadDeferred extends Exception {
+    }
+
+    /**
+     * 只采样这一条主动 Broker 请求。读成功可以继续发现待发义务，但不能证明同步刷盘链路已经恢复。
+     * @param <T> SDK 回执类型
+     * @param operation 固定指标标签
+     * @param call 本次路由、位点或拉取调用
+     * @return Broker 读回结果
+     * @throws Exception 熔断延期、读取中断或 Broker 请求失败
+     */
+    private <T> T read(String operation, Callable<T> call) throws Exception {
+        var acquired = breaker.tryAcquire(false);
+        metrics.recordBreakerState(com.bethere.observation.TicketMetrics.Operation.MQ_SEND, breaker.state());
+        if (acquired.isEmpty()) {
+            metrics.recordDependencyOperation("rocketmq", operation, "breaker_rejected");
+            throw new ReadDeferred();
+        }
+        try (var permit = acquired.orElseThrow()) {
+            if (permit.revoked()) {
+                metrics.recordDependencyOperation("rocketmq", operation, "breaker_rejected");
+                throw new ReadDeferred();
+            }
+            try {
+                T result = call.call();
+                permit.complete(true);
+                metrics.recordDependencyOperation("rocketmq", operation, "responded");
+                return result;
+            } catch (InterruptedException stopped) {
+                throw stopped;
+            } catch (Exception failure) {
+                boolean topicAbsent = missingTopic(failure);
+                permit.complete(topicAbsent);
+                metrics.recordDependencyOperation("rocketmq", operation, topicAbsent ? "responded" : "failed");
+                throw failure;
+            } finally {
+                metrics.recordBreakerState(com.bethere.observation.TicketMetrics.Operation.MQ_SEND, breaker.state());
+            }
+        }
+    }
+
+    /**
+     * 判断 NameServer 是否正常回复当前没有死信主题。管理客户端会再包装一层异常。
+     * @param failure SDK 调用抛出的异常或其包装
+     * @return 原响应码表示主题不存在时为真
+     */
+    private boolean missingTopic(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof MQClientException clientFailure
+                    && clientFailure.getResponseCode() == ResponseCode.TOPIC_NOT_EXIST) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -213,6 +296,10 @@ public final class LockDeadLetters {
         if (remaining > 0) {
             TimeUnit.NANOSECONDS.sleep(remaining);
         }
+        if (breaker.rejecting()) {
+            metrics.recordDependencyOperation("rocketmq", "LOCK_ORDER", "breaker_rejected");
+            return;
+        }
         int round = item.round() + 1;
         try {
             if (db.sql(
@@ -224,12 +311,20 @@ public final class LockDeadLetters {
             finish(item, "DUPLICATE");
             return;
         }
-        lastSend = System.nanoTime();
         var sent = producer.redrive(new OrderLockMessage(item.id()), item.application(), round);
+        if (sent == OrderLockProducer.SendResult.BREAKER_REJECTED) {
+            db.sql("""
+                    UPDATE lock_dead_letter SET state='WAITING',claimed_round=NULL
+                    WHERE dlq=? AND queue_offset=? AND state='CLAIMED' AND claimed_round=?
+                    """).params(topic, item.offset(), round).update();
+            return;
+        }
+        lastSend = System.nanoTime();
         finish(item, switch (sent) {
             case CONFIRMED -> "SENT";
             case NOT_SENT -> "MANUAL";
             case CONFIRMATION_UNKNOWN -> "UNKNOWN";
+            case BREAKER_REJECTED -> throw new IllegalStateException("已延期死信不可标记发送结果");
         });
     }
 

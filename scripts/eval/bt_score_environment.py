@@ -12,7 +12,7 @@ from bt_plan import (EXPERIMENT_B, FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY,
 from bt_score import MS, NS, body, delta_ms, in_window, distribution
 
 
-def expected_settings(trial, requested_app=None, *, order_outcomes=False):
+def expected_settings(trial, requested_app=None, *, order_outcomes=False, dependency_breakers=False):
     # 旧归档未单列平台资源预算，按当时的 18 个消费者、40 个普通连接复算。
     requested_app = requested_app or {}
     expected = {
@@ -91,7 +91,10 @@ def expected_settings(trial, requested_app=None, *, order_outcomes=False):
             "bethere.recovery.issue-ticket.retry-interval": "PT30S",
             "bethere.recovery.issue-ticket.deadline-lead": "PT10S",
         })
-    for dep in ("redis-reserve", "mq-send", "new-payment"):
+    if dependency_breakers:
+        expected["bethere.breaker.scope"] = "dependency-v1"
+    for dep in (("redis", "rocketmq", "payment-channel") if dependency_breakers
+                else ("redis-reserve", "mq-send", "new-payment")):
         for tag, v in (
             ("enabled", True),
             ("window", "PT10S"),
@@ -128,7 +131,9 @@ def params(s, deployment, runtime):
     platform = settings.get("platform", {}).get("settings", {})
     channel = settings.get("channel", {}).get("settings", {})
     order_outcomes = getattr(s, "order_outcomes", False)
-    for k, v in expected_settings(s.trial, runtime.get("requestedApp"), order_outcomes=order_outcomes).items():
+    dependency_breakers = platform.get("bethere.breaker.scope") == "dependency-v1"
+    for k, v in expected_settings(s.trial, runtime.get("requestedApp"), order_outcomes=order_outcomes,
+                                  dependency_breakers=dependency_breakers).items():
         want = str(v).lower()
         if k.endswith("delay") and want.endswith("s") and not want.startswith("pt"):
             want = "pt" + want
@@ -443,8 +448,9 @@ def payment_http(s, runtime):
             elif status == 504 and receipt.get("code") == "PAYMENT_RESULT_UNKNOWN":
                 outcomes["platformUnknown"] += 1
             elif status == 503 and receipt.get("code") == "PAYMENT_BUSY":
-                outcomes["preparationConnection" if receipt.get("reason") == "PREPARATION_CONNECTION"
-                         else "busyWithoutPreparationFailure"] += 1
+                reasons = {"PREPARATION_CONNECTION": "preparationConnection",
+                           "CHANNEL_CIRCUIT_OPEN": "channelCircuitOpen"}
+                outcomes[reasons.get(receipt.get("reason"), "busyWithoutPreparationFailure")] += 1
     if mismatches:
         s.problem("client-http-timeout-mismatch", mismatches)
     s.extra["paymentHttp"] = {"timeoutsMs": expected, "outcomes": dict(outcomes)}

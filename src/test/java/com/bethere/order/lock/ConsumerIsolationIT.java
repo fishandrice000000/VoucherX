@@ -96,11 +96,13 @@ class ConsumerIsolationIT {
         String signed = signer.encode(hold, java.time.Instant.now(), "a".repeat(40));
         org.mockito.Mockito.when(sender.redrive(org.mockito.ArgumentMatchers.eq(original),
                 org.mockito.ArgumentMatchers.eq(signed), org.mockito.ArgumentMatchers.anyInt()))
-                .thenReturn(OrderLockProducer.SendResult.CONFIRMED);
+                .thenReturn(OrderLockProducer.SendResult.BREAKER_REJECTED, OrderLockProducer.SendResult.CONFIRMED);
         int[] rounds = { 0, 0, 1, 2, 0 };
         for (int i = 0; i < rounds.length; i++) {
             var worker = new LockDeadLetters(settings, delivery, limits, signer,
-                    org.springframework.jdbc.core.simple.JdbcClient.create(jdbc), outcomes, sender);
+                    org.springframework.jdbc.core.simple.JdbcClient.create(jdbc), outcomes, sender,
+                    com.bethere.admission.BreakerConfiguration.Bypass.INSTANCE,
+                    org.mockito.Mockito.mock(com.bethere.observation.PurchasePipelineMetrics.class));
             var message = new MessageExt();
             message.setTags("LOCK_ORDER");
             message.setQueueOffset(i);
@@ -115,9 +117,15 @@ class ConsumerIsolationIT {
             }
             jdbc.update("UPDATE lock_dead_letter SET due_at=UTC_TIMESTAMP(6) WHERE state='WAITING'");
             worker.processDue();
+            if (i == 0) {
+                assertThat(jdbc.queryForObject("""
+                        SELECT COUNT(*) FROM lock_dead_letter WHERE queue_offset=0
+                        AND state='WAITING' AND claimed_round IS NULL
+                        """, Integer.class)).isOne();
+            }
             worker.processDue();
         }
-        org.mockito.Mockito.verify(sender).redrive(original, signed, 1);
+        org.mockito.Mockito.verify(sender, org.mockito.Mockito.times(2)).redrive(original, signed, 1);
         org.mockito.Mockito.verify(sender).redrive(original, signed, 2);
         org.mockito.Mockito.verifyNoMoreInteractions(sender);
         assertThat(jdbc.queryForList("SELECT state FROM lock_dead_letter ORDER BY queue_offset", String.class))

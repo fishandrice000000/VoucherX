@@ -215,26 +215,60 @@ public class PaymentLedger {
     }
 
     /**
+     * 根据平台已提交事实核实开路时本次请求，保留原尝试及其结果。
+     * @param id 原订单号
+     * @param actor 来访账号
+     * @param attempt 本次尝试号
+     * @return 已提交的尝试，或可以稍后发起的未登记尝试
+     */
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public Progress inspectWithoutSending(long id, long actor, String attempt) {
+        if (!ChannelProtocol.validAttempt(attempt)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        var order = db.sql(SNAPSHOT).param(id).query(Order.class).optional()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        owner(order, actor);
+        Progress known = inspect(order, attempt);
+        return known != null ? known : new Progress(id, order.paymentId(), attempt, "NOT_SENT", order.status(), null);
+    }
+
+    /**
+     * 根据一致的订单快照查原尝试并确定能否登记新尝试。
+     * @param order 本人订单快照
+     * @param attempt 来访尝试号
+     * @return 已保存或不可用的进度，可以登记新尝试时为空
+     */
+    private Progress inspect(Order order, String attempt) {
+        String p = order.paymentId();
+        if (p != null) {
+            String known = attemptStatus(p, attempt);
+            if (known != null) {
+                return progress(order, attempt, known);
+            }
+            if (order.attemptId() != null && !"DECLINED".equals(order.attemptStatus())) {
+                return progress(order, order.attemptId(), order.attemptStatus());
+            }
+        }
+        if (!"AWAITING_PAYMENT".equals(order.status()) || !beforeDeadline(order)) {
+            return new Progress(order.orderId(), p, attempt, "UNAVAILABLE", order.status(), null);
+        }
+        return null;
+    }
+
+    /**
      * 按已锁定的订单检查原尝试，只有首次付款或前次明确拒付才建立新尝试。
      * @param o 本人订单快照
      * @param a 来访尝试号
      * @return 当前应处理的原尝试进度
      */
     private Progress register(Order o, String a) {
+        Progress known = inspect(o, a);
+        if (known != null) {
+            return known;
+        }
         long orderId = o.orderId();
         String p = o.paymentId();
-        if (p != null) {
-            String known = attemptStatus(p, a);
-            if (known != null) {
-                return progress(orderId, a);
-            }
-            if (o.attemptId() != null && !"DECLINED".equals(o.attemptStatus())) {
-                return progress(orderId, o.attemptId());
-            }
-        }
-        if (!"AWAITING_PAYMENT".equals(o.status()) || !beforeDeadline(o)) {
-            return new Progress(orderId, p, a, "UNAVAILABLE", o.status(), null);
-        }
         if (p == null) {
             p = UUID.randomUUID().toString();
             db.sql("INSERT INTO ticket_payment(payment_id,order_id,amount_cents,deadline) VALUES(?,?,?,?)")
@@ -286,15 +320,24 @@ public class PaymentLedger {
     Progress progress(long id, String a) {
         Order o = snapshot(id);
         String state = o.paymentId() == null ? null : attemptStatus(o.paymentId(), a);
-        String selected = state == null ? o.attemptId() : a;
+        return state == null ? progress(o, o.attemptId(), o.attemptStatus()) : progress(o, a, state);
+    }
+
+    /**
+     * 使用同一次订单快照补齐指定尝试的实收事实。
+     * @param o 已取得的原订单快照
+     * @param selected 所选的原尝试
+     * @param state 已提交的尝试状态
+     * @return 对应尝试和订单的进度
+     */
+    private Progress progress(Order o, String selected, String state) {
         String transaction = null;
         if (o.paymentId() != null && selected != null) {
             transaction = db.sql(
                     "SELECT reported_transaction FROM ticket_payment_attempt WHERE payment_id=? AND attempt_id=? AND reported_transaction IS NOT NULL")
                     .params(o.paymentId(), selected).query(String.class).optional().orElse(null);
         }
-        return new Progress(id, o.paymentId(), selected, state == null ? o.attemptStatus() : state, o.status(),
-                transaction);
+        return new Progress(o.orderId(), o.paymentId(), selected, state, o.status(), transaction);
     }
 
     /** 核对可继续发起渠道收款的绝对时刻。

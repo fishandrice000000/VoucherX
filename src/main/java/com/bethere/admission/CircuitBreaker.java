@@ -3,7 +3,7 @@ package com.bethere.admission;
 import java.util.Optional;
 
 /**
- * 一个进程内对一种依赖操作采样和锁票许可。Redis 新预占与 RocketMQ 锁票发送各持一套独立样本、冷却时间和试探名额。阈值由该操作的配置决定。
+ * 在同一应用实例内，按依赖共享滚动采样、冷却和试探额度。Redis、RocketMQ 和付款渠道各持自己的许可状态。
  */
 public interface CircuitBreaker {
 
@@ -15,6 +15,23 @@ public interface CircuitBreaker {
     Optional<Permit> tryAcquire();
 
     /**
+     * 区分能证明写入链路恢复的操作和辅助读取。两类操作共享在途试探额度。
+     * @param recoveryEvidence 本次操作能否证明受保护的写入恢复
+     * @return 允许实际调用时的一次性许可
+     */
+    default Optional<Permit> tryAcquire(boolean recoveryEvidence) {
+        return tryAcquire();
+    }
+
+    /**
+     * 预检本机是否仍须快速拒绝，不消耗许可，也不阻止冷却结束后正常试探。
+     * @return 冷却未届满或半开额度耗尽时为真
+     */
+    default boolean rejecting() {
+        return false;
+    }
+
+    /**
      * 读取该实例当前阶段，供有界维度的指标采集使用。
      *
      * @return 这个实例的当前阶段
@@ -22,7 +39,7 @@ public interface CircuitBreaker {
     State state();
 
     /**
-     * 一种依赖操作的熔断阶段。
+     * 同一依赖的熔断阶段。
      */
     public enum State {
         /**
@@ -47,9 +64,9 @@ public interface CircuitBreaker {
     public interface Permit extends AutoCloseable {
 
         /**
-         * 读取锁票本许可时的阶段。依赖回复可能晚于一次熔断状态转换，指标按锁票时的阶段归类。
+         * 读取取得许可时的阶段。依赖回复可能晚于熔断状态转换，指标按取得许可的阶段归类。
          *
-         * @return 锁票时的正常或半开阶段
+         * @return 放行时的正常或半开阶段
          */
         State phaseAtAcquisition();
 
@@ -59,6 +76,14 @@ public interface CircuitBreaker {
          * @param dependencyResponded 本次调用是否取得对应依赖的正常回复
          */
         void complete(boolean dependencyResponded);
+
+        /**
+         * 检查取许可后是否另有调用开启了新一轮熔断。
+         * @return 本次尚未开始的实际调用应延期时为真
+         */
+        default boolean revoked() {
+            return false;
+        }
 
         /**
          * 归还尚未实际调用的许可，释放本轮未用试探名额且不采样。已报告结果后再次关闭没有副作用。

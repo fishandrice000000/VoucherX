@@ -10,6 +10,8 @@ VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 
 
 [BeThere 付款结果与异步确认验收](bt-012-payment-http/README.md)记录 WSL 正确性、评测设施、单笔购票付款至验票原号回执及 Broker 独立读回。
 
+[BeThere 依赖级熔断功能验证](bt-022-dependency-breakers/README.md)记录共享熔断、付款开路只读、完整 HTTP 响应超时、真实 Redis 和 RocketMQ 恢复及离线评分的 WSL 验证。
+
 [BeThere 独立 Mock 回调容量专项](bt-011-mock-callback-capacity/README.md)记录渠道新付款、首次通知和停发排空的实测。
 
 [BeThere 锁票首桶事务合并重复试验](bt-002-admission-rate/bt-002-10.md)对比原事务路径与两次合并版本的锁票可见延迟、排队和履约量。

@@ -4,6 +4,7 @@ import com.bethere.messaging.ConsumerDataSource;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import com.bethere.admission.CircuitBreaker;
 import com.bethere.identity.AuthenticatedAudience;
@@ -13,6 +14,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.context.request.async.DeferredResult;
+import io.opentelemetry.context.Context;
 
 /** 已认证观众点击付款或取消时使用本人的原订单。 */
 @RestController
@@ -28,7 +31,7 @@ public class PaymentHttp implements AuthenticatedAudience {
     private final PaymentLedger ledger;
     /** 调用独立 Mock。 */
     private final ChannelClient channel;
-    /** 只限制主动新付款的熔断器。 */
+    /** 付款、查关和退款共享的渠道熔断器。 */
     private final CircuitBreaker breaker;
     /** 同步回执和回调共用的收款协调器。 */
     private final PaymentConfirmation confirmation;
@@ -38,18 +41,20 @@ public class PaymentHttp implements AuthenticatedAudience {
     private final boolean mergePrepare;
     /** 区分未发出与已经可能送达的调用。 */
     private final MeterRegistry meters;
+    /** 开路期间只读主库快照的在途上限，读额度耗尽立即结束。 */
+    private final Semaphore openReads = new Semaphore(8);
 
     /** 组装新付款入口。
      * @param ledger 平台账本
      * @param channel 渠道 HTTP 客户端
-     * @param breaker 新付款独立熔断器
+     * @param breaker 所有渠道主动操作共用的熔断器
      * @param meters 入口计数
      * @param confirmation 在主库确认本次同步实收
      * @param settings 本实例付款开关
      * @param executor 执行用户付款的有界线程与等待预算
      */
     public PaymentHttp(PaymentLedger ledger, ChannelClient channel,
-            @Qualifier("newPaymentBreaker") CircuitBreaker breaker, MeterRegistry meters,
+            @Qualifier("paymentChannelBreaker") CircuitBreaker breaker, MeterRegistry meters,
             PaymentConfirmation confirmation,
             PaymentSettings settings, PaymentExecutor executor) {
         this.ledger = ledger;
@@ -76,6 +81,9 @@ public class PaymentHttp implements AuthenticatedAudience {
     @PostMapping("/payments")
     public Object pay(@RequestAttribute(AuthenticatedAudience.USER_ID) long actor,
             @PathVariable long orderId, @RequestBody Attempt attempt) {
+        if (breaker.rejecting()) {
+            return respondWhileOpen(actor, orderId, attempt.attemptId());
+        }
         return executor.execute(request -> submit(actor, orderId, attempt.attemptId(), request));
     }
 
@@ -92,23 +100,27 @@ public class PaymentHttp implements AuthenticatedAudience {
         // 合并模式先借许可，重放或登记失败时直接归还，不产生渠道调用样本。
         boolean sending = false;
         try {
-            var prepared = mergePrepare ? null : ledger.prepare(orderId, actor, a);
-            if (prepared != null && !prepared.sendable(a)) {
-                return completedFuture(ResponseEntity.ok(prepared));
+            if (breaker.rejecting()) {
+                return completedFuture(readWhileOpen(actor, orderId, a));
             }
-            boolean configured = channel.configured();
-            try (var permit = configured ? breaker.tryAcquire().orElse(null) : null) {
-                if (permit == null) {
-                    var ready = prepared == null ? ledger.prepare(orderId, actor, a) : prepared;
-                    if (!ready.sendable(a)) {
-                        return completedFuture(ResponseEntity.ok(ready));
-                    }
-                    if (configured) {
-                        observePermit(ready, null);
-                    }
-                    meters.counter("bethere.payment.calls", "outcome",
-                            configured ? "local_rejection" : "unconfigured").increment();
-                    return completedFuture(ResponseEntity.status(503).body(ready));
+            if (!channel.configured()) {
+                var ready = ledger.prepare(orderId, actor, a);
+                if (!ready.sendable(a)) {
+                    return completedFuture(ResponseEntity.ok(ready));
+                }
+                meters.counter("bethere.payment.calls", "outcome", "unconfigured").increment();
+                return completedFuture(ResponseEntity.status(503).body(ready));
+            }
+            try (var permit = breaker.tryAcquire().orElse(null)) {
+                if (permit == null || permit.revoked()) {
+                    return completedFuture(readWhileOpen(actor, orderId, a));
+                }
+                var prepared = mergePrepare ? null : ledger.prepare(orderId, actor, a);
+                if (prepared != null && !prepared.sendable(a)) {
+                    return completedFuture(ResponseEntity.ok(prepared));
+                }
+                if (permit.revoked()) {
+                    return completedFuture(readWhileOpen(actor, orderId, a));
                 }
                 PaymentLedger.Dispatch dispatch;
                 if (prepared == null) {
@@ -124,6 +136,10 @@ public class PaymentHttp implements AuthenticatedAudience {
                     return completedFuture(ResponseEntity.ok(dispatch.progress()));
                 }
                 // 准备事务的保守标记已经提交。只有取得原请求发送权后才允许调用渠道。
+                if (permit.revoked()) {
+                    // 准备事务已写入保守标记。保留原尝试核实，不再获得本次发送权。
+                    return completedFuture(readWhileOpen(actor, orderId, a));
+                }
                 if (!request.beginSend()) {
                     return completedFuture(PaymentExecutor.unknown());
                 }
@@ -150,6 +166,99 @@ public class PaymentHttp implements AuthenticatedAudience {
     }
 
     /**
+     * 开路时用独立名额异步读库，避免占用付款队列或普通请求线程。
+     * @param actor 认证账号
+     * @param orderId 原订单
+     * @param attempt 原尝试号
+     * @return 准备中的 HTTP 响应或额度用完时的未知结果
+     */
+    private Object respondWhileOpen(long actor, long orderId, String attempt) {
+        if (!acquireOpenRead()) {
+            return PaymentExecutor.unknown();
+        }
+        var response = new DeferredResult<ResponseEntity<?>>(executor.responseTimeoutMillis());
+        response.onTimeout(() -> response.setResult(PaymentExecutor.unknown()));
+        var trace = Context.current();
+        try {
+            Thread.startVirtualThread(() -> {
+                try (var ignored = trace.makeCurrent()) {
+                    response.setResult(readOpenResult(actor, orderId, attempt));
+                } catch (RuntimeException | Error failure) {
+                    response.setErrorResult(failure);
+                } finally {
+                    openReads.release();
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            openReads.release();
+            throw failure;
+        }
+        return response;
+    }
+
+    /**
+     * 处理已经排队或开始准备后发现开路的请求，沿用它本来的 HTTP 截止。
+     * @param actor 认证账号
+     * @param orderId 原订单
+     * @param attempt 原尝试号
+     * @return 原结果、待确认进度或本次发送前拒绝
+     */
+    private ResponseEntity<?> readWhileOpen(long actor, long orderId, String attempt) {
+        if (!acquireOpenRead()) {
+            return PaymentExecutor.unknown();
+        }
+        try {
+            return readOpenResult(actor, orderId, attempt);
+        } finally {
+            openReads.release();
+        }
+    }
+
+    /** @return 能在开路预算内取到一个不排队的只读名额时为真 */
+    private boolean acquireOpenRead() {
+        meters.counter("bethere.dependency.operations", "dependency", "payment-channel", "operation",
+                "attempts", "outcome", "breaker_rejected").increment();
+        meters.counter("bethere.payment.calls", "outcome", "local_rejection").increment();
+        boolean acquired = openReads.tryAcquire();
+        if (!acquired) {
+            meters.counter("bethere.payment.open-read", "outcome", "capacity").increment();
+        }
+        return acquired;
+    }
+
+    /**
+     * 在当前线程只读原尝试。连接不可用时保留结果未知语义。
+     * @param actor 认证账号
+     * @param orderId 原订单
+     * @param attempt 原尝试号
+     * @return 原结果、含原号的待确认进度或本次发送前拒绝
+     */
+    private ResponseEntity<?> readOpenResult(long actor, long orderId, String attempt) {
+        try {
+            var progress = ConsumerDataSource.deliver(ConsumerDataSource.PAYMENT,
+                    () -> ledger.inspectWithoutSending(orderId, actor, attempt));
+            if (!progress.sendable(attempt)) {
+                return ResponseEntity.ok(progress);
+            }
+            if ("SENT_UNKNOWN".equals(progress.attemptStatus())) {
+                return ResponseEntity.status(504).body(Map.of("code", "PAYMENT_RESULT_UNKNOWN",
+                        "orderId", progress.orderId(), "paymentId", progress.paymentId(), "attemptId",
+                        progress.attemptId(), "attemptStatus", progress.attemptStatus(),
+                        "orderStatus", progress.orderStatus()));
+            }
+            observePermit(progress, null);
+            return ResponseEntity.status(503)
+                    .body(Map.of("code", "PAYMENT_BUSY", "reason", "CHANNEL_CIRCUIT_OPEN"));
+        } catch (RuntimeException failure) {
+            if (PaymentDatabaseFailure.uncertain(failure) || PaymentDatabaseFailure.cannotBorrow(failure)) {
+                meters.counter("bethere.payment.open-read", "outcome", "unavailable").increment();
+                return PaymentExecutor.unknown();
+            }
+            throw failure;
+        }
+    }
+
+    /**
      * 发送原号并处理渠道事实。只将渠道调用结论送进渠道熔断器。
      * @param dispatch 已提交的支付意图
      * @param a 此次发送的尝试号
@@ -159,12 +268,19 @@ public class PaymentHttp implements AuthenticatedAudience {
      */
     private CompletableFuture<ResponseEntity<?>> charge(PaymentLedger.Dispatch dispatch, String a,
             PaymentExecutor.Request request, CircuitBreaker.Permit permit) {
+        if (permit.revoked()) {
+            channel.deferred("attempts");
+            return completedFuture(PaymentExecutor.unknown());
+        }
         observePermit(dispatch.progress(), permit);
         ChannelProtocol.Statement result;
         try {
             result = channel.call(dispatch.progress().paymentId(), dispatch.binding(), "attempts", a);
         } catch (IOException ex) {
             permit.complete(false);
+            if (ex instanceof java.net.http.HttpTimeoutException) {
+                meters.counter("bethere.payment.calls", "outcome", "channel_timeout").increment();
+            }
             meters.counter("bethere.payment.calls", "outcome", "unknown").increment();
             LOG.info("Channel response unknown payment={} attempt={}", dispatch.progress().paymentId(), a, ex);
             return completedFuture(PaymentExecutor.unknown());

@@ -68,9 +68,10 @@ class PaymentLedgerIT {
         ledger = new PaymentLedger(db, inventory, settings, outbox, Duration.ofSeconds(30), Duration.ofSeconds(10));
         notices = new NoticeLedger(db, ledger, JsonMapper.builder().build());
         channel = mock(ChannelClient.class);
+        when(channel.configured()).thenReturn(true);
         var budget = new ReconcileBudget(settings.reconcile(), System::nanoTime);
         refunds = new RefundSettlement(inventory, ledger, db, channel, new PaymentLookupGate(db, budget, settings),
-                manager, 1, Duration.ofMinutes(5),
+                manager, com.bethere.admission.BreakerConfiguration.Bypass.INSTANCE, 1, Duration.ofMinutes(5),
                 Duration.ofSeconds(1));
         tx = new TransactionTemplate(manager);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -95,6 +96,85 @@ class PaymentLedgerIT {
                 VALUES(1,1,2,?,UUID_TO_BIN(?),?,?,0,18000,1,2999999999,3000000000,'AWAITING_PAYMENT')
                 """)
                 .params(id, r, ACTOR, id).update();
+    }
+
+    /** 开路查回只读原尝试，拒绝非本人订单，不增加支付单、尝试或发送事实。 */
+    @Test
+    void inspectsOriginalAttemptWithoutWritingLedger() {
+        long id = 401;
+        fixture(id);
+        var first = tx.execute(t -> ledger.inspectWithoutSending(id, ACTOR, "a"));
+        assertThat(first.attemptStatus()).isEqualTo("NOT_SENT");
+        assertThat(first.paymentId()).isNull();
+        assertThat(db.sql("SELECT COUNT(*) FROM ticket_payment WHERE order_id=?").param(id)
+                .query(Integer.class).single()).isZero();
+        assertThatThrownBy(() -> tx.execute(t -> ledger.inspectWithoutSending(id, ACTOR + 1, "a")))
+                .isInstanceOf(ResponseStatusException.class).hasMessageContaining("404");
+
+        var sending = tx.execute(t -> ledger.prepareAndMark(id, ACTOR, "a"));
+        var unknown = tx.execute(t -> ledger.inspectWithoutSending(id, ACTOR, "other"));
+        assertThat(unknown.attemptStatus()).isEqualTo("SENT_UNKNOWN");
+        assertThat(unknown.attemptId()).isEqualTo("a");
+        assertThat(unknown.paymentId()).isEqualTo(sending.progress().paymentId());
+        assertThat(db.sql("SELECT COUNT(*) FROM ticket_payment_attempt WHERE payment_id=?")
+                .param(unknown.paymentId()).query(Integer.class).single()).isOne();
+        assertThat(balance(id)).isZero();
+    }
+
+    /**
+     * 在真实主库保存待查、待关及待退款义务。共用熔断开路时出站为零，回调仍能登记实收。
+     * @throws Exception 等待后台领取和原通知处理失败
+     */
+    @Test
+    void sharedChannelBreakerDefersRecoveryAndStillAcceptsNotices() throws Exception {
+        long verifying = 402;
+        long closing = 403;
+        long refunding = 404;
+        fixture(verifying);
+        fixture(closing);
+        fixture(refunding);
+        String pay = tx.execute(t -> ledger.prepareAndMark(verifying, ACTOR, "a")).progress().paymentId();
+        tx.execute(t -> ledger.prepareAndMark(closing, ACTOR, "a"));
+        tx.execute(t -> ledger.cancel(closing, ACTOR));
+        String refund = tx.execute(t -> ledger.prepareAndMark(refunding, ACTOR, "a")).progress().paymentId();
+        tx.execute(t -> ledger.direct(refunding, "a", receipt(refunding, refund, "a", "PAID")));
+        tx.executeWithoutResult(t -> refunds.register(refunding));
+        db.sql("UPDATE ticket_refund SET next_retry_at=0 WHERE order_id=?").param(refunding).update();
+        db.sql("UPDATE ticket_payment SET next_verify_at=-9 WHERE order_id IN (?,?)")
+                .params(verifying, closing).update();
+
+        var breaker = new com.bethere.admission.DependencyCircuitBreaker(Duration.ofSeconds(10),
+                Duration.ofSeconds(30), 1, 100, 1);
+        breaker.tryAcquire().orElseThrow().complete(false);
+        var confirmation = new PaymentConfirmation(ledger, notices, settings,
+                new PaymentExecutionSettings(true, 1, 0, Duration.ofMillis(250), Duration.ofSeconds(5),
+                        Duration.ofSeconds(2)),
+                new SimpleMeterRegistry(), 2, 4);
+        var gate = new PaymentLookupGate(db, new ReconcileBudget(settings.reconcile(), System::nanoTime), settings);
+        var recovery = new PaymentRecovery(db, ledger, confirmation, channel, gate, tx.getTransactionManager(),
+                settings, breaker, 32, Duration.ofSeconds(1));
+        var isolatedRefunds = new RefundSettlement(new OrderInventoryReturn(jdbc), ledger, db, channel, gate,
+                tx.getTransactionManager(), breaker, 32, Duration.ofSeconds(10), Duration.ofSeconds(1));
+        try {
+            recovery.reconcile();
+            isolatedRefunds.scan();
+            verify(channel, timeout(3000).atLeastOnce()).deferred("lookup");
+            verify(channel, timeout(3000).atLeastOnce()).deferred("close");
+            verify(channel, atLeastOnce()).deferred("refund");
+            verify(channel, never()).call(anyString(), any(), any(String[].class));
+            assertThat(db.sql("SELECT attempts FROM ticket_refund WHERE order_id=?").param(refunding)
+                    .query(Integer.class).single()).isZero();
+            assertThat(ledger.snapshot(closing).status()).isEqualTo("CLOSE_VERIFYING");
+            assertThat(balance(closing)).isZero();
+            assertThat(confirmation.receive(new ChannelProtocol.Notice(UUID.randomUUID().toString(),
+                    receipt(verifying, pay, "a", "PAID"))).get(5, java.util.concurrent.TimeUnit.SECONDS))
+                    .isEqualTo(NoticeLedger.Result.CONFIRMED);
+            assertThat(ledger.snapshot(verifying).status()).isEqualTo("PAID_PENDING_ISSUE");
+            assertThat(eventCount(verifying)).isOne();
+        } finally {
+            recovery.shutdown();
+            confirmation.stop();
+        }
     }
 
     /**
@@ -241,7 +321,8 @@ class PaymentLedgerIT {
                 Duration.ofMillis(250), Duration.ofSeconds(5), Duration.ofSeconds(2)), new SimpleMeterRegistry(), 2, 4);
         var recovery = new PaymentRecovery(db, direct, confirmation, channel,
                 new PaymentLookupGate(db, new ReconcileBudget(settings.reconcile(), System::nanoTime), settings),
-                tx.getTransactionManager(), settings, 1, Duration.ofSeconds(1));
+                tx.getTransactionManager(), settings, com.bethere.admission.BreakerConfiguration.Bypass.INSTANCE,
+                1, Duration.ofSeconds(1));
         try {
             recovery.reconcile();
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
@@ -445,22 +526,39 @@ class PaymentLedgerIT {
                 .doCallRealMethod().when(box).markPublished(anyList());
         var messages = mock(BusinessMessages.class);
         var captured = new java.util.concurrent.CopyOnWriteArrayList<PaymentConfirmed>();
+        var blocked = new java.util.concurrent.atomic.AtomicBoolean(true);
         when(messages.sendPaymentConfirmed(any(), eq(false))).thenAnswer(call -> {
+            if (blocked.getAndSet(false)) {
+                return com.bethere.order.lock.OrderLockProducer.SendResult.BREAKER_REJECTED;
+            }
             captured.add(call.getArgument(0));
             return com.bethere.order.lock.OrderLockProducer.SendResult.CONFIRMED;
         });
         var mq = new com.bethere.order.lock.LockDeliveryProperties("", "topic", "producer", "consumer",
                 Duration.ofSeconds(1), 2, 2, Duration.ofSeconds(1));
-        var publisher = new PaymentOutboxPublisher(box, messages, boxSettings(), mq, new SimpleMeterRegistry());
+        var meters = new SimpleMeterRegistry();
+        var publisher = new PaymentOutboxPublisher(box, messages, boxSettings(), mq, meters);
         publisher.start();
         try {
             publisher.scan();
-            verify(box, timeout(5000)).markPublished(java.util.List.of(eventId));
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(
+                    () -> assertThat(meters.get("bethere.payment.outbox.send").tag("outcome", "breaker_rejected")
+                            .counter().count()).isOne());
+            assertThat(published(eventId)).isFalse();
+            assertThat(db.sql("SELECT publish_failures FROM ticket_payment_outbox WHERE event_id=?").param(eventId)
+                    .query(Integer.class).single()).isZero();
+            db.sql(due).param(eventId).update();
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                publisher.scan();
+                verify(box).markPublished(java.util.List.of(eventId));
+            });
             assertThat(outbox.claim(eventId)).isFalse();
             assertThat(published(eventId)).isFalse();
             db.sql(due).param(eventId).update();
-            publisher.scan();
-            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> published(eventId));
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> {
+                publisher.scan();
+                return published(eventId);
+            });
             assertThat(captured).hasSize(2);
             assertThat(captured.getFirst()).isEqualTo(captured.getLast());
             assertThat(eventCount(id)).isOne();

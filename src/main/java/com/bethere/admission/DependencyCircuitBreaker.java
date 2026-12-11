@@ -20,8 +20,9 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
      * 一次完成的调用及结果。
      * @param time 完成时的单调时刻
      * @param success 实际调用是否成功
+     * @param recoveryEvidence 此类操作是否能证明写入链路恢复
      */
-    private record Sample(long time, boolean success) {
+    private record Sample(long time, boolean success, boolean recoveryEvidence) {
     }
 
     /** 正常阶段窗口内实际完成的调用。 */
@@ -50,6 +51,8 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
     private int issued;
     /** 本轮已成功试探数。 */
     private int succeeded;
+    /** 当前熔断含有实际写入失败，需要同类操作证明恢复。 */
+    private boolean requireRecoveryEvidence;
 
     /**
      * 创建一个独立依赖熔断器。
@@ -93,7 +96,17 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
      * @return 可用于实际调用的许可
      */
     @Override
-    public synchronized Optional<Permit> tryAcquire() {
+    public Optional<Permit> tryAcquire() {
+        return tryAcquire(true);
+    }
+
+    /**
+     * 辅助读取即使不能关闭熔断，也可在冷却后使用共享试探位置推进恢复。
+     * @param recoveryEvidence 是否能验证写入成功
+     * @return 当轮调用许可或本地拒绝
+     */
+    @Override
+    public synchronized Optional<Permit> tryAcquire(boolean recoveryEvidence) {
         long now = clock.getAsLong();
         if (state == State.OPEN && now - openedAt >= cooldown) {
             transition(State.HALF_OPEN, now);
@@ -104,7 +117,14 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
         if (state == State.HALF_OPEN) {
             issued++;
         }
-        return Optional.of(new CallPermit(state, round));
+        return Optional.of(new CallPermit(state, round, recoveryEvidence));
+    }
+
+    /** @return 快速拒绝是否仍生效，不推迟半开转换 */
+    @Override
+    public synchronized boolean rejecting() {
+        return (state == State.OPEN && clock.getAsLong() - openedAt < cooldown)
+                || (state == State.HALF_OPEN && issued == probes);
     }
 
     /**
@@ -119,12 +139,17 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
     /**
      * 记录本轮实际调用并判断是否转换阶段。
      * @param successful 当前依赖结果
+     * @param recoveryEvidence 实际操作是否能证明写入恢复
      */
-    private void record(boolean successful) {
+    private void record(boolean successful, boolean recoveryEvidence) {
         long now = clock.getAsLong();
         if (state == State.HALF_OPEN) {
             if (!successful) {
+                requireRecoveryEvidence |= recoveryEvidence;
                 transition(State.OPEN, now);
+            } else if (requireRecoveryEvidence && !recoveryEvidence) {
+                // 读到已有义务可唤起真实发送，读取不占住后续发送试探名额。
+                issued--;
             } else if (++succeeded == probes) {
                 transition(State.CLOSED, now);
             }
@@ -135,11 +160,13 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
                 failures--;
             }
         }
-        samples.addLast(new Sample(now, successful));
+        samples.addLast(new Sample(now, successful, recoveryEvidence));
         if (!successful) {
             failures++;
         }
         if (samples.size() >= minimum && failures * 100 >= (long) samples.size() * failurePercent) {
+            requireRecoveryEvidence = samples.stream()
+                    .anyMatch(sample -> !sample.success() && sample.recoveryEvidence());
             transition(State.OPEN, now);
         }
     }
@@ -163,6 +190,8 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
         failures = 0;
         if (next == State.OPEN) {
             openedAt = now;
+        } else if (next == State.CLOSED) {
+            requireRecoveryEvidence = false;
         }
     }
 
@@ -172,6 +201,8 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
         private final State phase;
         /** 锁票时的轮次。 */
         private final long acquiredRound;
+        /** 本次操作能否证明写入路径恢复。 */
+        private final boolean recoveryEvidence;
         /** 是否已报告结果或归还。 */
         private boolean finished;
 
@@ -179,10 +210,12 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
          * 保存锁票时的信息。
          * @param phase 依赖阶段
          * @param acquiredRound 放行轮次
+         * @param recoveryEvidence 是否能证明实际写入恢复
          */
-        private CallPermit(State phase, long acquiredRound) {
+        private CallPermit(State phase, long acquiredRound, boolean recoveryEvidence) {
             this.phase = phase;
             this.acquiredRound = acquiredRound;
+            this.recoveryEvidence = recoveryEvidence;
         }
 
         /**
@@ -202,9 +235,17 @@ public final class DependencyCircuitBreaker implements CircuitBreaker {
         public void complete(boolean dependencyResponded) {
             synchronized (DependencyCircuitBreaker.this) {
                 if (!finished && acquiredRound == round) {
-                    record(dependencyResponded);
+                    record(dependencyResponded, recoveryEvidence);
                 }
                 finished = true;
+            }
+        }
+
+        /** @return 尚未开始的调用是否因切入新一轮暂停而失去许可 */
+        @Override
+        public boolean revoked() {
+            synchronized (DependencyCircuitBreaker.this) {
+                return acquiredRound != round && state != State.CLOSED;
             }
         }
 

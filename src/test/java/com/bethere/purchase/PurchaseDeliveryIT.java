@@ -195,6 +195,13 @@ final class PurchaseDeliveryIT {
     /** 读取真实死信，手动触发独立的冷却扫描。 */
     @Autowired
     private com.bethere.order.lock.LockDeadLetters deadLetters;
+    /** 发送与死信读共用的实装熔断器。 */
+    @Autowired
+    @org.springframework.beans.factory.annotation.Qualifier("rocketMqBreaker")
+    private com.bethere.admission.CircuitBreaker mqBreaker;
+    /** 同一发送组件暴露的支付事件入口。 */
+    @Autowired
+    private com.bethere.messaging.BusinessMessages paymentMessages;
     /** 生成带原始资格的签名消息。 */
     @Autowired
     private PurchaseHandoff signer;
@@ -591,6 +598,9 @@ final class PurchaseDeliveryIT {
         long session = publish(2);
         UUID request = UUID.randomUUID();
         long originalOffset = deadLetterEndOffset();
+        deadLetters.scan();
+        assertThat(meters.get("bethere.dependency.operations").tag("operation", "dlq_route")
+                .tag("outcome", "responded").counter().count()).isPositive();
         double exhausted = observationCount("message_redelivery_exhausted");
         double recovered = observationCount("message_exhaustion_recovered");
         var withhold = new AtomicBoolean(true);
@@ -607,6 +617,18 @@ final class PurchaseDeliveryIT {
         await().pollInterval(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(25))
                 .until(() -> deadLetterEndOffset() > originalOffset);
         assertThat(queries.findForUser(901, request)).isEmpty();
+        // 在 Broker 已实际写入死信而应用尚未读取时注入发送故障样本。
+        for (int n = 0; n < 8 && !mqBreaker.rejecting(); n++) {
+            mqBreaker.tryAcquire().orElseThrow().complete(false);
+        }
+        assertThat(mqBreaker.rejecting()).isTrue();
+        deadLetters.scan();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM lock_dead_letter WHERE request_id=UUID_TO_BIN(?)",
+                Long.class, request.toString())).isZero();
+        var event = new com.bethere.payment.PaymentConfirmed("blocked-fixture", 1, 1, "test", "a", "tx", 18_000,
+                java.math.BigDecimal.ONE);
+        assertThat(paymentMessages.sendPaymentConfirmed(event, true))
+                .isEqualTo(OrderLockProducer.SendResult.BREAKER_REJECTED);
         await().pollInterval(Duration.ofMillis(300)).atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
             deadLetters.scan();
             assertThat(jdbc.queryForObject(

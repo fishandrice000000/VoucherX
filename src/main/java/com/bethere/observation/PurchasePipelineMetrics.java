@@ -38,6 +38,17 @@ public final class PurchasePipelineMetrics implements TicketMetrics {
         registry.counter("bethere.mq.business", "kind", label, "action", action, "result", result).increment();
     }
 
+    /**
+     * 按有限的业务操作标签记录共享熔断器边界的实际结果或本地拒绝。
+     * @param dependency 实际依赖名
+     * @param operation 固定业务操作名
+     * @param outcome 已应答、调用失败或拒绝
+     */
+    public void recordDependencyOperation(String dependency, String operation, String outcome) {
+        registry.counter("bethere.dependency.operations", "dependency", dependency, "operation", operation,
+                "outcome", outcome).increment();
+    }
+
     /** 记录两个依赖各自的状态切换。 */
     private static final Logger LOGGER = LoggerFactory.getLogger(PurchasePipelineMetrics.class);
     /** 依赖最近一次已观察的阶段。 */

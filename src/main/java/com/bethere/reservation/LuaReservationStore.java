@@ -22,7 +22,7 @@ import org.springframework.stereotype.Component;
 import com.bethere.session.SessionVersion;
 import com.bethere.session.TimeWindow;
 import com.bethere.admission.CircuitBreaker;
-import com.bethere.admission.DependencyCircuitBreaker;
+import org.springframework.beans.factory.annotation.Qualifier;
 import com.bethere.admission.RedisRateLimitStore;
 import com.bethere.purchase.PurchaseRequestConflictException;
 import com.bethere.purchase.SubmitPurchaseCommand;
@@ -60,7 +60,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     private final String script;
     /** 服务器脚本缓存所用的 SHA-1。 */
     private final String digest;
-    /** 新预占使用的独立熔断器。 */
+    /** 该实例全部 Redis 业务使用的熔断器。 */
     private final CircuitBreaker breaker;
     /** 不含客户端重放的 Redis 连接工厂。 */
     private final RedisClient client;
@@ -78,14 +78,16 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     private final PurchasePipelineMetrics metrics;
 
     /**
-     * 装载脚本并初始化独立熔断器，首次实际调用时才连接 Redis。
-     * @param properties Redis 连接、令牌及熔断配置
+     * 装载脚本并关联实例共用熔断器，首次实际调用时才连接 Redis。
+     * @param properties Redis 连接与令牌配置
+     * @param breaker Redis 全部业务命令共用的熔断器
      * @param clock 服务端时钟
      * @param metrics 入口指标
      * @throws IOException 脚本资源无法打开
      * @throws NoSuchAlgorithmException 无法计算脚本摘要
      */
-    LuaReservationStore(RedisPurchaseProperties properties, Clock clock, PurchasePipelineMetrics metrics)
+    LuaReservationStore(RedisPurchaseProperties properties, Clock clock, PurchasePipelineMetrics metrics,
+            @Qualifier("redisBreaker") CircuitBreaker breaker)
             throws IOException, NoSuchAlgorithmException {
         this.properties = properties;
         this.clock = clock;
@@ -98,10 +100,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
             script = new String(source, StandardCharsets.UTF_8);
             digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(source));
         }
-        breaker = properties.breakerEnabled()
-                ? new DependencyCircuitBreaker(properties.breakerWindow(), properties.breakerCooldown(),
-                        properties.breakerMinimum(), properties.breakerFailurePercent(), properties.breakerProbes())
-                : com.bethere.admission.BreakerConfiguration.Bypass.INSTANCE;
+        this.breaker = breaker;
         if (properties.enabled()) {
             RedisURI endpoint = RedisURI.create(properties.uri());
             endpoint.setTimeout(properties.timeout());
@@ -143,6 +142,9 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
         if (redisServerId == null || redisServerId.isBlank() || command.sessionId() != version.sessionId()) {
             return PurchaseReservationResult.Problem.VERSION_NOT_READY;
         }
+        if (!properties.enabled()) {
+            return PurchaseReservationResult.Problem.CONNECTION_FAILED;
+        }
         Optional<CircuitBreaker.Permit> acquired = breaker.tryAcquire();
         metrics.recordBreakerState(Operation.NEW_RESERVATION, breaker.state());
         if (experiment != null) {
@@ -152,6 +154,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
         }
         if (acquired.isEmpty()) {
             metrics.recordBreakerRejection(Operation.NEW_RESERVATION);
+            metrics.recordDependencyOperation("redis", "reserve", "breaker_rejected");
             return PurchaseReservationResult.Problem.BREAKER_OPEN;
         }
         try (var permit = acquired.orElseThrow()) {
@@ -162,6 +165,11 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
             } catch (RedisException failure) {
                 report(permit, started, CallOutcome.CONNECTION_FAILED);
                 return PurchaseReservationResult.Problem.CONNECTION_FAILED;
+            }
+            if (permit.revoked()) {
+                metrics.recordBreakerRejection(Operation.NEW_RESERVATION);
+                metrics.recordDependencyOperation("redis", "reserve", "breaker_rejected");
+                return PurchaseReservationResult.Problem.BREAKER_OPEN;
             }
             try {
                 boolean lose = experiment != null && experiment.targets("lose-reservation", command.requestId());
@@ -222,6 +230,7 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
      */
     private void report(CircuitBreaker.Permit permit, long started, CallOutcome outcome) {
         permit.complete(outcome == CallOutcome.RESPONDED);
+        metrics.recordDependencyOperation("redis", "reserve", outcome.name());
         metrics.recordCall(Operation.NEW_RESERVATION, permit.phaseAtAcquisition(), outcome,
                 java.time.Duration.ofNanos(System.nanoTime() - started));
         metrics.recordBreakerState(Operation.NEW_RESERVATION, breaker.state());
@@ -739,10 +748,34 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
      * @throws ResultUnavailableException 连接或执行失败
      */
     String call(String... arguments) throws ResultUnavailableException {
-        try {
-            return execute(commands(), arguments);
-        } catch (RedisException failure) {
-            throw new ResultUnavailableException(failure);
+        if (!properties.enabled()) {
+            throw new ResultUnavailableException(new IllegalStateException("未配置购票 Redis 地址"));
+        }
+        String operation = arguments[0];
+        var acquired = breaker.tryAcquire();
+        metrics.recordBreakerState(Operation.NEW_RESERVATION, breaker.state());
+        if (acquired.isEmpty()) {
+            metrics.recordDependencyOperation("redis", operation, "breaker_rejected");
+            throw new ResultUnavailableException(new IllegalStateException("Redis 业务调用已熔断"));
+        }
+        try (var permit = acquired.orElseThrow()) {
+            try {
+                var active = commands();
+                if (permit.revoked()) {
+                    metrics.recordDependencyOperation("redis", operation, "breaker_rejected");
+                    throw new ResultUnavailableException(new IllegalStateException("Redis 业务调用已熔断"));
+                }
+                String answer = execute(active, arguments);
+                permit.complete(true);
+                metrics.recordDependencyOperation("redis", operation, "responded");
+                return answer;
+            } catch (RedisException failure) {
+                permit.complete(false);
+                metrics.recordDependencyOperation("redis", operation, "failed");
+                throw new ResultUnavailableException(failure);
+            } finally {
+                metrics.recordBreakerState(Operation.NEW_RESERVATION, breaker.state());
+            }
         }
     }
 

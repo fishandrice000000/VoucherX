@@ -97,6 +97,7 @@ class OverloadProofTest(unittest.TestCase):
 
     def test_other_payment_failures_do_not_qualify_even_with_a_queue_counter(self):
         for status, body in ((503, {"code": "PAYMENT_BUSY", "reason": "PREPARATION_CONNECTION"}),
+                             (503, {"code": "PAYMENT_BUSY", "reason": "CHANNEL_CIRCUIT_OPEN"}),
                              (504, {"code": "PAYMENT_RESULT_UNKNOWN"}), (0, {}), (500, {})):
             with self.subTest(status=status):
                 calls = copy.deepcopy(self.calls)

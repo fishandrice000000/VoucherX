@@ -14,8 +14,8 @@ import signal
 import threading
 import time
 
-from bt_drive_http import Client, log
-from bt_plan import arrivals, http_timeouts, write_json
+from bt_drive_http import Client, log, until
+from bt_plan import FAST_RUN_PROFILE, arrivals, http_timeouts, issue_observation_seconds, write_json
 
 
 NS = 10**9
@@ -84,16 +84,21 @@ class Evidence:
         self.thread.join()
 
 
-def split_rows(rows, workers):
+def partition_rows(rows, workers):
     """按分路交替分配，每个原号及派生动作由同一进程处理。"""
-    parts = [[] for _ in range(workers)]
     lanes = Counter()
     for row in rows:
         lane = row["action"]
         if lane not in ("purchase", "gate"):
             raise ValueError(f"容量场不支持主动作 {lane}")
-        parts[lanes[lane] % workers].append(row)
+        yield lanes[lane] % workers, row
         lanes[lane] += 1
+
+
+def split_rows(rows, workers):
+    parts = [[] for _ in range(workers)]
+    for index, row in partition_rows(rows, workers):
+        parts[index].append(row)
     return parts
 
 
@@ -124,8 +129,9 @@ async def dispatch(exp, rows, epoch, stop):
 
 
 def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version, slots):
-    from bt_drive import Experiment
+    from bt_drive import Experiment, mark_readiness
 
+    deferred = rows is None
     os.sched_setaffinity(0, {cpu})
     port_range = tuple(map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()))
     reserve = sum(slots.values())
@@ -134,7 +140,9 @@ def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version,
     nofile = limit_files(reserve + 256)
     evidence = Evidence(out)
     client = Client(url, out, capacity_slots=slots, source_ip=source, evidence=evidence, timeouts=http_timeouts(t))
-    exp = Experiment(client, None, t, session, version, out, warm_session=warm_session, evidence=evidence)
+    exp = None if deferred else Experiment(
+        client, None, t, session, version, out, warm_session=warm_session, evidence=evidence
+    )
     info = dict(cpu=cpu, cpus=sorted(os.sched_getaffinity(0)), pid=os.getpid(),
                 sourceAddress=source, openFiles=nofile, ephemeralPortRange=list(port_range), slotLimits=slots,
                 sourceSocketReserve=reserve, httpTimeoutsMs=client.timeouts)
@@ -144,12 +152,31 @@ def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version,
     gc.set_threshold(20_000, 20, 20)
     try:
         async def run():
+            nonlocal exp, rows
             try:
                 # WSL 的源地址绑定可能同步等待。首批预绑只准备本地 socket，不连接平台。
+                timing = {}
+                if deferred:
+                    mark_readiness(timing, "bindingStarted")
+                    pipe.send(("bindingStarted", timing["bindingStarted"]))
                 begin = time.monotonic()
                 await client.http.prepare_source_sockets(reserve)
                 info["sourceSocketPrepareSeconds"] = time.monotonic() - begin
-                pipe.send(info)
+                if deferred:
+                    mark_readiness(timing, "bindingFinished")
+                    pipe.send(("bindingFinished", timing["bindingFinished"]))
+                    plan, bound_session, bound_warm_session, bound_version = pipe.recv()
+                    index = WORKER_CPUS.index(cpu)
+                    with plan.open() as stream:
+                        parts = partition_rows((json.loads(line) for line in stream), len(WORKER_CPUS))
+                        rows = [row for assigned, row in parts if assigned == index]
+                    exp = Experiment(client, None, t, bound_session, bound_version, out,
+                                     warm_session=bound_warm_session, evidence=evidence)
+                    gc.collect()
+                    gc.freeze()
+                    mark_readiness(timing, "ready")
+                    info["readiness"] = timing
+                pipe.send(("ready", info))
                 epoch, stop = pipe.recv()
                 pipe.close()
                 exp.deadline = stop + 30 * NS
@@ -170,22 +197,25 @@ def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version,
             out / "result.tmp",
             dict(
                 info,
-                plannedPrimaries=dict(Counter(r["action"] for r in rows)),
+                plannedPrimaries=dict(Counter(r["action"] for r in rows or ())),
                 laneStats=stats,
                 evidenceDropped=dict(evidence.dropped),
                 evidenceErrors=evidence.errors,
-                driverErrors=exp.failures,
+                driverErrors=exp.failures if exp else [],
                 sourceBinds=client.http.sources.stats() if client.http.sources else None,
-                unresolved=sorted(exp.unresolved),
-                lastPaymentSentNs=exp.latest_payment_sent_ns,
+                unresolved=sorted(exp.unresolved) if exp else [],
+                lastPaymentSentNs=exp.latest_payment_sent_ns if exp else 0,
             ),
         )
         (out / "result.tmp").replace(out / "result.json")
-    if exp.failures or evidence.dropped or evidence.errors:
+    if (exp and exp.failures) or evidence.dropped or evidence.errors:
         raise RuntimeError("发压进程存在执行或原件写入错误")
 
 
-async def workers(out, t, rows, url, session, warm_session, version, slots, start_info):
+async def workers(out, t, rows, url, session, warm_session, version, slots, start_info, *,
+                  prepare_fixtures=None, readiness=None):
+    from bt_drive import mark_readiness
+
     if set(os.sched_getaffinity(0)) != set(WORKER_CPUS):
         raise ValueError(f"容量发压需要 CPU {WORKER_CPUS}，实际为 {sorted(os.sched_getaffinity(0))}")
     ctx = multiprocessing.get_context("spawn")
@@ -194,8 +224,16 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
     warm = t["load"]["warmupSeconds"]
     formal = t["load"]["formalSeconds"]
     valley = t["load"]["valleySeconds"]
+    preparation = None
+    timing = readiness["driver"] if readiness else None
+    worker_timing = {}
+    plan_sent = False
     try:
-        for cpu, source, part in zip(WORKER_CPUS, SOURCE_IPS, split_rows(rows, len(WORKER_CPUS))):
+        if timing is not None:
+            mark_readiness(timing, "started")
+            timing["workers"] = worker_timing
+        parts = [None] * len(WORKER_CPUS) if prepare_fixtures else split_rows(rows, len(WORKER_CPUS))
+        for cpu, source, part in zip(WORKER_CPUS, SOURCE_IPS, parts):
             path = out / "workers" / f"cpu{cpu}"
             path.mkdir(parents=True)
             pipe, child = ctx.Pipe()
@@ -211,20 +249,47 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
             finally:
                 child.close()
             running.append((cpu, path, pipe, process))
-        deadline = time.monotonic() + WORKER_READY_TIMEOUT_SECONDS
+        binding_deadline = time.monotonic() + WORKER_READY_TIMEOUT_SECONDS
+        ready_deadline = binding_deadline
+        if prepare_fixtures:
+            mark_readiness(timing, "workersStarted")
+            preparation = asyncio.create_task(prepare_fixtures())
         while len(ready) != len(running):
             for cpu, _, pipe, process in running:
                 if process.exitcode is not None:
                     raise RuntimeError(f"CPU {cpu} 驱动就绪前退出 {process.exitcode}")
-                if cpu not in ready and pipe.poll():
-                    ready[cpu] = pipe.recv()
-                    if ready[cpu]["cpus"] != [cpu]:
-                        raise ValueError(f"CPU {cpu} 驱动亲和性不符 {ready[cpu]}")
-            if time.monotonic() >= deadline:
+                while cpu not in ready and pipe.poll():
+                    kind, payload = pipe.recv()
+                    if kind in ("bindingStarted", "bindingFinished") and preparation is not None:
+                        worker_timing.setdefault(cpu, {})[kind] = payload
+                        continue
+                    if kind != "ready" or (preparation is not None and not plan_sent):
+                        raise ValueError(f"CPU {cpu} 驱动就绪回执阶段不符 {kind}")
+                    if payload["cpus"] != [cpu]:
+                        raise ValueError(f"CPU {cpu} 驱动亲和性不符 {payload}")
+                    ready[cpu] = payload
+                    if preparation is not None:
+                        if "bindingFinished" not in worker_timing.get(cpu, {}):
+                            raise ValueError(f"CPU {cpu} 驱动就绪前未确认源地址预绑")
+                        worker_timing[cpu]["ready"] = payload["readiness"]["ready"]
+            if preparation is not None:
+                if time.monotonic() >= binding_deadline and any(
+                    "bindingFinished" not in worker_timing.get(cpu, {}) for cpu in WORKER_CPUS
+                ):
+                    raise TimeoutError("未收到两个容量发压进程的源地址预绑回执")
+                if not plan_sent and preparation.done():
+                    session, version, warm_session = preparation.result()
+                    start_info["prepStartNs"] = readiness["fixture"]["started"]["atNs"]
+                    mark_readiness(timing, "planReady")
+                    ready_deadline = time.monotonic() + WORKER_READY_TIMEOUT_SECONDS
+                    for _, _, pipe, _ in running:
+                        pipe.send((out / "plan.jsonl", session, warm_session, version))
+                    plan_sent = True
+            if (preparation is None or plan_sent) and time.monotonic() >= ready_deadline:
                 raise TimeoutError("未收到两个容量发压进程的就绪回执")
             await asyncio.sleep(0.02)
 
-        prepared = time.time_ns()
+        prepared = mark_readiness(timing, "joined") if timing is not None else time.time_ns()
         epoch = prepared + (warm + 2) * NS
         stop = epoch + (formal + valley) * NS
         write_json(
@@ -254,6 +319,8 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
         )
         for _, _, pipe, _ in running:
             pipe.send((epoch, stop))
+        if timing is not None:
+            mark_readiness(timing, "released")
 
         # 一路异常退出时，另一路继续按冻结时钟发完和排空。
         deadline = time.monotonic() + warm + formal + valley + 50
@@ -261,15 +328,29 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
             if time.monotonic() > deadline:
                 raise TimeoutError("容量发压进程未在截止后完成排空")
             await asyncio.sleep(0.10)
+        if timing is not None:
+            mark_readiness(timing, "workersExited")
+            await until(stop)
+    except BaseException as exc:
+        if timing is not None:
+            timing["error"] = repr(exc)
+        raise
     finally:
+        if timing is not None:
+            mark_readiness(timing, "workerCleanupStarted")
+        if preparation is not None and not preparation.done():
+            preparation.cancel()
         for _, _, pipe, process in running:
             pipe.close()
             if process.is_alive():
                 process.terminate()
+        for _, _, _, process in running:
             process.join(timeout=5)
             if process.is_alive():
                 process.kill()
                 process.join()
+        if preparation is not None:
+            await asyncio.gather(preparation, return_exceptions=True)
         # 子进程不改动同一文件。各自已写的行保序归并，失败时仍保留分片。
         complete = bool(running) and all(process.exitcode == 0 for _, _, _, process in running)
         worker_rows = []
@@ -288,19 +369,41 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
                             shutil.copyfileobj(stream, dst)
                         if complete:
                             source.unlink()
+        if timing is not None:
+            mark_readiness(timing, "workerCleanupFinished")
     return worker_rows
 
 
+def add_fixture_overlap(readiness):
+    fixture = readiness["fixture"]
+    if "finished" not in fixture:
+        return
+    timing = readiness["driver"]
+    overlap = timing.setdefault("fixtureOverlap", {})
+    for cpu, worker_times in timing.get("workers", {}).items():
+        if not {"bindingStarted", "bindingFinished"} <= worker_times.keys():
+            continue
+        start = max(fixture["started"], worker_times["bindingStarted"], key=lambda stamp: stamp["monotonicNs"])
+        end = min(fixture["finished"], worker_times["bindingFinished"], key=lambda stamp: stamp["monotonicNs"])
+        if start["monotonicNs"] < end["monotonicNs"]:
+            overlap[cpu] = dict(
+                started=start, finished=end, durationNs=end["monotonicNs"] - start["monotonicNs"]
+            )
+
+
 async def run(raw, t, args):
-    from bt_drive import fixtures, issue_commit_window
+    from bt_drive import fixtures, issue_commit_window, mark_readiness, measured_fixtures
     from bt_fixture import Stores
 
     loop = asyncio.get_running_loop()
     owner = asyncio.current_task()
     loop.add_signal_handler(signal.SIGTERM, owner.cancel)
+    readiness = None
     try:
         out = raw / "client"
         out.mkdir()
+        if t.get("runProfile") == FAST_RUN_PROFILE:
+            readiness = dict(fixture={}, driver={})
         slots = dict(SLOTS)
         for lane, override in (("purchase", args.purchase_inflight), ("payment", args.payment_inflight)):
             if override is not None:
@@ -308,25 +411,45 @@ async def run(raw, t, args):
         if t["capacity"]["stage"] == "calibration":
             from bt_capacity_drive_calibration import calibrate
 
-            await calibrate(out, t, slots)
+            calibration = readiness.setdefault("calibration", {}) if readiness else None
+            if calibration is not None:
+                mark_readiness(calibration, "started")
+            try:
+                await calibrate(out, t, slots)
+            finally:
+                if calibration is not None:
+                    mark_readiness(calibration, "finished")
         rows = list(arrivals(t))
         url = os.environ["BT_BASE_URL"]
         stores = Stores()
-        d = Client(url, out, slots=t["load"]["maxInflight"], timeouts=http_timeouts(t))
-        try:
-            start = time.time_ns()
-            session, version, warm_session = await fixtures(d, stores, t, rows)
-        finally:
-            d.close()
-        (out / "witness.jsonl").touch(exist_ok=False)
-        with (out / "plan.jsonl").open("x") as stream:
-            for row in rows:
-                log(stream, row)
-        stats = await workers(out, t, rows, url, session, warm_session, version, slots, dict(prepStartNs=start))
+        start_info = {}
+
+        async def prepare():
+            d = Client(url, out, slots=t["load"]["maxInflight"], timeouts=http_timeouts(t))
+            try:
+                if readiness:
+                    ids = await measured_fixtures(d, stores, t, rows, readiness["fixture"])
+                else:
+                    start_info["prepStartNs"] = time.time_ns()
+                    ids = await fixtures(d, stores, t, rows)
+            finally:
+                d.close()
+            (out / "witness.jsonl").touch(exist_ok=False)
+            with (out / "plan.jsonl").open("x") as stream:
+                for row in rows:
+                    log(stream, row)
+            return ids
+
+        if readiness:
+            stats = await workers(out, t, rows, url, None, None, None, slots, start_info,
+                                  prepare_fixtures=prepare, readiness=readiness)
+        else:
+            session, version, warm_session = await prepare()
+            stats = await workers(out, t, rows, url, session, warm_session, version, slots, start_info)
         errors = [f"CPU {r.get('cpu')} 驱动退出 {r['exitCode']}" for r in stats if r["exitCode"] != 0]
         errors.extend(error for r in stats for error in r["result"].get("driverErrors", ()))
         last_send = max((r["result"].get("lastPaymentSentNs", 0) for r in stats), default=0)
-        observation = await issue_commit_window(stores, last_send)
+        observation = await issue_commit_window(stores, last_send, issue_observation_seconds(t))
         write_json(
             out / "drain.json",
             dict(
@@ -339,4 +462,12 @@ async def run(raw, t, args):
         if errors:
             raise RuntimeError(errors[:3])
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        if readiness:
+            mark_readiness(readiness["driver"], "cleanupStarted")
+        try:
+            loop.remove_signal_handler(signal.SIGTERM)
+        finally:
+            if readiness:
+                add_fixture_overlap(readiness)
+                mark_readiness(readiness["driver"], "cleanupFinished")
+                write_json(out / "readiness.json", readiness)

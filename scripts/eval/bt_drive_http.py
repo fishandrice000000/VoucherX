@@ -111,7 +111,7 @@ class Http:
         if self.sources:
             self.sources.replace_closed()
 
-    async def request(self, method, path, headers, body, clock, stop):
+    async def request(self, method, path, headers, body, clock, stop, *, before_send=None):
         while self.idle:
             reader, writer = self.idle.pop()
             if not reader.at_eof():
@@ -126,6 +126,8 @@ class Http:
         try:
             raw = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
             head = f"{method} {path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n"
+            if before_send:
+                await before_send()
             if self.source_ip:
                 wire = (head + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode() + raw
                 clock["socketReadyNs"] = time.time_ns()
@@ -253,6 +255,8 @@ class Client:
         headers=None,
         primary=False,
         stop=None,
+        before_send=None,
+        record_cancelled=False,
     ):
         identity = row["actionId"] if primary else row["actionId"] + "/" + action
         if not primary:
@@ -315,14 +319,25 @@ class Client:
             if self.capacity:
                 self.inflight[actual_lane] += 1
                 self.peaks[actual_lane] = max(self.peaks[actual_lane], self.inflight[actual_lane])
+            cancelled = None
             try:
                 if self.capacity:
                     async with asyncio.timeout(timeout_ms / 1000):
                         status, reply, server = await self.http.request(method, path, headers, body, clock, stop)
+                elif record_cancelled:
+                    async with asyncio.timeout(timeout_ms / 1000):
+                        status, reply, server = await self.http.request(
+                            method, path, headers, body, clock, stop, before_send=before_send
+                        )
                 else:
                     status, reply, server = await asyncio.wait_for(
                         self.http.request(method, path, headers, body, clock, stop), timeout_ms / 1000
                     )
+            except asyncio.CancelledError as exc:
+                if not record_cancelled:
+                    raise
+                cancelled = exc
+                status, reply, server = 0, {"error": "CancelledError"}, None
             except (OSError, asyncio.TimeoutError, EOFError, ValueError) as exc:
                 status, reply, server = 0, {"error": type(exc).__name__}, None
                 if self.capacity:
@@ -339,8 +354,10 @@ class Client:
                 body=reply,
                 serverReceivedAt=server,
                 omitted=clock["sentNs"] is None,
-                connectionFailed=clock["sentNs"] is None and not reply.get("omitted"),
+                connectionFailed=clock["sentNs"] is None and not reply.get("omitted") and cancelled is None,
             )
+            if cancelled is not None:
+                result["cancelled"] = True
             if self.capacity:
                 result["socketReadyNs"] = clock.get("socketReadyNs")
             if (status == 202 and method == "POST" and path.endswith("/purchase-requests")
@@ -351,6 +368,8 @@ class Client:
             if receipt_to_send and clock["sentNs"] is not None:
                 result["receiptSent"] = True
             self.record("http", result)
+            if cancelled is not None:
+                raise cancelled
             return result
 
 

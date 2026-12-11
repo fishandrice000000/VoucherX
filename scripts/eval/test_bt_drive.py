@@ -13,6 +13,123 @@ from bt_plan import capacity_trial, http_timeouts, make_row, outbox_trial, trial
 
 
 class FixtureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gate_preparation_refills_a_slot_while_an_initial_order_is_pending(self):
+        from bt_fixture import GATE_PREPARE_INFLIGHT, prepare_gate_orders
+
+        limit = GATE_PREPARE_INFLIGHT
+        full = asyncio.Event()
+        refill = asyncio.Event()
+        release_initial = asyncio.Event()
+        release_slow = asyncio.Event()
+        started = []
+        active = set()
+        peak = 0
+
+        async def prepare(row, *, purchase_pace):
+            nonlocal peak
+            self.assertTrue(callable(purchase_pace))
+            started.append(row)
+            active.add(row)
+            peak = max(peak, len(active))
+            if len(active) == limit:
+                full.set()
+            try:
+                if row == 0:
+                    await release_slow.wait()
+                elif row < limit:
+                    await release_initial.wait()
+                else:
+                    self.assertIn(0, active)
+                    refill.set()
+            finally:
+                active.remove(row)
+
+        operation = asyncio.create_task(prepare_gate_orders(list(range(limit + 2)), prepare))
+        try:
+            await asyncio.wait_for(full.wait(), 2)
+            self.assertEqual(limit, len(started))
+            release_initial.set()
+            await asyncio.wait_for(refill.wait(), 2)
+            self.assertFalse(operation.done())
+        finally:
+            release_slow.set()
+            release_initial.set()
+            await operation
+        self.assertEqual(list(range(limit + 2)), started)
+        self.assertEqual(limit, peak)
+
+    async def test_failed_gate_order_cancels_the_entire_outstanding_set(self):
+        from bt_fixture import GATE_PREPARE_INFLIGHT, prepare_gate_orders
+
+        full = asyncio.Event()
+        blocked = asyncio.Event()
+        started, finished = set(), set()
+
+        async def prepare(row, *, purchase_pace):
+            started.add(row)
+            if len(started) == GATE_PREPARE_INFLIGHT:
+                full.set()
+            try:
+                if row == 0:
+                    await full.wait()
+                    raise ValueError("fixture failed")
+                await blocked.wait()
+            finally:
+                finished.add(row)
+
+        with self.assertRaisesRegex(ValueError, "fixture failed"):
+            await asyncio.wait_for(prepare_gate_orders(list(range(GATE_PREPARE_INFLIGHT + 1)), prepare), 2)
+        self.assertEqual(set(range(GATE_PREPARE_INFLIGHT)), started)
+        self.assertEqual(started, finished)
+
+    async def test_gate_purchase_pacer_spreads_retries_without_credit_for_idle_time(self):
+        from bt_fixture import GATE_PREPARE_PER_SECOND, GatePurchasePacer
+
+        now = 1.0
+        sends = []
+
+        async def sleep(delay):
+            nonlocal now
+            now += delay
+
+        async def send():
+            await pacer.before_send()
+            sends.append(now)
+
+        pacer = GatePurchasePacer()
+        with patch("bt_fixture.monotonic", side_effect=lambda: now), patch("bt_fixture.asyncio.sleep", sleep):
+            await asyncio.gather(send(), send())
+            now = 10.0
+            await asyncio.gather(send(), send())
+        interval = 1 / GATE_PREPARE_PER_SECOND
+        self.assertEqual([1.0, 1.0 + interval, 10.0, 10.0 + interval], sends)
+
+    async def test_fast_gate_fixture_preserves_original_retry_lookup_and_payment(self):
+        from bt_fixture import prepare_order
+
+        trial = trial_config("bt-002", 1)
+        row = make_row(trial, "gate", 0, 0, "formal")
+        locked = dict(id=1, purchaseRequestId=row["requestId"], status="AWAITING_PAYMENT")
+        issued = dict(locked, status="ISSUED", ticketId=7)
+        client = AsyncMock()
+        client.call.side_effect = [
+            dict(status=503, body={}),
+            dict(status=202, body={}),
+            dict(status=200, body=dict(order=locked)),
+            dict(status=200, body={}),
+            dict(status=200, body=dict(order=issued)),
+        ]
+        pace = AsyncMock()
+        with patch("bt_fixture.asyncio.sleep") as sleep:
+            self.assertEqual(issued, await prepare_order(client, row, 3, True, purchase_pace=pace))
+        calls = client.call.await_args_list
+        self.assertEqual(["prepare-post-0", "prepare-post-1", "prepare-get-0", "prepare-pay", "prepare-get-1"],
+                         [call.args[1] for call in calls])
+        self.assertEqual([{"requestId": row["requestId"]}] * 2, [call.args[4] for call in calls[:2]])
+        self.assertEqual([pace, pace, None, None, None], [call.kwargs.get("before_send") for call in calls])
+        self.assertTrue(all(call.kwargs["record_cancelled"] for call in calls))
+        self.assertEqual([0.25] * 3, [call.args[0] for call in sleep.await_args_list])
+
     async def test_fixture_waits_for_a_late_lock_without_submitting_again(self):
         from bt_fixture import prepare_order
 
@@ -39,6 +156,38 @@ class FixtureTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_fixture_http_retains_its_actual_send_and_action(self):
+        row = make_row(trial_config("bt-002", 1), "gate", 0, 0, "fixture")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"BT_AUTH_SECRET": "offline"}):
+            out = Path(tmp)
+            d = Client("http://127.0.0.1", out)
+            started = asyncio.Event()
+            waiting = asyncio.Event()
+
+            async def reply(method, path, headers, body, clock, stop, *, before_send):
+                await before_send()
+                clock["sentNs"] = 100
+                started.set()
+                await waiting.wait()
+
+            d.http.request = reply
+            pace = AsyncMock()
+            task = asyncio.create_task(d.call(row, "prepare-post-0", "POST", "/fixture",
+                                              before_send=pace, record_cancelled=True))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                d.close()
+            event = json.loads((out / "http.jsonl").read_text())
+            action = json.loads((out / "actions.jsonl").read_text())
+            self.assertTrue(event["cancelled"])
+            self.assertEqual(100, event["sentNs"])
+            self.assertEqual(action["actionId"], event["actionId"])
+            pace.assert_awaited_once()
+
     async def test_receipt_round_trip_is_limited_to_the_same_original_and_actor(self):
         from bt_drive_http import PURCHASE_RECEIPT
         from unittest.mock import AsyncMock
@@ -328,6 +477,28 @@ class PaymentObservationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([70 * NS, 80 * NS], [c.args[0] for c in wait.await_args_list])
             self.assertEqual(80 * NS, obs["deadlineNs"])
             exp.d.call.assert_not_awaited()
+
+    async def test_fast_issue_observation_requires_a_read_started_after_updated_deadline(self):
+        from bt_drive import Experiment, NS
+        from bt_plan import FAST_RUN_PROFILE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stores = AsyncMock()
+            stores.mock_status.side_effect = [{"lastPaidAt": t} for t in ("10", "20", "20")]
+            trial = trial_config("bt-002", 1, run_profile=FAST_RUN_PROFILE)
+            exp = Experiment(AsyncMock(), stores, trial, 1, 1, Path(tmp))
+            self.addCleanup(exp.witness.close)
+            self.addCleanup(exp.outcomes.close)
+            exp.latest_payment_sent_ns = 12 * NS
+            timestamps = [tick * NS for tick in (41, 43, 43, 46, 50, 53)]
+            with patch("bt_drive.time.time_ns", side_effect=timestamps), patch("bt_drive.until") as wait:
+                observation = await exp.wait_for_issue_commits()
+            self.assertEqual([42 * NS, 50 * NS], [c.args[0] for c in wait.await_args_list])
+            self.assertEqual(dict(
+                lastPaymentSentNs=12 * NS, lastChannelPaidNs=20 * NS, deadlineNs=50 * NS,
+                observedNs=53 * NS, channelReadStartedNs=50 * NS, channelReadFinishedNs=53 * NS,
+            ), observation)
+            self.assertEqual(3, stores.mock_status.await_count)
 
     async def test_recovery_deadline_uses_actual_matching_proxy_close(self):
         from bt_drive import observed_wire_release

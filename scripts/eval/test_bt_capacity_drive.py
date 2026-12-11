@@ -1,6 +1,7 @@
 """容量驱动的夹具隔离、冻结时钟、HTTP 分路和校准审计回归。"""
 
 import asyncio
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -9,14 +10,58 @@ import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from bt_capacity_drive import Evidence, SLOTS, dispatch, split_rows
+from bt_capacity_drive import Evidence, SLOTS, WORKER_CPUS, add_fixture_overlap, dispatch, split_rows, workers
 from bt_capacity_drive_calibration import audit, load
-from bt_drive import Experiment, fixtures
+from bt_drive import Experiment, fixtures, mark_readiness
 from bt_drive_http import Client, Http, log
-from bt_plan import arrivals, capacity_trial, make_row
+from bt_plan import FAST_RUN_PROFILE, arrivals, capacity_trial, make_row, trial_config
 
 
 class CapacityFixtureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fast_gate_reserve_is_independent_of_warmup_and_hot_inventory(self):
+        cases = (
+            (capacity_trial("calibration", 300, 1, run_profile=FAST_RUN_PROFILE), True, True),
+            (trial_config("bt-002", 1, run_profile=FAST_RUN_PROFILE), False, True),
+            (trial_config("bt-003", 1, run_profile=FAST_RUN_PROFILE), False, True),
+            (trial_config("bt-002", 3, run_profile=FAST_RUN_PROFILE), False, False),
+        )
+        for trial, separate_warmup, fast_gate in cases:
+            with self.subTest(trial=trial["batch"], fast=fast_gate), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                d = Mock(out=out)
+                stores = AsyncMock()
+                f = trial["fixtures"]
+                initial = f"{f['buckets']} {f['quantity']} {int(f['omitBuckets'])} 1"
+                reads = [initial]
+                if fast_gate:
+                    reads.append("128 10000 0 1")
+                if separate_warmup:
+                    reads.extend((initial, initial))
+                stores.sql.side_effect = reads
+                gates = [make_row(trial, "gate", i, offset, phase)
+                         for i, (offset, phase) in enumerate(((-90_000_000, "warmup"), (0, "formal"), (180_000_000, "valley")))]
+                bought = make_row(trial, "purchase", 0, 0, "formal")
+                with (
+                    patch("bt_drive.publish", AsyncMock(side_effect=[1, 2, 3])) as publish,
+                    patch("bt_drive.wait_for_admission", AsyncMock()),
+                    patch("bt_drive.prepare_order", AsyncMock(return_value={
+                        "id": 10, "paymentDeadline": "2026-01-01T00:00:00Z", "ticketId": 20,
+                    })) as prepare,
+                ):
+                    hot, _, warm = await fixtures(d, stores, trial, [bought, *gates])
+                gate_publish, = [call for call in publish.await_args_list if call.args[2] == "gate"]
+                self.assertEqual((10_000 if fast_gate else 128, 128), gate_publish.args[3:])
+                self.assertNotIn(gates[0]["expectedSessionId"], (hot, warm))
+                self.assertEqual(3, prepare.await_count)
+                self.assertEqual(fast_gate, all("purchase_pace" in call.kwargs for call in prepare.await_args_list))
+                receipt = json.loads((out / "fixtures.json").read_text())
+                if fast_gate:
+                    self.assertEqual(10_000, receipt["gateInventory"]["quantity"])
+                    self.assertEqual(3, receipt["preparedGateTickets"])
+                else:
+                    self.assertNotIn("gateInventory", receipt)
+                self.assertNotIn("expectedTicketId", bought)
+
     async def test_inventory_placement_and_revalidation(self):
         for stage in ("reference", "calibration"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
@@ -206,6 +251,159 @@ class CapacityDispatchTests(unittest.IsolatedAsyncioTestCase):
         a, b = split_rows(rows, 2)
         self.assertEqual(rows[0:2] + rows[4:6] + rows[8:10] + rows[12:14], a)
         self.assertEqual(rows[2:4] + rows[6:8] + rows[10:12], b)
+
+
+class CapacityReadinessTests(unittest.IsolatedAsyncioTestCase):
+    def fake_processes(self, out):
+        processes = {}
+        pending = deque()
+        ctx = Mock()
+
+        def pipe():
+            parent, child = Mock(), Mock()
+            pending.append(parent)
+            return parent, child
+
+        def process(target, args):
+            cpu, part, sessions = args[1], args[6], args[7:10]
+            self.assertIsNone(part)
+            self.assertEqual((None, None, None), sessions)
+            parent = pending.popleft()
+            proc = Mock(exitcode=None)
+            timings, incoming = {}, deque()
+
+            def binding_finished():
+                mark_readiness(timings, "bindingFinished")
+                incoming.append(("bindingFinished", timings["bindingFinished"]))
+
+            def start():
+                mark_readiness(timings, "bindingStarted")
+                incoming.append(("bindingStarted", timings["bindingStarted"]))
+
+            def send(message):
+                if len(message) == 4:
+                    self.assertFalse((out / "run.json").exists())
+                    plan, hot, warm, version = message
+                    self.assertTrue(plan.is_file())
+                    self.assertEqual((11, 12, 1), (hot, warm, version))
+                    mark_readiness(timings, "ready")
+                    incoming.append(("ready", dict(cpus=[cpu], openFiles=4096, readiness=timings)))
+                else:
+                    self.assertTrue((out / "run.json").is_file())
+                    proc.exitcode = 0
+
+            proc.start.side_effect = start
+            proc.is_alive.side_effect = lambda: proc.exitcode is None
+            proc.terminate.side_effect = lambda: setattr(proc, "exitcode", -15)
+            parent.poll.side_effect = lambda: bool(incoming)
+            parent.recv.side_effect = incoming.popleft
+            parent.send.side_effect = send
+            processes[cpu] = proc, parent, binding_finished
+            return proc
+
+        ctx.Pipe.side_effect = pipe
+        ctx.Process.side_effect = process
+        return ctx, processes
+
+    async def test_socket_preparation_overlaps_fixture_and_clock_waits_for_the_final_acks(self):
+        trial = capacity_trial("coarse", 150, 1, run_profile=FAST_RUN_PROFILE)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            ctx, procs = self.fake_processes(out)
+            readiness = dict(fixture={}, driver={})
+
+            async def prepare():
+                self.assertEqual(set(WORKER_CPUS), set(procs))
+                self.assertTrue(all(proc.start.called for proc, _, _ in procs.values()))
+                mark_readiness(readiness["fixture"], "started")
+                for _, parent, complete in procs.values():
+                    parent.send.assert_not_called()
+                    complete()
+                (out / "plan.jsonl").touch()
+                mark_readiness(readiness["fixture"], "finished")
+                return 11, 1, 12
+
+            with (
+                patch("bt_capacity_drive.os.sched_getaffinity", return_value=set(WORKER_CPUS)),
+                patch("bt_capacity_drive.multiprocessing.get_context", return_value=ctx),
+                patch("bt_capacity_drive.until", AsyncMock()) as until,
+            ):
+                receipts = await workers(out, trial, [], "http://127.0.0.1", None, None, None,
+                                         SLOTS, {}, prepare_fixtures=prepare, readiness=readiness)
+            add_fixture_overlap(readiness)
+            run = json.loads((out / "run.json").read_text())
+            until.assert_awaited_once_with(run["stopNs"])
+            self.assertEqual([0, 0], [receipt["exitCode"] for receipt in receipts])
+            self.assertEqual(run["prepStartNs"], readiness["fixture"]["started"]["atNs"])
+            timing = readiness["driver"]
+            self.assertEqual(run["preparedNs"], timing["joined"]["atNs"])
+            self.assertLessEqual(timing["released"]["atNs"], run["warmupStartNs"])
+            for cpu, times in timing["workers"].items():
+                self.assertGreater(timing["fixtureOverlap"][cpu]["durationNs"], 0)
+                self.assertGreaterEqual(times["ready"]["atNs"], timing["planReady"]["atNs"])
+                self.assertLessEqual(times["ready"]["atNs"], run["preparedNs"])
+
+    async def test_failed_fixture_reaps_both_unreleased_workers_and_keeps_receipts(self):
+        trial = capacity_trial("coarse", 150, 1, run_profile=FAST_RUN_PROFILE)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            ctx, procs = self.fake_processes(out)
+            readiness = dict(fixture={}, driver={})
+
+            async def prepare():
+                for _, _, complete in procs.values():
+                    complete()
+                with (out / "http.jsonl").open("w") as stream:
+                    stream.write('{"phase":"fixture"}\n')
+                raise ValueError("fixture stopped")
+
+            with (
+                patch("bt_capacity_drive.os.sched_getaffinity", return_value=set(WORKER_CPUS)),
+                patch("bt_capacity_drive.multiprocessing.get_context", return_value=ctx),
+                self.assertRaisesRegex(ValueError, "fixture stopped"),
+            ):
+                await workers(out, trial, [], "http://127.0.0.1", None, None, None,
+                              SLOTS, {}, prepare_fixtures=prepare, readiness=readiness)
+            self.assertFalse((out / "run.json").exists())
+            self.assertEqual('{"phase":"fixture"}\n', (out / "http.jsonl").read_text())
+            self.assertEqual([-15, -15], [r["exitCode"]
+                                          for r in json.loads((out / "driver-workers.json").read_text())])
+            for proc, parent, _ in procs.values():
+                parent.send.assert_not_called()
+                proc.terminate.assert_called_once()
+                proc.join.assert_called_once()
+
+    async def test_bind_timeout_cancels_preparation_without_releasing_either_worker(self):
+        trial = capacity_trial("coarse", 150, 1, run_profile=FAST_RUN_PROFILE)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            ctx, procs = self.fake_processes(out)
+            readiness = dict(fixture={}, driver={})
+            idle = asyncio.Event()
+            closed = asyncio.Event()
+            clock = Mock(wraps=time)
+            clock.monotonic.return_value = 0
+
+            async def prepare():
+                try:
+                    clock.monotonic.return_value = 241
+                    await idle.wait()
+                finally:
+                    closed.set()
+
+            with (
+                patch("bt_capacity_drive.os.sched_getaffinity", return_value=set(WORKER_CPUS)),
+                patch("bt_capacity_drive.multiprocessing.get_context", return_value=ctx),
+                patch("bt_capacity_drive.time", clock),
+                self.assertRaisesRegex(TimeoutError, "预绑回执"),
+            ):
+                await workers(out, trial, [], "http://127.0.0.1", None, None, None,
+                              SLOTS, {}, prepare_fixtures=prepare, readiness=readiness)
+            self.assertTrue(closed.is_set())
+            self.assertFalse((out / "run.json").exists())
+            for proc, parent, _ in procs.values():
+                parent.send.assert_not_called()
+                proc.join.assert_called_once()
 
 
 class CapacityCalibrationTests(unittest.TestCase):

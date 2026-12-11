@@ -11,8 +11,13 @@ from pathlib import Path
 import resource
 import time
 from bt_drive_http import Client, log, until
-from bt_fixture import Stores, prepare_order, publish, payment_window, finish_payment_drain, wait_for_admission
-from bt_plan import PAYMENT_TIMEOUT_KEY, arrivals, http_timeouts, make_row, outbox_trial, trial_config, write_json
+from bt_fixture import (
+    Stores, finish_payment_drain, payment_window, prepare_gate_orders, prepare_order, publish, wait_for_admission,
+)
+from bt_plan import (
+    FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY, PAYMENT_TIMEOUT_KEY, arrivals, fast_gate_fixtures, http_timeouts,
+    issue_observation_seconds, make_row, outbox_trial, trial_config, write_json,
+)
 
 NS = 10**9
 FOLLOW_SLOTS = 512
@@ -68,6 +73,11 @@ async def inventory(stores, session, fixture):
 
 
 async def fixtures(d, stores, t, rows):
+    prep = [r for r in rows if r["action"] in ("gate", "pending-get", "issued-get", "payment")]
+    gate_rows = [r for r in prep if r["action"] == "gate"]
+    fast_gate = fast_gate_fixtures(t)
+    if fast_gate and len(gate_rows) > GATE_FIXTURE_QUANTITY:
+        raise ValueError("冻结验票到达数超过背景专场夹具库存")
     await stores.seed(t)
     f = t["fixtures"]
     capacity = t.get("capacity")
@@ -78,19 +88,23 @@ async def fixtures(d, stores, t, rows):
         warm_session = await publish(d, t, "warmup", f["quantity"], f["buckets"])
         if warm_session == hot:
             raise ValueError("容量场预热与正式场次的数据库 ID 重合")
-    prep = [r for r in rows if r["action"] in ("gate", "pending-get", "issued-get", "payment")]
-    bg = (
-        await publish(d, t, "gate", max(128, sum(r["action"] == "gate" for r in prep)), 128)
-        if any(r["action"] == "gate" for r in prep)
-        else None
-    )
+    gate_quantity = GATE_FIXTURE_QUANTITY if fast_gate else max(128, len(gate_rows))
+    bg = await publish(d, t, "gate", gate_quantity, 128) if gate_rows else None
+    gate_inventory = None
+    if fast_gate and bg is not None:
+        if bg in (hot, warm_session):
+            raise ValueError("验票夹具占用了购票场次库存")
+        gate_inventory = await inventory(stores, bg, dict(buckets=128, quantity=gate_quantity, omitBuckets=False))
     # 先出票，待支付原单最后准备。准入前按各自实际截止复核。
     prep.sort(key=lambda r: r["action"] in ("payment", "pending-get"))
     by_id = {}
 
-    async def one(r):
+    async def one(r, *, purchase_pace=None):
         s = bg if r["action"] == "gate" else hot
-        o = await prepare_order(d, r, s, r["action"] in ("gate", "issued-get"))
+        options = {"purchase_pace": purchase_pace} if purchase_pace else {}
+        o = await prepare_order(d, r, s, r["action"] in ("gate", "issued-get"), **options)
+        if purchase_pace and not o.get("ticketId"):
+            raise ValueError(f"背景验票原单未获取已出票 ID {r['requestId']}")
         bind = dict(
             expectedOrderId=o["id"],
             expectedPaymentDeadline=o["paymentDeadline"],
@@ -100,12 +114,17 @@ async def fixtures(d, stores, t, rows):
         r.update(bind)
         by_id[r["requestId"]] = bind
 
+    if fast_gate and gate_rows:
+        await prepare_gate_orders(gate_rows, one)
+        prep = [r for r in prep if r["action"] != "gate"]
     for pos in range(0, len(prep), 32):
         await asyncio.gather(*(one(r) for r in prep[pos : pos + 32]))
     for r in rows:
         if r["action"] == "recovery":
             r.update(by_id[r["requestId"]])
     receipt = dict(sessionId=hot, gateSessionId=bg, **hot_inventory)
+    if gate_inventory is not None:
+        receipt.update(gateInventory=gate_inventory, preparedGateTickets=len(gate_rows))
     if capacity:
         if bg in (hot, warm_session):
             raise ValueError("验票夹具占用了容量场购票库存")
@@ -123,18 +142,40 @@ async def fixtures(d, stores, t, rows):
     return hot, receipt["version"], warm_session
 
 
-async def issue_commit_window(stores, last_send):
-    """依据最后实发与渠道最后实收保留 60 秒出票观察窗口。"""
+def mark_readiness(timing, key):
+    timing[key] = dict(atNs=time.time_ns(), monotonicNs=time.monotonic_ns())
+    return timing[key]["atNs"]
+
+
+async def measured_fixtures(d, stores, t, rows, timing):
+    mark_readiness(timing, "started")
+    try:
+        result = await fixtures(d, stores, t, rows)
+    except BaseException as exc:
+        timing["error"] = repr(exc)
+        raise
+    finally:
+        mark_readiness(timing, "finished")
+    return result
+
+
+async def issue_commit_window(stores, last_send, seconds=60):
+    """按付款实际起发和到账中较晚者计算出票观察截止，渠道晚到账延长窗口。"""
+    strict = seconds != 60
     while True:
+        read_started = time.time_ns() if strict else None
         value = (await stores.mock_status())["lastPaidAt"]
         last_paid = int(Decimal(value) * NS)
-        deadline = max(last_send, last_paid) + 60 * NS
+        deadline = max(last_send, last_paid) + seconds * NS
         observed = time.time_ns()
-        if observed >= deadline:
-            return dict(
+        if observed >= deadline and (not strict or read_started >= deadline):
+            receipt = dict(
                 lastPaymentSentNs=last_send, lastChannelPaidNs=last_paid,
                 deadlineNs=deadline, observedNs=observed,
             )
+            if strict:
+                receipt.update(channelReadStartedNs=read_started, channelReadFinishedNs=observed)
+            return receipt
         await until(deadline)
 
 
@@ -296,8 +337,11 @@ class Experiment:
 
     async def wait_for_issue_commits(self):
         """派生付款均已结束。按最后一次实发与渠道最后实收留足观察期，迟到实收延长观察。"""
-        last_send = max((r["sentNs"] for r in self.payments.values() if r.get("sentNs")), default=0)
-        return await issue_commit_window(self.stores, last_send)
+        seconds = issue_observation_seconds(self.t)
+        last_send = self.latest_payment_sent_ns if seconds != 60 else max(
+            (r["sentNs"] for r in self.payments.values() if r.get("sentNs")), default=0
+        )
+        return await issue_commit_window(self.stores, last_send, seconds)
 
     async def pay(self, r, order, primary=False, planned=None, stop=None):
         act = "payment" if primary else "pay"
@@ -314,7 +358,7 @@ class Experiment:
         )
         if self.evidence is None:
             self.payments[r["requestId"]] = resp
-        elif resp.get("sentNs"):
+        if resp.get("sentNs"):
             self.latest_payment_sent_ns = max(self.latest_payment_sent_ns, resp["sentNs"])
         return resp
 
@@ -482,7 +526,8 @@ async def execute(args):
         validate_capacity_trial(t)
         return await run(raw, t, args)
     expected = trial_config(t["batch"], t["trial"], t["kind"], t["case"],
-                            three_quarter_purchase=t["load"].get("purchaseSampling") == "three-of-four-by-phase")
+                            three_quarter_purchase=t["load"].get("purchaseSampling") == "three-of-four-by-phase",
+                            run_profile=t.get("runProfile"))
     if t.get("paymentContract") == "outbox-v1":
         expected = outbox_trial(expected, async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"])
     if t != expected:
@@ -490,6 +535,9 @@ async def execute(args):
     rows = list(arrivals(t))
     out = raw / "client"
     out.mkdir()
+    readiness = dict(fixture={}, driver={}) if t.get("runProfile") == FAST_RUN_PROFILE else None
+    if readiness:
+        mark_readiness(readiness["driver"], "started")
     url = os.environ["BT_BASE_URL"]
     slots = t["load"]["maxInflight"]
     purchase_slots = args.purchase_inflight or slots
@@ -504,8 +552,12 @@ async def execute(args):
     stores = Stores()
     exp = None
     try:
-        start = time.time_ns()
-        session, version, _ = await fixtures(d, stores, t, rows)
+        if readiness:
+            session, version, _ = await measured_fixtures(d, stores, t, rows, readiness["fixture"])
+            start = readiness["fixture"]["started"]["atNs"]
+        else:
+            start = time.time_ns()
+            session, version, _ = await fixtures(d, stores, t, rows)
         exp = Experiment(d, stores, t, session, version, out)
         if t["kind"] == "directed":
             from bt_fixture_cases import run_case
@@ -531,10 +583,12 @@ async def execute(args):
             from bt_drive_parallel import calibrate
 
             calibrate(formal, out / "calibration", session, t["load"]["formalSeconds"])
-        prepared = time.time_ns()
+        prepared = mark_readiness(readiness["driver"], "joined") if readiness else time.time_ns()
         warm_epoch = prepared + 1_000_000_000 + t["load"]["warmupSeconds"] * NS
         exp.stop = warm_epoch
         exp.deadline = warm_epoch + 30 * NS
+        if readiness:
+            mark_readiness(readiness["driver"], "released")
         await exp.dispatch(warm, warm_epoch, warm_epoch)
         await until(warm_epoch)
         if b == "bt-004":
@@ -729,13 +783,20 @@ async def execute(args):
             ):
                 raise RuntimeError(f"单笔冒烟未取得期望结果 {expected}")
     finally:
-        if exp:
-            if exp.payment_window_task:
-                exp.payment_window_task.cancel()
-                await asyncio.gather(exp.payment_window_task, return_exceptions=True)
-            exp.witness.close()
-            exp.outcomes.close()
-        d.close()
+        if readiness:
+            mark_readiness(readiness["driver"], "cleanupStarted")
+        try:
+            if exp:
+                if exp.payment_window_task:
+                    exp.payment_window_task.cancel()
+                    await asyncio.gather(exp.payment_window_task, return_exceptions=True)
+                exp.witness.close()
+                exp.outcomes.close()
+            d.close()
+        finally:
+            if readiness:
+                mark_readiness(readiness["driver"], "cleanupFinished")
+                write_json(out / "readiness.json", readiness)
 
 
 def main():

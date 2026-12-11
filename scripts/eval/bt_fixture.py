@@ -12,6 +12,42 @@ import bt_mock
 from bt_plan import ORGANIZER, accounts, identifier
 
 
+GATE_PREPARE_INFLIGHT = 64
+GATE_PREPARE_PER_SECOND = 90
+
+
+class GatePurchasePacer:
+    """在每次真实购票起发前等候，慢调用和重投都不累积可突发额度。"""
+
+    def __init__(self):
+        self.send_lock = asyncio.Lock()
+        self.next_send = 0
+
+    async def before_send(self):
+        async with self.send_lock:
+            while (delay := self.next_send - monotonic()) > 0:
+                await asyncio.sleep(delay)
+            self.next_send = monotonic() + 1 / GATE_PREPARE_PER_SECOND
+
+
+async def prepare_gate_orders(rows, prepare):
+    """有空位即处理下一笔。任一原单失败时取消并回收同批尚未完成的任务。"""
+    remaining = iter(rows)
+    pacer = GatePurchasePacer()
+
+    async def fill_slot():
+        for row in remaining:
+            await prepare(row, purchase_pace=pacer.before_send)
+
+    tasks = [asyncio.create_task(fill_slot()) for _ in range(min(len(rows), GATE_PREPARE_INFLIGHT))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class Stores:
     def __init__(self):
         project = os.environ["BT_PROJECT"]
@@ -32,7 +68,15 @@ class Stores:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await proc.communicate(data.encode() if data else None)
+        try:
+            out, err = await proc.communicate(data.encode() if data else None)
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.communicate()
+            raise
         if proc.returncode:
             raise RuntimeError(f"{service} 查询失败: {err.decode(errors='replace')[:500]}")
         return out.decode().strip()
@@ -206,12 +250,15 @@ async def publish(d, t, label, qty, buckets):
     return session
 
 
-async def prepare_order(d, row, session, issue):
+async def prepare_order(d, row, session, issue, *, purchase_pace=None):
     r = dict(row, phase="fixture")
     rid = r["requestId"]
+    extra = {"record_cancelled": True} if purchase_pace else {}
+    purchase = dict(extra, before_send=purchase_pace) if purchase_pace else {}
     for seq in range(120):
         resp = await d.call(
-            r, f"prepare-post-{seq}", "POST", f"/api/sessions/{session}/purchase-requests", {"requestId": rid}
+            r, f"prepare-post-{seq}", "POST", f"/api/sessions/{session}/purchase-requests",
+            {"requestId": rid}, **purchase,
         )
         if resp["status"] in (200, 202):
             break
@@ -227,7 +274,7 @@ async def prepare_order(d, row, session, issue):
         if monotonic() >= deadline:
             break
         await asyncio.sleep(0.25)
-        resp = await d.call(r, f"prepare-get-{seq}", "GET", f"/api/purchase-requests/{rid}")
+        resp = await d.call(r, f"prepare-get-{seq}", "GET", f"/api/purchase-requests/{rid}", **extra)
         order = resp["body"].get("order") or {}
         if resp["status"] == 200 and order.get("purchaseRequestId") == rid:
             state = order["status"]
@@ -240,6 +287,7 @@ async def prepare_order(d, row, session, issue):
                     "POST",
                     f"/api/orders/{order['id']}/payments",
                     {"attemptId": r["attemptId"]},
+                    **extra,
                 )
                 if pay["status"] != 200:
                     raise ValueError((rid, pay["body"]))

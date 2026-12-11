@@ -6,6 +6,8 @@
 
 [健康 B 新默认值复测](bt-002-41.md)使用 AIMD 初始 180/s、上限 240/s、升速加 20/s、降速乘 0.70，计量、业务和性能均通过。正式起发原号最终出票 31,022 笔，较固定多 24 笔，较旧 AIMD 多 391 笔。
 
+[健康随机长窗正反序两对](bt-002-42-46.md)按 131701、131702 两种子各完成一对，四场计量有效。两场 AIMD 合计无硬保护，固定共 8 次。AIMD 的正式原号最终出票合计少 2,049 张，保留三场付款执行前过载和一场首次验票 P99 越线的证据。
+
 - [bt-002-1](raw/bt-002-1/archive-receipt.json)　prerun，WSL 作业 `btm-a68ec75dee84-009-a1-20261209T035931Z-pwEuCC`。
 
 - [bt-002-2](raw/bt-002-2/archive-receipt.json)　prerun，WSL 作业 `btm-a68ec75dee84-009-a2-20261209T053620Z-NTkexF`。
@@ -87,3 +89,13 @@
 - [bt-002-40](raw/bt-002-40/archive-receipt.json)　健康 B，AIMD 初始 180/s、上限 200/s。与 38 同制品复测，计量、业务和性能通过。
 
 - [bt-002-41](raw/bt-002-41/archive-receipt.json)　[健康 B 新 AIMD 单场复测](bt-002-41.md)，计量、业务和性能通过。
+
+- [bt-002-42](raw/bt-002-42/archive-receipt.json)　健康随机长窗，131701 固定。三次硬保护，付款执行前过载。
+
+- [bt-002-43](raw/bt-002-43/archive-receipt.json)　131701 AIMD 启动尝试。采集器端口占用，零发流。
+
+- [bt-002-44](raw/bt-002-44/archive-receipt.json)　健康随机长窗，131701 AIMD。无硬保护，付款执行前过载。
+
+- [bt-002-45](raw/bt-002-45/archive-receipt.json)　健康随机长窗，131702 AIMD。无硬保护，首次验票 P99 为 514.82 ms。
+
+- [bt-002-46](raw/bt-002-46/archive-receipt.json)　健康随机长窗，131702 固定。五次硬保护，付款执行前过载。

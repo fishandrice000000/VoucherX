@@ -72,6 +72,8 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 新购票令牌默认启用 AIMD，从 180/s 起步，最高 200/s，每次上调 20/s 或乘以 0.80 降速。切换到固定模式后默认补充 180/s。两种模式都使用 50 个令牌的桶，每 250 ms 采样，未结清占用达到 500 时当轮暂停新增预占。AIMD 在占用超过 120 且连续两个窗口的 Broker 发送确认量都超过首次裁决量时降速。每次乘性降速生效后，从触发该次降速的采样起再收集两个完整增长窗口，默认约 500 ms 后才可再次降速。窗口数由 `bethere.admission.growth-samples` 配置。
 
+正常放行时，最近两个完整窗口的未结清预占均不超过 60、至少一窗出现过载拒绝，且合计 Broker 发送确认量不超过合计首次锁票裁决量，AIMD 加性升速。硬保护或样本过期后的恢复要求每窗的发送确认量均不超过该窗首次锁票裁决量，且各窗未结清预占均不超过 60。固定模式同样逐窗判断恢复。两类判断的窗口数都由 `bethere.admission.resume-samples` 配置。
+
 ### 故障恢复与切换
 
 - 实际锁票组的 `%DLQ%<组名>` 是自动恢复来源。默认每 10 秒检查，冷却 60 秒，每轮最多 128 项，单实例每秒最多发送 16 次，每原号最多自动恢复 2 轮。对应 `bethere.purchase.dead-letter.` 下的 `scan-delay`、`cooldown`、`batch-size`、`rate-per-second`、`max-rounds`。超龄阈值为 `bethere.purchase.delivery.pending-alert-age`。

@@ -8,8 +8,9 @@ import java.util.List;
 public interface AimdRatePolicy {
 
     /**
-     * 积压达上限暂停，高且在连续新窗口中增长时乘性降速，低且稳定并出现过载拒绝时加性升速。
-     * 满足恢复条件后从保守速率重开。一次观察最多调整一次。
+     * 积压达上限暂停，高且在连续新窗口中增长时乘性降速。正常放行时，最近的完整窗口均处于低积压，
+     * 且合计发送确认量不超过合计首次裁决量并出现过载拒绝，才加性升速。从暂停恢复要求各窗均处于低积压，
+     * 且每窗发送确认量不超过该窗首次裁决量，满足后从保守速率重开。一次观察最多调整一次。
      *
      * @param currentRate Redis 已确认生效的每秒令牌补充数
      * @param paused 上一轮的入口暂停状态
@@ -20,11 +21,11 @@ public interface AimdRatePolicy {
     Decision decide(long currentRate, boolean paused, List<Window> consecutiveWindows, int growthWindowCount);
 
     /**
-     * 同一完整观察窗口的主库与入口计数。
+     * 同一完整观察窗口的 Redis 占用和进程内计数。
      *
-     * @param pending 窗口结束时已受理仍待处理的申请数
-     * @param accepted 本窗口内首次受理数，排除关闭与重放
-     * @param completed 本窗口内从待处理转成锁票终态的申请数
+     * @param pending 窗口结束时全局未结清的预占数
+     * @param accepted 本窗口内 Broker 发送确认计数增量
+     * @param completed 本窗口内首次锁票裁决计数增量
      * @param overloadRejections 因令牌或积压保护拒绝的新购票数，排除熔断和零名额
      */
     public record Window(long pending, long accepted, long completed, long overloadRejections) {

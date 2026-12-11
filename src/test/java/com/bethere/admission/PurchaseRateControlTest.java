@@ -22,6 +22,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.bethere.admission.AimdRatePolicy.Decision;
+import com.bethere.admission.AimdRatePolicy.Window;
 import com.bethere.admission.RedisRateLimitStore.AppliedRate;
 import com.bethere.admission.RedisRateLimitStore.RateUpdate;
 import com.bethere.observation.PurchaseProcessingMetrics;
@@ -40,7 +42,8 @@ final class PurchaseRateControlTest {
     }
 
     /**
-     * 两个高速增长窗口乘性降速，丢回执后重试同轮，积压超过上限后从保守值重开。
+     * 两个高速增长窗口乘性降速，丢回执后重试同轮，积压超过上限后从保守值重开，
+     * 正常放行时在两窗合计净流持平并出现过载拒绝后升速。
      * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
      */
     @Test
@@ -66,8 +69,9 @@ final class PurchaseRateControlTest {
         fixture.metrics.recordPurchase(PurchaseEvent.NO_QUOTA);
         fixture.sample(100, 90);
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 30));
+        fixture.sample(101, 90);
         fixture.metrics.recordPurchase(PurchaseEvent.OVERLOAD_REJECTION);
-        fixture.sample(100, 90);
+        fixture.sample(102, 92);
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(10, 40));
     }
 
@@ -125,6 +129,60 @@ final class PurchaseRateControlTest {
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(8, 50));
         fixture.sample(83, 3);
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 25));
+    }
+
+    /**
+     * 两个完整窗口确认量固定为 40 和 45。正常放行按合计净流判断升速，仍逐窗检查占用。
+     * @param scenario 测试报告中的场景名
+     * @param firstCompleted 前窗首次裁决量
+     * @param lastCompleted 后窗首次裁决量
+     * @param firstPending 前窗未结清预占数
+     * @param lastPending 后窗未结清预占数
+     * @param rejections 前窗过载拒绝数
+     * @param expectedRate 本轮应采用的每秒令牌补充数
+     */
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({
+            "前窗增长且合计持平, 37, 48, 60, 60, 1, 180",
+            "后窗增长且合计持平, 43, 42, 60, 60, 1, 180",
+            "合计净减一笔, 37, 49, 60, 60, 1, 180",
+            "合计净增一笔, 37, 47, 60, 60, 1, 160",
+            "前窗占用超线, 37, 48, 61, 60, 1, 160",
+            "后窗占用超线, 37, 48, 60, 61, 1, 160",
+            "没有过载拒绝, 37, 48, 60, 60, 0, 160"
+    })
+    void increasesOnlyWithLowBacklogDemandAndNonPositiveCombinedFlow(String scenario, long firstCompleted,
+            long lastCompleted, long firstPending, long lastPending, long rejections, long expectedRate) {
+        var policy = policyWithResumeSamples(2);
+        var windows = List.of(new Window(firstPending, 40, firstCompleted, rejections),
+                new Window(lastPending, 45, lastCompleted, 0));
+        assertThat(policy.decide(160, false, windows, 2)).isEqualTo(new Decision(expectedRate, false));
+    }
+
+    /**
+     * 配置使用三个完整窗口，两个窗口的合计即使满足条件也不升速。最新三个窗口满足条件时，
+     * 更旧的超线窗口不参与判断，步长受最高速率约束。
+     */
+    @Test
+    void increaseUsesOnlyTheConfiguredNumberOfCompleteWindows() {
+        var policy = policyWithResumeSamples(3);
+        var windows = List.of(new Window(61, 40, 40, 0),
+                new Window(57, 40, 43, 0),
+                new Window(57, 40, 40, 1),
+                new Window(60, 40, 37, 0));
+        assertThat(policy.decide(195, false, windows.subList(1, 3), 2)).isEqualTo(new Decision(195, false));
+        assertThat(policy.decide(195, false, windows, 4)).isEqualTo(new Decision(200, false));
+    }
+
+    /**
+     * 用部署默认阈值和速率配置构造策略，按测试改变恢复与升速使用的窗口数。
+     * @param resumeSamples 恢复和升速所需的连续完整窗口数
+     * @return 使用指定窗口数的 AIMD 策略
+     */
+    private BacklogAimdRatePolicy policyWithResumeSamples(int resumeSamples) {
+        var config = new PurchaseAdmissionProperties(PurchaseAdmissionProperties.Mode.AIMD,
+                Duration.ofMillis(250), Duration.ofSeconds(5), 500, 120, 60, resumeSamples, 2, 10, 200, 50, 20, 0.8);
+        return new BacklogAimdRatePolicy(config);
     }
 
     /**
@@ -245,6 +303,43 @@ final class PurchaseRateControlTest {
         fixture.sample(100, 90);
         assertThat(fixture.paused()).isFalse();
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 30));
+    }
+
+    /**
+     * 硬保护和过期暂停后，即使两个低占用窗口的合计净流不为正且有过载拒绝，
+     * 只要有一窗净流为正就继续暂停，之后需要连续两个逐窗稳定的窗口。
+     * @param adaptive 是否启用 AIMD
+     * @param expired 是否由样本过期触发暂停，为假时由硬保护触发
+     * @throws ResultUnavailableException 测试中的调速存储无法提供预期结果
+     */
+    @ParameterizedTest
+    @CsvSource({ "true,false", "true,true", "false,false", "false,true" })
+    void aGrowingWindowPreventsReopeningDespiteNonPositiveCombinedFlow(boolean adaptive, boolean expired)
+            throws ResultUnavailableException {
+        var fixture = new Fixture(adaptive);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        assertThat(fixture.paused()).isFalse();
+
+        if (expired) {
+            fixture.time.set(fixture.control.latestSnapshot().orElseThrow().validUntil());
+            fixture.sample(100, 80);
+        } else {
+            fixture.sample(100, 0);
+        }
+        assertThat(fixture.paused()).isTrue();
+
+        fixture.sample(110, 100);
+        fixture.metrics.recordPurchase(PurchaseEvent.OVERLOAD_REJECTION);
+        fixture.sample(120, 100);
+        assertThat(fixture.paused()).isTrue();
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(7, 100));
+        fixture.sample(120, 100);
+        assertThat(fixture.paused()).isTrue();
+        fixture.sample(120, 100);
+        assertThat(fixture.paused()).isFalse();
+        assertThat(fixture.applied.get()).isEqualTo(adaptive ? new AppliedRate(8, 30) : new AppliedRate(7, 100));
     }
 
     /**

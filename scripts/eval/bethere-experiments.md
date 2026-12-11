@@ -132,6 +132,8 @@ python3 -B scripts/remote-test/bt_capacity.py --state "$state" init --experiment
 
 现行 AIMD 首次降速需要连续两个窗口发送确认量大于首次裁决量，且最新未结清预占超过 120。每次乘性降速获 Redis 确认后，下一次降速从该次的触发采样开始重新收集 `growth-samples` 个完整窗口。在 `admission_control` 内用 `growthBaselineTick` 找到上次已确认降速的触发采样，用 `growthWindowCount` 取 `windows` 末尾可供降速判断的窗口。基线为 0 表示尚未确认过乘性降速。`decreaseTargetTick` 随写入记录该目标的降速触发采样，其他调速写入记为 0。同轮重试沿用原目标和触发采样。只有回执确认轮次与速率均匹配时才记录 `appliedDecreaseTick`。该值用于核对下一次判断的基线，重试先确认时也可在同轮判断中生效。
 
+核对现行 AIMD 正常放行中的升速时，取 `policyInputPaused=false` 且 `windows` 末尾满 `resume-samples` 个完整窗口的控制轮，默认为两个。各窗 `pending` 均须不超过 60，至少一窗 `rejected > 0`，且 `accepted` 合计不超过 `completed` 合计。合计持平也满足净流条件。目标速率在原生效速率上加 20/s，最高 200/s，以 Redis 回执确认实际生效。暂停恢复仍逐窗核对 `accepted <= completed` 和低占用，固定模式也遵守这一条件。
+
 ## 环境、故障与原件
 
 每场运行器生成随机项目名和私有凭据文件。部署端口由[实验 Compose](../remote-test/bt-compose.yaml)和[作业入口](../remote-test/bt_job.py)定义。平台 JVM 默认使用 256/768 MiB、4 个处理器；平台/平台库/Redis/MQ 绑定 4–7，驱动 8–9，采集和代理 10–11，Mock 20–21、渠道库 22–23。bt-010 四个发流进程各用 8、12、14、16 中的一个核，每进程 64 在途，CPU 18 校准回包。平台共享 18 个消费线程，普通池 32–40、验票池 0–4、渠道池 2–64。每场在 `runtime.json` 的 `requestedApp` 记录消费线程数和普通池上限，并与实际启动值核对。旧归档缺少这两个键时按 18 和 40 复算。共用业务主题的读写各 8 条队列。采集使用实际容器进程和 JVM 掩码、JVM flags、平台和渠道实际绑定配置。渠道池请求上限写入 `runtime.json`，评分按回执核对，早期未记录该项的归档按 16 个连接复算。

@@ -212,7 +212,7 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 
 ## BeThere 性能基线
 
-[健康实验 B](bethere-experiments.md#健康实验-b)复用逐场容量设施，对照固定 180/s 与从 180/s 起步、上限 200/s 的 AIMD。[健康随机长窗](bethere-experiments.md#健康随机长窗)列出冻结输入及核对 AIMD 每次乘性降速是否使用新窗口所需的逐轮字段。
+[健康实验 B](bethere-experiments.md#健康实验-b)复用逐场容量设施，对照固定 180/s 与从 180/s 起步、上限 200/s 的 AIMD。[健康随机长窗](bethere-experiments.md#健康随机长窗)列出冻结输入，以及按控制日志核对降速新窗口和正常升速合计净流所需的字段。
 
 [性能基线操作手册](bethere-capacity-baseline.md)列出参照、短校准、直接摸底、容量边界、五分钟长稳态、工作点和过载。入口见[冻结输入](bt_plan.py)、[选场规则](bt_capacity_sequence.py)、[容量驱动与连接预算](bt_capacity_drive.py)、[运行采样与行锁探针](../remote-test/bt_observe.py)、[容量评分](bt_capacity_score.py)和[单场运行与复算](../remote-test/bt_capacity.py)。
 

@@ -2,11 +2,13 @@
 
 import argparse
 from collections import Counter
+from datetime import datetime
 import json
+import subprocess
 from pathlib import Path
 
 from bt_final_plan import GROUPS, ORDER, identity
-from bt_score import jsonl
+from bt_score import distribution, jsonl, platform_events
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,6 +29,32 @@ def reduction(a, b):
     return f"{100 * (a - b) / a:.2f}%" if a and b is not None else "—"
 
 
+def hard_pause_metrics(directory, report):
+    """Derive protected intervals and distinguish failures from the controller's hard threshold."""
+    bounds = report["metrics"]["pauses"]["intervals"]
+    if not bounds:
+        return {"count": 0, "milliseconds": 0, "admissionRejected": 0}
+    publications = {}
+    rejects = []
+    cmd = ["rg", "-F", "-e", '"event":"admission_control"', "-e", '"event":"reserve_overload"', str(directory / "platform.log")]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as process:
+        for line in process.stdout:
+            event = json.loads(line.split("BETHERE_EVAL ", 1)[1])
+            if event["event"] == "admission_control":
+                for row in event["publications"]:
+                    publications[row["atNs"]] = event["detail"].get("hardProtection") is True
+            elif event["reason"] == "admission":
+                rejects.append((event["atNs"], event["requestId"]))
+        if process.wait() not in (0, 1):
+            raise OSError(f"Could not read hard-protection evidence in {directory}")
+    hard = [(start, end) for start, end in bounds
+            if any(protect and start <= time < end for time, protect in publications.items())]
+    by_request = report["originals"]
+    return {"count": len(hard), "milliseconds": sum((b - a) / 1e6 for a, b in hard),
+            "admissionRejected": sum(by_request.get(request, {}).get("phase") == "formal"
+                                     and any(a <= time < b for a, b in hard) for time, request in rejects)}
+
+
 def paired_rows(raw, group):
     chosen = {}
     for seed, arm in ORDER:
@@ -34,7 +62,10 @@ def paired_rows(raw, group):
             if loaded(directory / "decision.json").get("valid"):
                 report = loaded(directory / "report.json")
                 if report.get("valid"):
-                    chosen[seed, arm] = (directory.name, report["pairInputHash"], report["metrics"])
+                    metrics = report["metrics"]
+                    if group == 3:
+                        metrics["hardProtection"] = hard_pause_metrics(directory, report)
+                    chosen[seed, arm] = (directory.name, report["pairInputHash"], metrics)
                 break
     for seed in sorted({seed for seed, _ in ORDER}):
         a = chosen.get((seed, "A"))
@@ -52,18 +83,32 @@ def paired_rows(raw, group):
             bv = b_value.get("p99") if isinstance(b_value, dict) else b_value
             shown = [quantile(value) if isinstance(value, dict) else display(value) for value in values]
             yield f"| {seed} {order} | {label} | {shown[0]} | {shown[1]} | {reduction(av, bv)} |"
+        if group in (3, 4) and a and b:
+            issued_a = a[2]["cohort"]["issued"]
+            issued_b = b[2]["cohort"]["issued"]
+            percent = f"{100 * issued_b / issued_a:.2f}%" if issued_a else "—"
+            yield f"| {seed} {order} | 出票保留率 B/A | {issued_a} | {issued_b} | {percent} |"
 
 
 def observations(group, m):
     if group in (3, 4):
         cohort = m.get("cohort", {})
-        return (("正式实发", cohort.get("sent")), ("最终锁票", cohort.get("locked")),
-                ("5 秒内查见锁票", cohort.get("visibleWithin5s")), ("最终出票", cohort.get("issued")),
+        sent = cohort.get("sent")
+        within = 100 * cohort["visibleWithin5s"] / sent if sent else None
+        return (("正式实发", sent), ("最终锁票", cohort.get("locked")),
+                ("5 秒内查见锁票", cohort.get("visibleWithin5s")), ("5 秒内查见锁票 / 实发（%）", within),
+                ("最终出票", cohort.get("issued")),
                 ("正式窗锁票提交（含热身迟入）", m.get("lockedInWindow")), ("正式窗出票（含热身迟入）", m.get("issuedInWindow")),
                 ("成功查见锁票 P99", m.get("visibleLockMs")), ("成功锁票事务 P99", m.get("lockTxnMs")),
                 ("购票入口 P99", m.get("entryMs")), ("成功付款发起至出票 P99", m.get("firstPayToIssueMs")),
+                ("验票 P99", m.get("checkIn", {}).get("latencyMs")),
+                ("锁票排空毫秒", m.get("lockDrainMs")),
+                ("保护暂停次数", len(pauses) if (pauses := m.get("pauses", {}).get("intervals")) is not None else None),
                 ("保护暂停毫秒", m.get("pauses", {}).get("milliseconds")),
                 ("准入暂停拒绝", m.get("pauses", {}).get("admissionRejected")),
+                ("硬阈值暂停次数", m.get("hardProtection", {}).get("count")),
+                ("硬阈值暂停毫秒", m.get("hardProtection", {}).get("milliseconds")),
+                ("硬阈值暂停拒绝", m.get("hardProtection", {}).get("admissionRejected")),
                 ("库存等待采样命中", m.get("bucketWait", {}).get("samplesWithInventoryWait")))
     if group == 5:
         return (("实发新 POST", m.get("sent")), *(
@@ -73,15 +118,25 @@ def observations(group, m):
     return (("故障窗实发付款 POST", m.get("sent")), ("故障窗实际主动扣款调用", m.get("chargeCalls")),
             ("每万次实际付款 POST 对应的主动扣款调用", m.get("chargePer10000")),
             ("延迟命中且渠道见到的尝试", m.get("channelReceivesForInjected")),
+            ("开路区间合计毫秒", m.get("openMsInFault")),
+            ("本地开路拒绝 P99", m.get("openRejectLatencyMs")),
             ("所有阶段渠道实收", m.get("drained", {}).get("channelPaid")),
             ("所有阶段平台确认", m.get("drained", {}).get("confirmed")),
             ("所有阶段出票", m.get("drained", {}).get("issued")))
 
 
+def timestamp_ns(value):
+    return round(datetime.fromisoformat(value).timestamp() * 1e9)
+
+
+def component_events(directory, match):
+    return [event for event in platform_events(directory / "component.log", {"versions": [], "exportErrorLines": []})
+            if event["event"] in match]
+
+
 def directed_rows(path):
     rows = list(jsonl(path))
-    name = path.parent.name.split("-a")[:-1]
-    scenario = "-a".join(name)
+    scenario = path.parent.name.rsplit("-a", 1)[0]
     if scenario == "dual-lock":
         return {
             "原账号组": len(rows), "实际通过业务事务双预查": sum(r["prechecks"] >= 2 for r in rows),
@@ -101,13 +156,50 @@ def directed_rows(path):
             "唯一成功事件": sum(r["events"] for r in rows),
         }
     if scenario == "pool-isolation":
-        return dict(Counter(r["lane"] for r in rows))
+        pay = next(r for r in rows if r["lane"] == "payment")
+        lo, hi = (timestamp_ns(pay[key]) for key in ("holderStart", "holderEnd"))
+        events = [e for e in component_events(path.parent, ("lock_committed", "ticket_issued"))
+                  if lo <= e["atNs"] <= hi]
+        lock = {r["requestId"] for r in rows if r["lane"] == "lock"}
+        issue = {r["orderId"] for r in rows if r["lane"] == "issue"}
+        counts = Counter(r["lane"] for r in rows)
+        counts["锁票真实提交"] = sum(e.get("requestId") in lock for e in events)
+        counts["出票真实提交"] = sum(e.get("orderId") in issue for e in events)
+        return dict(counts)
+    commits = {e["requestId"]: e["atNs"] for e in component_events(path.parent, ("lock_committed",))}
+    if scenario == "mq-confirmation":
+        durations = [(commits[r["requestId"]] - timestamp_ns(r["brokerAcceptedAt"])) / 1e6 for r in rows]
+    elif scenario == "mq-redelivery":
+        durations = [(timestamp_ns(r["consumerCallbacksAfterCommit"][1])
+                      - timestamp_ns(r["consumerCallbacksAfterCommit"][0])) / 1e6 for r in rows]
+    else:
+        durations = [(commits[r["requestId"]] - timestamp_ns(r["consumerCallbacks"][0])) / 1e6 for r in rows]
     return {
+        "恢复或重投时长": distribution(durations),
         "读到本次故障位置": sum(r["hit"] for r in rows), "观察到最终原单": sum(bool(r["orderId"]) for r in rows),
         "净库存扣减": sum(2 - r["inventoryAfter"] for r in rows),
         "发布结果": dict(Counter(r["httpStatus"] for r in rows if "httpStatus" in r)),
         "死信最终状态": dict(Counter(r["brokerDeadLetter"]["state"] for r in rows if "brokerDeadLetter" in r)),
     }
+
+
+def timing_row(attempt):
+    phases = loaded(attempt / "deployment-phases.json")
+    run = loaded(attempt / "client/run.json")
+
+    def seconds(a, b):
+        return (b - a) / 1e9 if type(a) is int and type(b) is int and b >= a else None
+
+    def stage(a, b):
+        return seconds(phases.get(a), phases.get(b))
+
+    # 旧回收脚本的临时目录原子改名后保留 inode 的创建时间。
+    born = subprocess.run(["stat", "-c", "%W", str(attempt)], text=True, capture_output=True, check=False)
+    birth = int(born.stdout) if born.stdout.strip().isdigit() else 0
+    retrieved = seconds(birth * 10**9, attempt.stat().st_ctime_ns) if birth else None
+    values = [stage("restStart", "restEnd"), seconds(run.get("warmupStartNs"), run.get("stopNs")),
+              seconds(run.get("stopNs"), phases.get("driverEnd")), stage("checksStart", "exportEnd"), retrieved]
+    return f"| {attempt.name} | " + " | ".join(display(value) for value in values) + " |"
 
 
 def markdown(group, raw):
@@ -137,7 +229,12 @@ def markdown(group, raw):
     if group in (3, 4, 5, 6):
         lines += ["", "## 正式配对", "", "| 种子与顺序 | 指标 | A | B | (A−B)/A |",
                   "| --- | --- | ---: | ---: | ---: |", *paired_rows(raw, group),
-                  "", "降幅只在 A 大于零且两侧指标均存在时计算。两个独立种子逐对报告。"]
+                  "", "降幅只在 A 大于零且两侧指标均存在时计算。两个独立种子逐对报告。", "",
+                  "## 场次分段耗时（秒）", "",
+                  "| 场次 | 静置 | 发流窗口 | 停发至驱动结束 | 检查至导出结束 | 本地回收约值 |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: |",
+                  *(timing_row(attempt) for attempt in sorted(raw.glob("13*-a[1-4]"))), "",
+                  "发流为冻结的预热、正式和低谷窗口。实际送达及各分路迟发见每场报告。回收约值来自目标文件系统的目录创建秒与原子归档时的元数据时间。"]
     return "\n".join(lines) + "\n"
 
 

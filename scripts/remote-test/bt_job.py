@@ -549,7 +549,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     profile = ["--profile", "otel"] if use_otel else []
     experiment_b = t.get("capacity", {}).get("stage") == EXPERIMENT_B
     admission_profile = t.get("capacity", {}).get("admissionProfile")
-    if experiment_b:
+    if "final" in t:
+        admission_overrides = {}
+    elif experiment_b:
         admission = experiment_b_admission(admission_profile)
         # 历史短窗沿用其冻结值，长窗直接验证制品默认值。
         admission_overrides = {} if admission_profile == EXPERIMENT_B_LONG else admission
@@ -638,6 +640,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 gateway,
                 *(["--no-payment-proxy"] if direct else []),
                 *(["--fixture"] if t["kind"] == "directed" else []),
+                *(["--final-payment"] if t.get("final", {}).get("group") == 6 else []),
             )
             until(lambda: (raw / "proxy.ready").exists(), proxy)
             fast_phase("proxyReady")
@@ -697,6 +700,17 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             proxy_ready = json.loads((raw / "proxy.ready").read_text())
             payment_url = props["bethere.payment.channel-base-url"]
             callback_url = containers["mock-channel"]["callbackUrl"]
+            if "final" in t and not direct:
+                observed_timeout = platform_settings["settings"].get("bethere.payment.http.call-timeout")
+                if observed_timeout != t["app"]["bethere.payment.http.call-timeout"]:
+                    raise RuntimeError("Final channel timeout is not the frozen setting")
+                expected = "bethere.breaker.payment-channel.enabled"
+                if t["final"]["group"] == 6 and platform_settings["settings"].get(expected) != t["app"][expected]:
+                    raise RuntimeError("Final payment breaker differs from the intended arm")
+                if (payment_url != "http://127.0.0.1:28091"
+                        or not callback_url.endswith(":28092/api/payment-notifications")
+                        or proxy_ready["paymentHttpListeners"] != [28091, 28092]):
+                    raise RuntimeError("Final payment proxy is missing one direction")
             if direct:
                 if (containers["mock-channel"]["networkMode"] != "host"
                         or callback_url != "http://127.0.0.1:28089/api/payment-notifications"
@@ -745,10 +759,12 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 runtime["pids"][k] = pid
             if "capacity" in t:
                 runtime["procStatClockTicks"] = os.sysconf("SC_CLK_TCK")
-                expected_admission = dict(admission) if experiment_b else {
+                expected_admission = (
+                    {key: value for key, value in t["app"].items() if key.startswith("bethere.admission.")}
+                    if "final" in t else dict(admission) if experiment_b else {
                     "bethere.admission." + name: requested_app["bethere.admission." + name]
                     for name in ("fixed-rate", "token-capacity", "protection-limit")
-                }
+                })
                 expected_admission["bethere.admission.mode"] = requested_app["bethere.admission.mode"]
                 for key, value in expected_admission.items():
                     if str(platform_settings["settings"].get(key)) != str(value):
@@ -785,6 +801,10 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     write(frozen_environment, observed)
                     frozen_environment.replace(pair_environment)
                 write(raw / "pair-environment.json", observed)
+            if "final" in t:
+                from bt_final_run import verify_environment
+
+                verify_environment(raw, pair_environment, runtime, t)
             if replay is not None:
                 observed = replay_environment(runtime)
                 if observed != replay["environment"]:
@@ -914,10 +934,13 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         write(raw / "execution-errors.json", errors)
     report = raw / "report.json"
     fast_phase("scoreStart")
-    attempt(
-        "score", lambda: run(sys.executable, "-B", EVAL / "bt_score.py", "round", raw, "--output", report,
-                             *(["--capacity-summary", raw / "capacity-summary.json"] if "capacity" in t else []))
-    )
+    if "final" in t:
+        attempt("score", lambda: run(sys.executable, "-B", EVAL / "bt_final_score.py", raw, report))
+    else:
+        attempt(
+            "score", lambda: run(sys.executable, "-B", EVAL / "bt_score.py", "round", raw, "--output", report,
+                                 *(["--capacity-summary", raw / "capacity-summary.json"] if "capacity" in t else []))
+        )
     # scoreEnd 是评分完成后的诊断证据，评分只读取此点之前的阶段。
     fast_phase("scoreEnd")
     write(raw / "execution-errors.json", errors)

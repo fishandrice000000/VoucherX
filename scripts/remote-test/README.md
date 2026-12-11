@@ -141,3 +141,15 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 [长稳态单场 redo 容量对照](../eval/bethere-capacity-baseline.md#长稳态单场-redo-容量对照)用独立检查点和归档号重放已复核的长稳态输入，并归档 MySQL 容量回读。
 
 [健康实验 B](../eval/bethere-experiments.md#健康实验-b)支持原健康配对、历史单场 AIMD 和两种子正反序的健康随机长窗。每个系列复用同一 Broker 镜像，Compose 项目各自创建独立的 Broker 容器和数据卷。运行器按冻结档位核对实际准入参数，随机长窗另核对逐轮控制记录及其 Redis 回执。
+
+## BeThere 最终取证
+
+最终取证使用独立的 [WSL 执行器](bt_final_run.py) 和 [原件回收器](bt_final_collect.py)。执行器按稳定场次保存部署、退出和评分，区分测量无效与业务未达标。每个逻辑场次最多四次，目录在重启后继续编号。无效正式场需要回收确认后才进入重试。
+
+```sh
+python3 -B scripts/remote-test/bt_final_run.py --offline
+ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.sh bt-final-pairs scripts/remote-test/with-clock-sync-paused.sh python3 -B scripts/remote-test/bt_final_run.py --groups 3 4 5 6 --await-collection'
+python3 -B scripts/remote-test/bt_final_collect.py <返回的作业名> --watch --acknowledge-invalid
+```
+
+选择 `--groups 1 2 7` 执行真实组件定向夹具，选择 `--rehearsal-only` 仅运行所选配对组的短预跑。各试次的原件回收后先校验 SHA-256，再原子移入对应的 `eval/bt-final-*/raw/`。本轮资金快照和失效尝试均按创建的独立路径保留。离线逐场复算入口和指标见[最终取证统计](../eval/README.md#bethere-最终取证)。

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Run only the final campaign in the separately locked WSL job directory."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+import bt_job
+from bt_final_plan import DIRECTED, GROUPS, ORDER, VARIABLE, config, fingerprint, identity
+
+
+MAX_ATTEMPTS = 4
+MIN_FREE_BYTES = 15 * 1024**3
+METHODS = {
+    "dual-lock": "OrderLockIT#finalDualLock",
+    "payment-race": "PaymentLedgerIT#finalPaymentRace",
+    "mq-confirmation": "PurchaseDeliveryIT#finalBrokerConfirmation",
+    "mq-redelivery": "PurchaseDeliveryIT#finalBrokerRedelivery",
+    "mq-dead-letter": "PurchaseDeliveryIT#finalBrokerDeadLetter",
+    "pool-isolation": "PurchaseDeliveryIT#finalPaymentIsolation",
+}
+
+
+def atomic(path, value):
+    temp = path.with_suffix(".tmp")
+    bt_job.write(temp, value)
+    temp.replace(path)
+
+
+def verify_environment(raw, counterpart, runtime, t):
+    """Compare stable readbacks before either arm sends traffic."""
+    expected_change = VARIABLE[t["final"]["group"]]
+    observed = dict(settings={key: runtime[key] for key in bt_job.REPLAY_SETTINGS},
+                    images={key: info["image"] for key, info in runtime["containers"].items()})
+    observed["settings"]["requestedApp"].pop(expected_change, None)
+    if t["final"]["group"] == 6:
+        if runtime["requestedApp"][expected_change] != (t["arm"] == "B"):
+            raise ValueError("Unexpected payment breaker arm")
+    observed.update(
+        masks={key: mask for key, mask in runtime["masks"].items()},
+        artifacts=runtime["artifacts"],
+        platformJar=runtime.get("revision"),
+        brokerFlush=runtime["brokerFlushDiskType"],
+        redo=runtime["mysqlRedoCapacityBytes"],
+        logicalInputs=fingerprint(t),
+    )
+    if counterpart is not None:
+        if counterpart.exists():
+            if json.loads(counterpart.read_text()) != observed:
+                raise ValueError("The paired environment differs before traffic")
+        else:
+            atomic(counterpart, observed)
+    bt_job.write(raw / "pair-environment.json", observed)
+
+
+def component(raw, name):
+    raw.mkdir()
+    start = time.time_ns()
+    reports = raw / "reports"
+    reports.mkdir()
+    evidence = raw / "originals.jsonl"
+    cmd = [
+        "mvn", "-B", "-ntp", f"-Dfinal.scenario={name}",
+        f"-Dit.test={METHODS[name]}", "-Dfailsafe.failIfNoSpecifiedTests=true",
+        f"-Dfinal.evidence={evidence}", "test-compile", "failsafe:integration-test", "failsafe:verify",
+    ]
+    bt_job.write(raw / "invocation.json", dict(command=cmd, startedNs=start, scenario=name))
+    with (raw / "component.log").open("x") as log:
+        status = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+    method = METHODS[name].split("#")[0]
+    for path in (bt_job.ROOT / "target/failsafe-reports").glob("*"):
+        if path.is_file() and (method in path.name or path.name == "failsafe-summary.xml"):
+            shutil.copy2(path, reports / path.name)
+    (raw / "exit.status").write_text(f"{status}\n")
+    rows = [json.loads(line) for line in evidence.read_text().splitlines()] if evidence.exists() else []
+    seen = sum(row.get("hit") is True for row in rows)
+    required = 100 if name in ("dual-lock", "payment-race") else 60 if name == "pool-isolation" else 20
+    result = dict(componentExit=status, required=required, evidenceRows=len(rows), hit=seen,
+                  elapsedSeconds=(time.time_ns() - start) / 1e9, valid=seen >= required, businessPass=status == 0)
+    bt_job.write(raw / "report.json", result)
+    bt_job.write(raw / "sha256.json", {str(p.relative_to(raw)): bt_job.digest(p)
+                 for p in sorted(raw.rglob("*")) if p.is_file() and p.name != "sha256.json"})
+    return result
+
+
+def perform(root, group, slot, action, state, collect_before_retry=False):
+    key = f"{group:03d}/{slot}"
+    history = state.setdefault(key, [])
+    if history and (history[-1].get("valid") or len(history) >= MAX_ATTEMPTS):
+        return history[-1]["valid"]
+    parent = root / identity(group)
+    parent.mkdir(exist_ok=True)
+    for attempt in range(len(history) + 1, MAX_ATTEMPTS + 1):
+        if shutil.disk_usage(root).free < MIN_FREE_BYTES:
+            raise OSError("Final campaign paused below the recorded WSL disk floor")
+        path = parent / f"{slot}-a{attempt}"
+        if not path.exists():
+            started = time.time_ns()
+            try:
+                result = action(path)
+            except Exception as failure:
+                path.mkdir(exist_ok=True)
+                result = {"valid": False, "executionError": repr(failure)}
+            atomic(path / "decision.json", dict(result, startedNs=started, finishedNs=time.time_ns()))
+        if (path / "decision.json").exists():
+            result = json.loads((path / "decision.json").read_text())
+        else:
+            result = {"valid": False, "executionError": "interrupted-before-receipt"}
+            atomic(path / "decision.json", result)
+        compact = {key: result[key] for key in ("valid", "componentExit", "businessPass", "executionError",
+                                                "measurementIssueCount", "startedNs", "finishedNs") if key in result}
+        history.append(dict(compact, path=str(path.relative_to(root)), attempt=attempt))
+        atomic(root / "state.json", state)
+        print(identity(group), slot, attempt, compact, flush=True)
+        if result["valid"]:
+            return True
+        if collect_before_retry and attempt < MAX_ATTEMPTS:
+            receipt = path / "collected.sha256"
+            expected = bt_job.digest(path / "decision.json")
+            deadline = time.monotonic() + 900
+            while not receipt.is_file() or receipt.read_text().strip() != expected:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Waiting for durable original collection: {path}")
+                time.sleep(2)
+    return False
+
+
+def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry=False):
+    work.mkdir(exist_ok=True, parents=True)
+    from bt_capacity_artifacts import prepare, prepare_broker
+
+    build_start = time.time_ns()
+    descriptor = {"series": "final-" + root.name, "revision": bt_job.output("git", "rev-parse", "HEAD")}
+    platform, mock, classes, proof, mode = prepare(work, descriptor, None, bt_job.write, {})
+    broker = prepare_broker(work, descriptor, bt_job.write)
+    artifacts = proof["artifacts"]
+    phases = {"buildStart": build_start, "buildEnd": time.time_ns()}
+    atomic(root / "build.json", dict(proof, broker=broker, mode=mode, phases=phases))
+    all_valid = True
+    for group in groups:
+        def round_for(t, path, *, pair=None):
+            error = bt_job.record_round(
+                path, work / f"{group}-{path.name}", os.environ, t, classes, "split32",
+                platform_cpus=8, foreground_maxima=(48, 96, 32), lock_resources=(32, 32),
+                issue_resources=(32, 32), platform_jar=platform, mock_pay_delay=(100, 120),
+                redo_capacity_bytes=bt_job.DEFAULT_REDO_CAPACITY_BYTES, build_phases=phases,
+                expected_artifacts=artifacts, pair_environment=pair, mock_jar=mock,
+                prebuilt_mock=proof["mockImage"], prebuilt_broker=broker,
+            )
+            report_path = path / "report.json"
+            report = json.loads(report_path.read_text()) if report_path.exists() else {}
+            return dict(valid=not error and report.get("valid") is True, executionError=error,
+                        businessPass=not report.get("businessIssues") if report else None,
+                        measurementIssueCount=len(report.get("measurementIssues", [])))
+
+        rehearsed = True
+        for arm in ("A", "B"):
+            t = config(group, 131701, arm, sample=True)
+            valid = perform(root, group, f"prerun-{arm.lower()}", lambda path: round_for(t, path), state, collect_before_retry)
+            rehearsed &= valid
+        if not rehearsed:
+            all_valid = False
+            for seed, arm in ORDER:
+                slot = f"{seed}-{arm.lower()}"
+                key = f"{group:03d}/{slot}"
+                state.setdefault(key, [dict(valid=False, skipped="prerun-exhausted")])
+            atomic(root / "state.json", state)
+            continue
+        if rehearsal_only:
+            continue
+        for seed, arm in ORDER:
+            t = config(group, seed, arm)
+            counterpart = work / f"{group}-{seed}.json"
+            valid = perform(root, group, f"{seed}-{arm.lower()}",
+                            lambda path: round_for(t, path, pair=counterpart), state, collect_before_retry)
+            all_valid &= valid
+    return all_valid
+
+
+def validate_offline():
+    for group in VARIABLE:
+        hashes = {}
+        for seed, arm in ORDER:
+            t = config(group, seed, arm)
+            other = config(group, seed, "B" if arm == "A" else "A")
+            assert fingerprint(t) == fingerprint(other)
+            hashes[seed] = fingerprint(t)
+        assert len(set(hashes.values())) == len(hashes)
+    print("Final pair identities and independent seeds verified")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS, default=(1, 2, 7, 3, 4, 5, 6))
+    parser.add_argument("--resume")
+    parser.add_argument("--await-collection", action="store_true")
+    parser.add_argument("--rehearsal-only", action="store_true")
+    args = parser.parse_args()
+    validate_offline()
+    if args.offline:
+        return 0
+    runner = Path.home() / "voucherx-runner"
+    out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
+    if out.parent != runner / "results" or bt_job.ROOT != runner / "src":
+        raise ValueError("Use the WSL source lock and start-job.sh")
+    os.umask(0o077)
+
+    def interrupted(*_):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, interrupted)
+    if args.resume:
+        original = (out.parent / args.resume).resolve(strict=True)
+        if original.parent != out.parent or not original.name.startswith("bt-final-"):
+            raise ValueError("Resume only an existing final campaign")
+        root = original
+    else:
+        root = out
+    revision = bt_job.output("git", "rev-parse", "HEAD")
+    manifest = root / "campaign.json"
+    if manifest.exists() and json.loads(manifest.read_text())["revision"] != revision:
+        raise ValueError("The final campaign revision changed")
+    if not manifest.exists():
+        atomic(manifest, dict(revision=revision, maxAttempts=MAX_ATTEMPTS, officialOrder=ORDER,
+                              directed=DIRECTED, groups=GROUPS, minDiskBytes=MIN_FREE_BYTES))
+    state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {}
+    valid = True
+    for group in args.groups:
+        for scenario in DIRECTED.get(group, ()):
+            valid &= perform(root, group, scenario, lambda path: component(path, scenario), state, args.await_collection)
+    groups = [n for n in args.groups if n in VARIABLE]
+    if groups:
+        valid &= paired(root, runner / "state" / "bt-final" / root.name, groups, state, args.rehearsal_only, args.await_collection)
+    return int(not valid)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -84,7 +84,8 @@ async def fixtures(d, stores, t, rows):
     hot = await publish(d, t, "hot", f["quantity"], None if f["omitBuckets"] else f["buckets"])
     hot_inventory = await inventory(stores, hot, f)
     warm_session = hot
-    if capacity and capacity["stage"] != "reference":
+    final_group = t.get("final", {}).get("group")
+    if capacity and capacity["stage"] != "reference" and final_group not in (5, 6):
         warm_session = await publish(d, t, "warmup", f["quantity"], f["buckets"])
         if warm_session == hot:
             raise ValueError("容量场预热与正式场次的数据库 ID 重合")
@@ -117,6 +118,9 @@ async def fixtures(d, stores, t, rows):
     if fast_gate and gate_rows:
         await prepare_gate_orders(gate_rows, one)
         prep = [r for r in prep if r["action"] != "gate"]
+    if final_group == 6:
+        await prepare_gate_orders(prep, one)
+        prep = []
     for pos in range(0, len(prep), 32):
         await asyncio.gather(*(one(r) for r in prep[pos : pos + 32]))
     for r in rows:
@@ -130,7 +134,10 @@ async def fixtures(d, stores, t, rows):
             raise ValueError("验票夹具占用了容量场购票库存")
         for session in dict.fromkeys((hot, warm_session)):
             await wait_for_admission(d, session)
-        confirmed_hot = await inventory(stores, hot, f)
+        expected_hot = dict(f, quantity=f["quantity"] - len(by_id)) if final_group == 6 else f
+        confirmed_hot = await inventory(stores, hot, expected_hot)
+        if final_group == 6:
+            receipt.update(preparedPaymentOrders=len(by_id), initialQuantity=hot_inventory["quantity"])
         warm_inventory = confirmed_hot if warm_session == hot else await inventory(stores, warm_session, f)
         receipt.update(
             confirmed_hot,
@@ -392,7 +399,7 @@ class Experiment:
             return
         if act == "payment":
             resp = await self.pay(r, r["expectedOrderId"], True, planned, stop)
-            if not resp.get("omitted"):
+            if not resp.get("omitted") and self.t.get("final", {}).get("group") != 6:
                 self.follow_once(r, False, after_payment=True, received=resp["returnedNs"])
             return
         if act == "recovery":

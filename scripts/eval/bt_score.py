@@ -177,7 +177,7 @@ class Round:
             elif name != "http_finished":
                 if not self.capacity or name in CAPACITY_EVENTS:
                     self.event[name].append(e)
-                elif name in ("admission_control", "admission_paused") and experiment_b_long(self.trial):
+                elif name in ("admission_control", "admission_paused") and (experiment_b_long(self.trial) or "final" in self.trial):
                     self.event[name].append(e)
                 if not self.capacity or name in CAPACITY_REQUEST_EVENTS:
                     self.event_by_request[str(e.get("requestId", e.get("businessId")))][name].append(e)

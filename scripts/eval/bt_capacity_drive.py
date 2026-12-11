@@ -92,7 +92,7 @@ def partition_rows(rows, workers):
     lanes = Counter()
     for row in rows:
         lane = row["action"]
-        if lane not in ("purchase", "gate"):
+        if lane not in ("purchase", "gate", "payment"):
             raise ValueError(f"容量场不支持主动作 {lane}")
         yield lanes[lane] % workers, row
         lanes[lane] += 1
@@ -228,7 +228,7 @@ def run_worker(pipe, cpu, source, url, out, t, rows, session, warm_session, vers
 
 
 async def workers(out, t, rows, url, session, warm_session, version, slots, start_info, *,
-                  prepare_fixtures=None, readiness=None):
+                  prepare_fixtures=None, readiness=None, raw=None):
     from bt_drive import mark_readiness
 
     if set(os.sched_getaffinity(0)) != set(WORKER_CPUS):
@@ -243,6 +243,7 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
     timing = readiness["driver"] if readiness else None
     worker_timing = {}
     plan_sent = False
+    sql_digest = None
     try:
         if timing is not None:
             mark_readiness(timing, "started")
@@ -332,6 +333,21 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
                 warmupEndNs=epoch,
             ),
         )
+        if raw is not None and t["final"]["group"] == 5:
+            from bt_final_mysql import observe
+            from bt_fixture import Stores
+
+            sql_digest = asyncio.create_task(observe(Stores(), out / "sql-digest.json", epoch, stop))
+        if raw is not None and t["final"]["group"] == 6:
+            import datetime as dt
+
+            for row in rows:
+                valid_until = dt.datetime.fromisoformat(row["expectedPaymentDeadline"].replace("Z", "+00:00"))
+                if valid_until.timestamp() * NS < stop:
+                    raise ValueError(f"Payment fixture expires during the input window: {row['requestId']}")
+            from bt_drive import window
+
+            window(raw, t["fault"]["kind"], epoch, epoch + formal * NS)
         for _, _, pipe, _ in running:
             pipe.send((epoch, stop))
         if timing is not None:
@@ -354,6 +370,8 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
         if timing is not None:
             mark_readiness(timing, "workersExited")
             await until(stop)
+        if sql_digest is not None:
+            await sql_digest
     except BaseException as exc:
         if timing is not None:
             timing["error"] = repr(exc)
@@ -361,6 +379,9 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
     finally:
         if timing is not None:
             mark_readiness(timing, "workerCleanupStarted")
+        if sql_digest is not None and not sql_digest.done():
+            sql_digest.cancel()
+            await asyncio.gather(sql_digest, return_exceptions=True)
         if preparation is not None and not preparation.done():
             preparation.cancel()
         for _, _, pipe, process in running:
@@ -431,7 +452,7 @@ async def run(raw, t, args):
         for lane, override in (("purchase", args.purchase_inflight), ("payment", args.payment_inflight)):
             if override is not None:
                 slots[lane] = override
-        if t["capacity"]["stage"] == "calibration":
+        if t["capacity"]["stage"] == "calibration" or t.get("final", {}).get("calibration"):
             from bt_capacity_drive_calibration import calibrate
 
             calibration = readiness.setdefault("calibration", {}) if readiness else None
@@ -465,14 +486,19 @@ async def run(raw, t, args):
 
         if readiness:
             stats = await workers(out, t, rows, url, None, None, None, slots, start_info,
-                                  prepare_fixtures=prepare, readiness=readiness)
+                                  prepare_fixtures=prepare, readiness=readiness, raw=raw if "final" in t else None)
         else:
             session, version, warm_session = await prepare()
             stats = await workers(out, t, rows, url, session, warm_session, version, slots, start_info)
         errors = [f"CPU {r.get('cpu')} 驱动退出 {r['exitCode']}" for r in stats if r["exitCode"] != 0]
         errors.extend(error for r in stats for error in r["result"].get("driverErrors", ()))
         last_send = max((r["result"].get("lastPaymentSentNs", 0) for r in stats), default=0)
-        observation = await issue_commit_window(stores, last_send, issue_observation_seconds(t))
+        if t.get("final", {}).get("group") == 6:
+            deadline = json.loads((out / "run.json").read_text())["stopNs"] + t["final"]["paymentSettleSeconds"] * NS
+            await until(deadline)
+            observation = {"deadlineNs": deadline, "atNs": time.time_ns()}
+        else:
+            observation = await issue_commit_window(stores, last_send, issue_observation_seconds(t))
         write_json(
             out / "drain.json",
             dict(

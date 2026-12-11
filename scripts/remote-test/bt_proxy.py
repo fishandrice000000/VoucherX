@@ -63,12 +63,13 @@ async def resp(reader):
 
 
 class Links:
-    def __init__(self, raw, events, fixture=False):
+    def __init__(self, raw, events, fixture=False, final_payment=False):
         self.raw = raw
         self.events = events
         self.window = None
         self.whole_redis_connections = set()
         self.fixture = fixture
+        self.final_payment = final_payment
         self.fixture_payments = set()
 
     def fixture_action(self, kind, payment, attempt):
@@ -220,6 +221,9 @@ class Links:
                     "lookup" if len(parts) == 2 else "pay" if parts[2] == "attempts" else parts[2]
                 )
                 key, attempt = parts[1], parts[3] if len(parts) > 3 else None
+            delay_response = self.window == "mock-final-pay" and kind == "mock-pay"
+            if delay_response:
+                emit(self.events, "final-delay-injected", kind=kind, id=key, attemptId=attempt)
             fixture = self.fixture_action(kind, key, attempt)
             if self.wire(kind, key, attemptId=attempt) or fixture in (
                 "suppress-before-payment",
@@ -246,6 +250,10 @@ class Links:
                     conn.close()
 
             status, reason, data, mime = await asyncio.to_thread(forward)
+            if self.final_payment:
+                emit(self.events, "forwarded-response", kind=kind, id=key, attemptId=attempt, status=status)
+            if delay_response:
+                await asyncio.sleep(1.25)
             if fixture == "lose-reply-after-payment" and status == 200:
                 emit(self.events, "fixture-response-lost", kind=kind, id=key, attemptId=attempt)
                 await asyncio.sleep(1.25)
@@ -269,7 +277,7 @@ async def serve(args):
         workers = ThreadPoolExecutor(max_workers=args.forward_workers, thread_name_prefix="bt-http-forward")
         asyncio.get_running_loop().set_default_executor(workers)
     with (args.out / "proxy.jsonl").open("x", buffering=1) as log:
-        links = Links(args.out, log, fixture=args.fixture)
+        links = Links(args.out, log, fixture=args.fixture, final_payment=args.final_payment)
         servers = []
         try:
             listeners = [
@@ -301,4 +309,5 @@ if __name__ == "__main__":
     parser.add_argument("--forward-workers", type=int, default=os.environ.get("BT_PROXY_FORWARD_WORKERS", "96"))
     parser.add_argument("--no-payment-proxy", action="store_true")
     parser.add_argument("--fixture", action="store_true")
+    parser.add_argument("--final-payment", action="store_true")
     asyncio.run(serve(parser.parse_args()))

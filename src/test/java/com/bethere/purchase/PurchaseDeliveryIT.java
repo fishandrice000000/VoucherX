@@ -226,6 +226,36 @@ final class PurchaseDeliveryIT {
      */
     @DynamicPropertySource
     static void configure(DynamicPropertyRegistry properties) {
+        if (System.getProperty("final.evidence") != null) {
+            properties.add("bethere.eval.probes", () -> true);
+        }
+        if ("pool-isolation".equals(System.getProperty("final.scenario"))) {
+            properties.add("bethere.background.mode", () -> "isolated");
+            properties.add("bethere.database.ordinary.split", () -> true);
+            properties.add("bethere.database.ordinary.payment.minimum-idle", () -> 0);
+            properties.add("bethere.database.ordinary.payment.maximum-pool-size", () -> 2);
+            properties.add("spring.datasource.hikari.connection-timeout", () -> 500);
+            properties.add("bethere.admission.fixed-rate", () -> 180);
+            properties.add("bethere.payment.channel-base-url",
+                    () -> "http://127.0.0.1:" + finalChannel().getAddress().getPort());
+            properties.add("bethere.dev-auth.credentials[0].token", () -> "organizer-fixture");
+            properties.add("bethere.dev-auth.credentials[0].role", () -> "ORGANIZER");
+            properties.add("bethere.dev-auth.credentials[0].organizer-id", () -> 900);
+            for (int i = 1; i <= 2; i++) {
+                int actor = 900 + i;
+                String prefix = "bethere.dev-auth.credentials[" + i + "].";
+                properties.add(prefix + "token", () -> actor == 901 ? "user-fixture" : "other-fixture");
+                properties.add(prefix + "role", () -> "USER");
+                properties.add(prefix + "user-id", () -> actor);
+            }
+            for (int i = 0; i < 61; i++) {
+                int actor = 1_001 + i;
+                String prefix = "bethere.dev-auth.credentials[" + (3 + i) + "].";
+                properties.add(prefix + "token", () -> "final-" + actor);
+                properties.add(prefix + "role", () -> "USER");
+                properties.add(prefix + "user-id", () -> actor);
+            }
+        }
         String signingKey = UUID.randomUUID().toString();
         properties.add("bethere.purchase.receipt-secret", () -> signingKey);
         properties.add("spring.datasource.url", MYSQL::getJdbcUrl);
@@ -248,6 +278,15 @@ final class PurchaseDeliveryIT {
         mqAdmin("updateSubGroup", "-n", "namesrv:9876", "-b", "127.0.0.1:10911", "-g", "bethere-lock-consumer");
         jdbc.update("INSERT INTO organizer(id,name) VALUES (900,'测试主办方')");
         jdbc.update("INSERT INTO audience_account(id,nickname) VALUES (901,'小李'),(902,'小周')");
+        if ("pool-isolation".equals(System.getProperty("final.scenario"))) {
+            for (String group : java.util.List.of("bethere-lock-consumer-lock-order",
+                    "bethere-lock-consumer-issue-ticket")) {
+                mqAdmin("updateSubGroup", "-n", "namesrv:9876", "-b", "127.0.0.1:10911", "-g", group);
+            }
+            for (int actor = 1_001; actor <= 1_061; actor++) {
+                jdbc.update("INSERT INTO audience_account(id,nickname) VALUES(?,?)", actor, "final-" + actor);
+            }
+        }
     }
 
     /**
@@ -647,6 +686,374 @@ final class PurchaseDeliveryIT {
         await().atMost(Duration.ofSeconds(8)).until(() -> observationCount("message_exhaustion_recovered") > recovered);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE session_id = ?", Long.class, session))
                 .isEqualTo(1);
+    }
+
+    /**
+     * 将真实 Broker 已确认的二十笔首投结果在发送封装层改为未知。
+     * @throws Exception 联合依赖、提交回执或逐号原件失败
+     */
+    @Test
+    void finalBrokerConfirmation() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("final.evidence") != null);
+        var targets = finalTargets(20);
+        var confirmed = new java.util.concurrent.ConcurrentHashMap<UUID, Instant>();
+        doAnswer(call -> {
+            var result = (OrderLockProducer.SendResult) call.callRealMethod();
+            if (result == OrderLockProducer.SendResult.CONFIRMED) {
+                OrderLockMessage message = call.getArgument(0);
+                confirmed.put(message.purchaseRequestId(), Instant.now());
+                return OrderLockProducer.SendResult.CONFIRMATION_UNKNOWN;
+            }
+            return result;
+        }).when(producer).sendApplication(argThat(m -> m != null && targets.containsKey(m.purchaseRequestId())),
+                anyString());
+        var release = new CountDownLatch(1);
+        doAnswer(call -> {
+            if (!release.await(45, TimeUnit.SECONDS)) {
+                return Acknowledgement.RETRY;
+            }
+            return call.callRealMethod();
+        }).when(consumer).consume(argThat(a -> a != null && targets.containsKey(a.hold().requestId())));
+        var receipts = new java.util.LinkedHashMap<UUID, Reply>();
+        try {
+            for (var row : targets.entrySet()) {
+                receipts.put(row.getKey(), submit(row.getValue(), row.getKey(), "user-fixture", false));
+            }
+        } finally {
+            release.countDown();
+        }
+        for (var row : targets.entrySet()) {
+            UUID id = row.getKey();
+            Reply receipt = receipts.get(id);
+            long order = awaitOrder(id);
+            com.bethere.eval.FinalEvidence.append(java.util.Map.ofEntries(
+                    java.util.Map.entry("hit", confirmed.containsKey(id)),
+                    java.util.Map.entry("requestId", id), java.util.Map.entry("sessionId", row.getValue()),
+                    java.util.Map.entry("brokerAcceptedAt", String.valueOf(confirmed.get(id))),
+                    java.util.Map.entry("httpStatus", receipt.status()),
+                    java.util.Map.entry("httpBody", receipt.body()),
+                    java.util.Map.entry("orderId", order),
+                    java.util.Map.entry("inventoryAfter", inventory(row.getValue())),
+                    java.util.Map.entry("path", "original-broker-delivery")));
+            assertUnknown(receipt);
+            assertThat(inventory(row.getValue())).isOne();
+        }
+    }
+
+    /**
+     * 令二十笔已经提交的锁票首次要求 Broker 重投，核对原号和净扣量。
+     * @throws Exception 原消费者未重新投递或逐号原件写入失败
+     */
+    @Test
+    void finalBrokerRedelivery() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("final.evidence") != null);
+        var targets = finalTargets(20);
+        var deliveries = new java.util.concurrent.ConcurrentHashMap<UUID, java.util.List<Instant>>();
+        doAnswer(call -> {
+            PurchaseHandoff.Application a = call.getArgument(0);
+            var ack = (Acknowledgement) call.callRealMethod();
+            if (ack != Acknowledgement.ACKNOWLEDGE) {
+                return ack;
+            }
+            var times = deliveries.computeIfAbsent(a.hold().requestId(),
+                    key -> new java.util.concurrent.CopyOnWriteArrayList<>());
+            times.add(Instant.now());
+            return times.size() == 1 ? Acknowledgement.RETRY : ack;
+        }).when(consumer).consume(argThat(a -> a != null && targets.containsKey(a.hold().requestId())));
+        for (var row : targets.entrySet()) {
+            assertThat(submit(row.getValue(), row.getKey(), "user-fixture", false).status()).isEqualTo(202);
+        }
+        for (var row : targets.entrySet()) {
+            UUID id = row.getKey();
+            long order = awaitOrder(id);
+            await().atMost(Duration.ofSeconds(45))
+                    .until(() -> deliveries.getOrDefault(id, java.util.List.of()).size() >= 2);
+            com.bethere.eval.FinalEvidence.append(java.util.Map.of("hit", true, "requestId", id,
+                    "sessionId", row.getValue(), "orderId", order, "consumerCallbacksAfterCommit", deliveries.get(id),
+                    "inventoryAfter", inventory(row.getValue())));
+            assertThat(inventory(row.getValue())).isOne();
+        }
+    }
+
+    /**
+     * 将二十笔真实首次消息保持失败至 Broker 死信，按生产扫描入口重投并记录位点。
+     * @throws Exception Broker、原单查询或独立归档失败
+     */
+    @Test
+    void finalBrokerDeadLetter() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("final.evidence") != null);
+        var targets = finalTargets(20);
+        var block = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        block.addAll(targets.keySet());
+        var callbacks = new java.util.concurrent.ConcurrentHashMap<UUID, java.util.concurrent.CopyOnWriteArrayList<Instant>>();
+        doAnswer(call -> {
+            PurchaseHandoff.Application a = call.getArgument(0);
+            callbacks.computeIfAbsent(a.hold().requestId(), key -> new java.util.concurrent.CopyOnWriteArrayList<>())
+                    .add(Instant.now());
+            return block.contains(a.hold().requestId()) ? Acknowledgement.RETRY : call.callRealMethod();
+        }).when(consumer).consume(argThat(a -> a != null && targets.containsKey(a.hold().requestId())));
+        var originalOffset = deadLetterEndOffset();
+        for (var row : targets.entrySet()) {
+            assertThat(submit(row.getValue(), row.getKey(), "user-fixture", false).status()).isEqualTo(202);
+        }
+        await().pollInterval(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(70))
+                .until(() -> deadLetterEndOffset() >= originalOffset + targets.size());
+        long endOffset = deadLetterEndOffset();
+        for (UUID id : targets.keySet()) {
+            assertThat(queries.findForUser(901, id)).isEmpty();
+        }
+        // 所有原始投递已进入 Broker 死信后才解除故障。应用读取位点后执行实际定时任务。
+        Instant release = Instant.now();
+        block.clear();
+        await().pollInterval(Duration.ofMillis(500)).atMost(Duration.ofSeconds(80)).until(() -> {
+            deadLetters.scan();
+            return jdbc.queryForObject("SELECT COUNT(*) FROM lock_dead_letter WHERE state='RESOLVED'",
+                    Integer.class) == targets.size();
+        });
+        for (var row : targets.entrySet()) {
+            UUID id = row.getKey();
+            var state = jdbc.queryForMap("SELECT dlq,queue_offset,message_id,source_round,claimed_round,state FROM "
+                    + "lock_dead_letter WHERE request_id=UUID_TO_BIN(?)", id.toString());
+            long order = awaitOrder(id);
+            com.bethere.eval.FinalEvidence.append(java.util.Map.ofEntries(
+                    java.util.Map.entry("hit", true), java.util.Map.entry("requestId", id),
+                    java.util.Map.entry("sessionId", row.getValue()), java.util.Map.entry("orderId", order),
+                    java.util.Map.entry("brokerOffsetBefore", originalOffset),
+                    java.util.Map.entry("brokerOffsetAfter", endOffset),
+                    java.util.Map.entry("brokerDeadLetter", state),
+                    java.util.Map.entry("consumerCallbacks", callbacks.get(id)),
+                    java.util.Map.entry("releasedAt", release),
+                    java.util.Map.entry("inventoryAfter", inventory(row.getValue()))));
+            assertThat(inventory(row.getValue())).isOne();
+        }
+    }
+
+    /**
+     * 用每组独立场次避免同账号限领掩盖真实投递或恢复。
+     * @param quantity 目标原号数
+     * @return 原号到有效场次
+     * @throws Exception 真实场次开放失败
+     */
+    private java.util.Map<UUID, Long> finalTargets(int quantity) throws Exception {
+        var targets = new java.util.LinkedHashMap<UUID, Long>();
+        for (int i = 0; i < quantity; i++) {
+            targets.put(UUID.randomUUID(), publish(2));
+        }
+        return targets;
+    }
+
+    /**
+     * 从真实主库读取该场次所有桶的剩余库存。
+     * @param session 场次号
+     * @return 可用库存
+     */
+    private long inventory(long session) {
+        return jdbc.queryForObject("SELECT SUM(remaining_quantity) FROM inventory_bucket WHERE session_id=?",
+                Long.class, session);
+    }
+
+    /** 从真实消费者接收已付款事件，允许夹具只暂缓二十笔目标出票。 */
+    @MockitoSpyBean
+    private com.bethere.ticket.TicketIssuance finalIssuance;
+
+    /** 已有 MySQL 路由配置，只有付款隔离夹具启用分池。 */
+    @Autowired(required = false)
+    private com.bethere.messaging.ConsumerDataSource finalRouting;
+
+    /** 本组可控渠道的独立实收事实。 */
+    private static final java.util.Map<String, com.bethere.payment.ChannelProtocol.Statement> FINAL_RECEIPTS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 只在付款隔离夹具使用的真实 HTTP 渠道服务。 */
+    private static com.sun.net.httpserver.HttpServer finalServer;
+
+    /**
+     * 启动渠道 HTTP 端点，对每个尝试只登记一次独立资金事实。
+     * @return 已启动的本地 HTTP 渠道
+     */
+    private static synchronized com.sun.net.httpserver.HttpServer finalChannel() {
+        if (finalServer != null) {
+            return finalServer;
+        }
+        try {
+            var mapper = new ObjectMapper();
+            finalServer = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 64);
+            finalServer.createContext("/payments", exchange -> {
+                try (exchange) {
+                    String[] path = exchange.getRequestURI().getPath().split("/");
+                    if (path.length != 5 || !path[3].equals("attempts")) {
+                        exchange.sendResponseHeaders(404, -1);
+                        return;
+                    }
+                    var binding = mapper.readValue(exchange.getRequestBody(),
+                            com.bethere.payment.ChannelProtocol.Binding.class);
+                    var fact = FINAL_RECEIPTS.computeIfAbsent(path[2],
+                            ignored -> new com.bethere.payment.ChannelProtocol.Statement(path[2], binding.orderId(),
+                                    binding.amountCents(),
+                                    binding.deadline(), "PAID", path[4], "PAID", UUID.randomUUID().toString(),
+                                    java.math.BigDecimal.valueOf(System.currentTimeMillis(), 3),
+                                    null, null, binding.amountCents(), null));
+                    byte[] content = mapper.writeValueAsBytes(fact);
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(200, content.length);
+                    exchange.getResponseBody().write(content);
+                }
+            });
+            finalServer.start();
+            return finalServer;
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    /** 关闭本组独有的渠道地址。 */
+    @org.junit.jupiter.api.AfterAll
+    static void stopFinalChannel() {
+        if (finalServer != null) {
+            finalServer.stop(0);
+            finalServer = null;
+        }
+        FINAL_RECEIPTS.clear();
+    }
+
+    /**
+     * 借满真实付款池，在持有区间内验证购票锁票、MQ 出票及验票 POST/GET。
+     * @throws Exception 业务调用、物理池借用或证据写入失败
+     */
+    @Test
+    void finalPaymentIsolation() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue("pool-isolation".equals(System.getProperty("final.scenario")));
+        long issueSession = publish(30);
+        long gateSession = publish(30);
+        long newSession = publish(30);
+        var withheld = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var expectedEvents = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+        doAnswer(call -> withheld.get() && (expectedEvents.contains(call.getArgument(0))
+                || json.readTree((String) call.getArgument(1)).path("attemptId").asString().startsWith("issue-"))
+                        ? false
+                        : call.callRealMethod())
+                .when(finalIssuance).handle(anyString(), anyString());
+        var ids = new java.util.ArrayList<Long>();
+        var issueRequests = new java.util.ArrayList<UUID>();
+        var tickets = new java.util.ArrayList<Long>();
+        for (int k = 0; k < 20; k++) {
+            UUID requestId = UUID.randomUUID();
+            long order = finalLock(issueSession, 1_001 + k, requestId);
+            // 先登记阻断目标，再允许已付款事件离开真实发送方。
+            withheld.set(true);
+            var started = request("POST", "/api/orders/" + order + "/payments", "final-" + (1_001 + k),
+                    "{\"attemptId\":\"issue-" + k + "\"}");
+            assertThat(started.status()).isEqualTo(200);
+            var paymentId = started.body().path("paymentId").asString();
+            expectedEvents.add(com.bethere.payment.PaymentConfirmed.id(paymentId));
+            ids.add(order);
+            issueRequests.add(requestId);
+            long gateOrder = finalLock(gateSession, 1_021 + k, UUID.randomUUID());
+            assertThat(request("POST", "/api/orders/" + gateOrder + "/payments", "final-" + (1_021 + k),
+                    "{\"attemptId\":\"gate-" + k + "\"}").status()).isEqualTo(200);
+            tickets.add(finalTicket(gateOrder));
+        }
+        for (long order : ids) {
+            assertThat(jdbc.queryForObject("SELECT status FROM ticket_order WHERE id=?", String.class, order))
+                    .isEqualTo("PAID_PENDING_ISSUE");
+        }
+        UUID controlRequest = UUID.randomUUID();
+        long control = finalLock(gateSession, 1_061, controlRequest);
+        String payPath = "/api/orders/" + control + "/payments";
+        var pool = (com.zaxxer.hikari.HikariDataSource) finalRouting.getResolvedDataSources()
+                .get(com.bethere.messaging.ConsumerDataSource.PAYMENT);
+        Instant holderStart = Instant.now();
+        try (var first = pool.getConnection();
+                var second = pool.getConnection();
+                var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var stats = pool.getHikariPoolMXBean();
+            assertThat(stats.getActiveConnections()).isEqualTo(pool.getMaximumPoolSize());
+            holderStart = Instant.now();
+            var blockedRequest = workers.submit(() -> request("POST", payPath, "final-1061",
+                    "{\"attemptId\":\"final-control\"}"));
+            await().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofMillis(480))
+                    .until(() -> stats.getThreadsAwaitingConnection() > 0);
+            int pending = stats.getThreadsAwaitingConnection();
+            withheld.set(false);
+            var locked = workers.submit(() -> {
+                for (int k = 0; k < 20; k++) {
+                    UUID id = UUID.randomUUID();
+                    long order = finalLock(newSession, 1_041 + k, id);
+                    com.bethere.eval.FinalEvidence.append(java.util.Map.of("hit", true, "lane", "lock",
+                            "requestId", id, "orderId", order, "poolActive", stats.getActiveConnections()));
+                }
+                return 20;
+            });
+            var issued = workers.submit(() -> {
+                for (int k = 0; k < 20; k++) {
+                    long id = ids.get(k);
+                    long ticket = finalTicket(id);
+                    com.bethere.eval.FinalEvidence.append(java.util.Map.of("hit", true, "lane", "issue",
+                            "requestId", issueRequests.get(k), "orderId", id, "ticketId", ticket,
+                            "poolActive", stats.getActiveConnections()));
+                }
+                return 20;
+            });
+            var checked = workers.submit(() -> {
+                for (long ticket : tickets) {
+                    String id = UUID.randomUUID().toString();
+                    String route = "/api/organizer/check-ins";
+                    var post = request("POST", route, "organizer-fixture",
+                            "{\"ticketId\":" + ticket + ",\"requestNo\":\"" + id + "\"}");
+                    var get = request("GET", route + "?requestNo=" + id, "organizer-fixture", "");
+                    assertThat(post.status()).isEqualTo(200);
+                    assertThat(get.status()).isEqualTo(200);
+                    assertThat(get.body().path("ticketId").asLong()).isEqualTo(ticket);
+                    com.bethere.eval.FinalEvidence.append(java.util.Map.of("hit", true, "lane", "gate",
+                            "requestId", id, "ticketId", ticket, "checkIn", post.body(), "lookup", get.body(),
+                            "poolActive", stats.getActiveConnections()));
+                }
+                return 20;
+            });
+            var blocked = blockedRequest.get(7, TimeUnit.SECONDS);
+            assertThat(blocked.status()).isEqualTo(503);
+            assertThat(blocked.body().path("reason").asString()).isEqualTo("PREPARATION_CONNECTION");
+            assertThat(locked.get(60, TimeUnit.SECONDS) + issued.get(60, TimeUnit.SECONDS)
+                    + checked.get(60, TimeUnit.SECONDS)).isEqualTo(60);
+            com.bethere.eval.FinalEvidence.append(java.util.Map.ofEntries(
+                    java.util.Map.entry("lane", "payment"), java.util.Map.entry("requestId", controlRequest),
+                    java.util.Map.entry("pool", pool.getPoolName()),
+                    java.util.Map.entry("max", pool.getMaximumPoolSize()),
+                    java.util.Map.entry("active", stats.getActiveConnections()),
+                    java.util.Map.entry("pending", pending),
+                    java.util.Map.entry("response", blocked.body()), java.util.Map.entry("holderStart", holderStart),
+                    java.util.Map.entry("holderEnd", Instant.now()), java.util.Map.entry("orderId", control)));
+        }
+        assertThat(request("POST", payPath, "final-1061", "{\"attemptId\":\"final-control\"}").status()).isEqualTo(200);
+        com.bethere.eval.FinalEvidence.append(java.util.Map.of("lane", "same-attempt-after-release",
+                "requestId", controlRequest, "orderId", control, "ticketId", finalTicket(control)));
+    }
+
+    /**
+     * 发布真实购票请求并用同一身份查回真实主库订单。
+     * @param session 目标开放场次
+     * @param actor 请求归属
+     * @param id 购票原号
+     * @return 已锁订单号
+     * @throws Exception HTTP 或锁票失败
+     */
+    private long finalLock(long session, int actor, UUID id) throws Exception {
+        String token = "final-" + actor;
+        assertThat(submit(session, id, token, false).status()).isEqualTo(202);
+        long order = awaitOrder(id);
+        var found = request("GET", "/api/purchase-requests/" + id, token, "");
+        assertThat(found.body().path("order").path("id").asLong()).isEqualTo(order);
+        return order;
+    }
+
+    /**
+     * 等待独立出票事务提交该订单的唯一票券。
+     * @param order 待出票原单
+     * @return 数据库出票主键
+     */
+    private long finalTicket(long order) {
+        await().atMost(Duration.ofSeconds(35)).until(() -> jdbc.queryForObject(
+                "SELECT COUNT(*) FROM electronic_ticket WHERE order_id=?", Integer.class, order) == 1);
+        return jdbc.queryForObject("SELECT id FROM electronic_ticket WHERE order_id=?", Long.class, order);
     }
 
     /**

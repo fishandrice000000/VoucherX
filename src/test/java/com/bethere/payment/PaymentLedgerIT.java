@@ -299,6 +299,92 @@ class PaymentLedgerIT {
     }
 
     /**
+     * 同时释放真实付款确认、重复渠道通知和取消，由实际业务事务裁决一百笔原单。
+     * @throws Exception 竞争同步、账本核实或原件写入失败
+     */
+    @Test
+    void finalPaymentRace() throws Exception {
+        Assumptions.assumeTrue(System.getProperty("final.evidence") != null);
+        var issuance = new TicketIssuance(jdbc, tx.getTransactionManager(), refunds, new SimpleMeterRegistry(),
+                JsonMapper.builder().build());
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            for (long order = 5_001; order <= 5_100; order++) {
+                finalPaymentRace(order, issuance, workers);
+            }
+        }
+    }
+
+    /**
+     * 以独立的渠道事实驱动同一次业务竞争并核实资金、库存和出票。
+     * @param order 真实业务订单号
+     * @param issuance 使用实际主库的出票器
+     * @param workers 并发事务执行器
+     * @throws Exception 竞争同步、会话查询或原件写入失败
+     */
+    private void finalPaymentRace(long order, TicketIssuance issuance, java.util.concurrent.ExecutorService workers)
+            throws Exception {
+        fixture(order);
+        var direct = directLedger();
+        String attempt = "final-" + order;
+        var start = tx.execute(t -> direct.prepareAndMark(order, ACTOR, attempt));
+        var paid = receipt(order, start.progress().paymentId(), attempt, "PAID");
+        var n = new ChannelProtocol.Notice(UUID.randomUUID().toString(), paid);
+        var gate = new java.util.concurrent.CyclicBarrier(4);
+        var answer = workers.submit(() -> {
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return tx.execute(t -> direct.direct(order, attempt, paid));
+        });
+        var callback = workers.submit(() -> {
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return tx.execute(t -> notices.receive(n, false));
+        });
+        var repeat = workers.submit(() -> {
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return tx.execute(t -> notices.receive(n, false));
+        });
+        var cancel = workers.submit(() -> {
+            gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return tx.execute(t -> direct.cancel(order, ACTOR));
+        });
+        var directResult = answer.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        var first = callback.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        var second = repeat.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        String cancelled = cancel.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        boolean fulfilled = issuance.recover(order);
+        boolean replayed = issuance.recover(order);
+        var facts = jdbc.queryForMap("""
+                SELECT o.id,BIN_TO_UUID(o.purchase_request_id) requestId,p.payment_id,p.confirmation_source,
+                       p.transaction_id,p.received_cents,o.returned_at,o.status FROM ticket_order o
+                JOIN ticket_payment p ON p.order_id=o.id WHERE o.id=?
+                """, order);
+        int tickets = jdbc.queryForObject("SELECT COUNT(*) FROM electronic_ticket WHERE order_id=?", Integer.class,
+                order);
+        var result = new java.util.LinkedHashMap<String, Object>(facts);
+        result.put("hit", true);
+        result.put("attemptId", attempt);
+        result.put("noticeId", n.noticeId());
+        result.put("channelFact", paid);
+        result.put("channelLayer", "immutable fixture statement");
+        result.put("sync", directResult.attemptStatus());
+        result.put("originalCallback", first.result());
+        result.put("repeatCallback", second.result());
+        result.put("noticeState", noticeStatus(n.noticeId()));
+        result.put("cancel", cancelled);
+        result.put("balance", balance(order));
+        result.put("tickets", tickets);
+        result.put("events", eventCount(order));
+        com.bethere.eval.FinalEvidence.append(result);
+        assertThat(facts.get("transaction_id")).isEqualTo(paid.transactionId());
+        assertThat(((Number) facts.get("received_cents")).longValue()).isEqualTo(18_000L);
+        assertThat(facts.get("returned_at")).isNull();
+        assertThat(balance(order)).isZero();
+        assertThat(eventCount(order)).isOne();
+        assertThat(tickets).isOne();
+        assertThat(fulfilled && replayed).isTrue();
+        assertThat(noticeStatus(n.noticeId())).isEqualTo("DONE");
+    }
+
+    /**
      * 先到的错误通知进入核实后，真实同步回执可以出票，但仍要查原支付单把冲突结清。
      * @throws IOException 配置或验证主动查单替身失败
      */

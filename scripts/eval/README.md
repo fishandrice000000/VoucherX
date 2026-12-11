@@ -219,3 +219,9 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 [性能基线操作手册](bethere-capacity-baseline.md)列出参照、短校准、直接摸底、容量边界、五分钟长稳态、工作点和过载。入口见[冻结输入](bt_plan.py)、[选场规则](bt_capacity_sequence.py)、[容量驱动与连接预算](bt_capacity_drive.py)、[运行采样与行锁探针](../remote-test/bt_observe.py)、[容量评分](bt_capacity_score.py)和[单场运行与复算](../remote-test/bt_capacity.py)。
 
 [付款拒绝证据复核](bt_capacity_review.py)核对执行器、逐号账实和排空，用于从已归档的参照开启独立系列并保留失败判定。
+
+## BeThere 最终取证
+
+- [冻结计划](bt_final_plan.py) 从两个独立种子重新展开购票、付款和验票输入，逐对使用相同原号和到达指纹。
+- [逐场复算](bt_final_score.py) 读取单场实际收件、库表、Broker 和独立渠道，输出各组指标及测量和业务问题。执行 `python3 -B scripts/eval/bt_final_score.py <原件目录> <报告路径>`。
+- [入口 SQL 计数](bt_final_mysql.py) 在正式起止边界保存 MySQL 语句摘要及计数。对照 Mapper 探针时保留两次查询自身的取样区间。

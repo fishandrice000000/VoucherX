@@ -235,9 +235,32 @@ final class OrderLockIT {
      */
     @Test
     void rollsBackDecrementOnRealPerUserUniqueConflict() throws Exception {
+        proveDualLock(100, false);
+    }
+
+    /**
+     * 对一百个独立账号重复真实限领键竞争，逐组保存尝试扣减及胜败原号。
+     * @throws Exception 事务竞争或原件写入失败
+     */
+    @Test
+    void finalDualLock() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("final.evidence") != null);
+        for (long user = 1_001; user <= 1_100; user++) {
+            jdbc.update("INSERT INTO audience_account(id,nickname) VALUES(?,?)", user, "final-" + user);
+            proveDualLock(user, true);
+        }
+    }
+
+    /**
+     * 让同一账号的两份完整申请都先扣到库存，再等待主库唯一约束裁决。
+     * @param user 参与竞争的账号
+     * @param archive 是否追加本轮原件
+     * @throws Exception 主库事务、屏障或原件写入失败
+     */
+    private void proveDualLock(long user, boolean archive) throws Exception {
         long sessionId = publishOpen(2, 2, WINDOW_END);
-        PurchaseReservation left = pending(sessionId, 100);
-        PurchaseReservation right = pending(sessionId, 100);
+        PurchaseReservation left = pending(sessionId, user);
+        PurchaseReservation right = pending(sessionId, user);
         CyclicBarrier bothChecked = new CyclicBarrier(2);
         AtomicInteger prechecks = new AtomicInteger();
         AtomicInteger successfulDebits = new AtomicInteger();
@@ -282,6 +305,20 @@ final class OrderLockIT {
             Locked winner = replies.stream().filter(Locked.class::isInstance).map(Locked.class::cast).findFirst()
                     .orElseThrow();
             PurchaseReservation loser = winner.reservation().equals(left) ? right : left;
+            if (archive) {
+                com.bethere.eval.FinalEvidence.append(java.util.Map.ofEntries(
+                        java.util.Map.entry("hit", uniqueConflicts.get() == 1),
+                        java.util.Map.entry("accountId", user), java.util.Map.entry("sessionId", sessionId),
+                        java.util.Map.entry("left", left.requestId()), java.util.Map.entry("right", right.requestId()),
+                        java.util.Map.entry("winner", winner.reservation().requestId()),
+                        java.util.Map.entry("loser", loser.requestId()),
+                        java.util.Map.entry("prechecks", prechecks.get()),
+                        java.util.Map.entry("httpEntryAttempts", 0),
+                        java.util.Map.entry("successfulDebitsBeforeRollback", successfulDebits.get()),
+                        java.util.Map.entry("uniqueConflicts", uniqueConflicts.get()),
+                        java.util.Map.entry("balancesBeforeReturn", bucketBalances(sessionId)),
+                        java.util.Map.entry("loserDecision", row(loser.requestId()).failureReason())));
+            }
             assertThat(replies).containsExactlyInAnyOrder(winner,
                     new Failed(loser, PurchaseFailureReason.ALREADY_ORDERED, true));
             assertThat(successfulDebits.get()).isEqualTo(2);
@@ -294,9 +331,9 @@ final class OrderLockIT {
             assertThat(capturedWinner.get()).isEqualTo(winner.reservation().requestId());
             assertThat(writes.execute(tx -> returns.release(winner.orderId(), "AWAITING_PAYMENT", "CLOSED"))
                     .booleanValue()).isTrue();
-            var replacement = pending(sessionId, 100);
+            var replacement = pending(sessionId, user);
             assertThat(transact(replacement, 0)).isInstanceOf(Locked.class);
-            assertThat(queries.findForUser(100, loser.requestId()).orElseThrow().winningRequestId())
+            assertThat(queries.findForUser(user, loser.requestId()).orElseThrow().winningRequestId())
                     .isEqualTo(capturedWinner.get());
 
         } finally {

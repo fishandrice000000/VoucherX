@@ -420,6 +420,10 @@ def experiment_b_trial(arm, number, *, admission_profile=None, seed=131701):
 
 def validate_capacity_trial(t):
     """验证现行或历史冻结配置，禁止以新的预算改写旧试次。"""
+    if "final" in t:
+        from bt_final_plan import validate
+
+        return validate(t)
     try:
         params = t["capacity"]
         if params["stage"] == EXPERIMENT_B:
@@ -436,6 +440,8 @@ def validate_capacity_trial(t):
 
 
 def capacity_account_offset(t):
+    if "final" in t:
+        return (100 + t["final"]["group"]) * 1_000_000
     c = t["capacity"]
     if experiment_b_long(t):
         return (42 + t["seed"] - 131701) * 1_000_000
@@ -518,6 +524,12 @@ def capacity_arrivals(t):
 
 
 def arrivals(t):
+    if "final" in t:
+        from bt_final_plan import arrivals as final_arrivals, validate
+
+        validate(t)
+        yield from final_arrivals(t)
+        return
     if "capacity" in t:
         validate_capacity_trial(t)
         if t["capacity"]["stage"] != "reference":
@@ -606,6 +618,8 @@ def write_json(path, value):
 
 
 def accounts(t):
+    if "final" in t:
+        return sorted({r["accountId"] for r in arrivals(t)})
     if "capacity" in t:
         validate_capacity_trial(t)
         if t["capacity"]["stage"] != "reference":

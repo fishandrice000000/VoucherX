@@ -292,7 +292,7 @@ public class PaymentHttp implements AuthenticatedAudience {
     }
 
     /**
-     * 按真正尝试付款的原号记录渠道放行或拒绝，已结算重放不生成此事件。
+     * 按原号和熔断器实例记录渠道放行或拒绝，已结算重放不生成此事件。
      * @param ready 付款登记结果
      * @param permit 取得的调用许可，熔断拒绝时为空
      */
@@ -300,6 +300,7 @@ public class PaymentHttp implements AuthenticatedAudience {
         if (experiment != null) {
             experiment.event(permit == null ? "breaker_rejected" : "breaker_permit", "dependency", "payment",
                     "businessId", ready.paymentId(), "orderId", ready.orderId(), "attemptId", ready.attemptId(),
+                    "breakerId", System.identityHashCode(breaker),
                     "phase", permit == null ? breaker.state() : permit.phaseAtAcquisition());
         }
     }

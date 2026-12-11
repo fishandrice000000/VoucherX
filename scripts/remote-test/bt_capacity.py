@@ -27,7 +27,7 @@ from bt_archive import remote, transfer_manifest, verify_transfer
 from bt_capacity_review import payment_overload
 from bt_capacity_sequence import next_trial
 import bt_job
-from bt_plan import CAPACITY_ARCHIVE, CAPACITY_VERSION, validate_capacity_trial
+from bt_plan import CAPACITY_ARCHIVE, CAPACITY_VERSION, PAYMENT_TIMEOUT_KEY, validate_capacity_trial
 
 ROUND = "round"
 RAW = ROOT / "eval" / CAPACITY_ARCHIVE / "raw"
@@ -89,6 +89,12 @@ def identity(descriptor):
             or not re.fullmatch(r"[a-f0-9]{40}", descriptor["revision"])):
         raise ValueError("基线来源格式无效")
     number = descriptor["trial"]["capacity"]["number"]
+    if "startCoarse" in descriptor and (
+        descriptor["startCoarse"] is not True or "reviewedReference" in descriptor
+        or descriptor["trial"]["capacity"]["stage"] in ("reference", "calibration")
+        or PAYMENT_TIMEOUT_KEY not in descriptor["trial"]["load"]
+    ):
+        raise ValueError("直接摸底的冻结输入与起点或付款预算不符")
     if "reviewedReference" in descriptor:
         review = descriptor["reviewedReference"]
         if (type(review["buildTimestamp"]) is not int or review["buildTimestamp"] <= 0
@@ -353,7 +359,8 @@ def recount(folder, output):
             issues.append(path.name + "-not-reproduced")
     result = dict(trial=descriptor["trial"], source=str(folder), job=receipt["job"], exit=receipt["exit"],
                   artifacts=artifacts, evidenceIssues=issues, summary=summary, verdict=verdict(summary, issues))
-    if (descriptor.get("reviewedReference") and result["verdict"] == "safety-fail" and not issues
+    if ((descriptor.get("reviewedReference") or descriptor.get("startCoarse"))
+            and result["verdict"] == "safety-fail" and not issues
             and summary["measurement"] is True and not summary["provenSafetyIssues"]):
         proof = payment_overload(raw, descriptor["trial"])
         if proof:
@@ -412,6 +419,10 @@ def local(args):
                 raise ValueError("已有基线检查点或首个编号无效")
             info = dict(version=CAPACITY_VERSION, revision=revision(clean=True), series=secrets.token_hex(6),
                         firstNumber=args.first_number, history=[], pending=None, artifacts=None)
+            if args.start_coarse:
+                if args.state.resolve() == STATE.resolve() or (RAW / f"bt-000-{args.first_number:03}").exists():
+                    raise ValueError("直接摸底必须指定独立 --state 目录及未占用的首号")
+                info["startCoarse"] = True
             if args.reviewed_reference:
                 if args.state.resolve() == STATE.resolve():
                     raise ValueError("复核参照必须使用显式的独立 --state 目录")
@@ -426,19 +437,26 @@ def local(args):
         if info["version"] != CAPACITY_VERSION:
             raise ValueError("基线检查点版本错误")
         review = info.get("reviewedReference")
-        proposed = next_trial(info["history"], info["firstNumber"], reviewed_reference=bool(review))
+        start_coarse = info.get("startCoarse", False)
         pending = info["pending"]
+        # 已冻结或已执行的旧系列沿用当时的客户端和部署预算。
+        prior = info["history"][0] if info["history"] else pending
+        options = dict(reviewed_reference=bool(review), start_coarse=start_coarse,
+                       async_confirmation=prior is None or PAYMENT_TIMEOUT_KEY in prior["trial"]["load"])
+        proposed = next_trial(info["history"], info["firstNumber"], **options)
         if args.command == "next":
             result = dict(proposed, pending=pending, revision=info["revision"], artifacts=info["artifacts"])
             if review:
                 result["reviewedReference"] = review
+            if start_coarse:
+                result["startCoarse"] = True
             return result
         if args.command == "retry-reference":
             if proposed["status"] != "reference-stop" or pending is not None:
                 raise ValueError("当前没有可手动重测的有效 reference 性能失败")
             info["history"][-1]["retryReference"] = True
             write(state, info)
-            return next_trial(info["history"], info["firstNumber"])
+            return next_trial(info["history"], info["firstNumber"], **options)
         if args.command == "freeze":
             if pending is None:
                 t = proposed["trial"]
@@ -447,6 +465,8 @@ def local(args):
                 pending = dict(trial=t, series=info["series"], revision=info["revision"], version=CAPACITY_VERSION)
                 if review:
                     pending["reviewedReference"] = review
+                if start_coarse:
+                    pending["startCoarse"] = True
                 if archive_for(pending).exists():
                     raise ValueError("子批次编号已归档，先核对基线检查点")
                 write(args.state / (identity(pending) + ".json"), pending)
@@ -458,7 +478,7 @@ def local(args):
             path = args.state / "reports" / Path(completed["source"]).name / "decision.json"
             return dict(decision=str(path), verdict=completed["verdict"], next=proposed, alreadyArchived=True)
         if (pending is None or pending["trial"] != proposed["trial"]
-                or pending.get("reviewedReference") != review):
+                or pending.get("reviewedReference") != review or pending.get("startCoarse", False) != start_coarse):
             raise ValueError("请先冻结当前试次")
         if args.command == "launch":
             if archive_for(pending).exists():
@@ -488,7 +508,7 @@ def local(args):
         info["pending"] = None
         write(state, info)
         return dict(decision=str(dest / "decision.json"), verdict=decision["verdict"],
-                    next=next_trial(info["history"], info["firstNumber"], reviewed_reference=bool(review)))
+                    next=next_trial(info["history"], info["firstNumber"], **options))
 
 
 def main():
@@ -497,7 +517,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
     init.add_argument("--first-number", type=int, default=1)
-    init.add_argument("--reviewed-reference", type=Path)
+    origin = init.add_mutually_exclusive_group()
+    origin.add_argument("--reviewed-reference", type=Path)
+    origin.add_argument("--start-coarse", action="store_true", help="从 150/s 恒定新购票独立启动")
     review = commands.add_parser("review-reference", help="只读复核已归档的参照失败")
     review.add_argument("directory", type=Path)
     for name in ("next", "freeze", "launch", "status", "stop", "collect", "retry-reference"):

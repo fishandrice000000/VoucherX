@@ -3,16 +3,27 @@
 from bt_plan import CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, capacity_trial, working_rate
 
 
-def next_trial(history, first_number=1, *, reviewed_reference=False):
+def next_trial(history, first_number=1, *, reviewed_reference=False, start_coarse=False, async_confirmation=True):
     """按顺序重放检查点，保留无效轮、边界抖动与长稳态失败。"""
-    stage, rate = ("calibration", 300) if reviewed_reference else ("reference", 150)
+    if start_coarse and (reviewed_reference or not async_confirmation):
+        raise ValueError("直接摸底只使用新付款预算，且不能继承复核参照")
+    if start_coarse:
+        stage, rate = "coarse", CAPACITY_RATES[0]
+    elif reviewed_reference:
+        stage, rate = "calibration", 300
+    else:
+        stage, rate = "reference", 150
+    known = {"pass", "performance-fail"}
+    if reviewed_reference or start_coarse:
+        known.add("payment-overload")
     candidate = None
     lower = upper = None
     stable_passes = 0
     status = "ready"
     normal = overload = None
     for i, row in enumerate(history, first_number):
-        if status != "ready" or row["trial"] != capacity_trial(stage, rate, i, candidate):
+        if status != "ready" or row["trial"] != capacity_trial(stage, rate, i, candidate,
+                                                                async_confirmation=async_confirmation):
             raise ValueError(f"基线检查点顺序不符 {i}")
         verdict = row["verdict"]
         if verdict == "invalid":
@@ -20,7 +31,6 @@ def next_trial(history, first_number=1, *, reviewed_reference=False):
         if verdict == "safety-fail":
             status = "safety-stop"
             continue
-        known = ("pass", "performance-fail", "payment-overload") if reviewed_reference else ("pass", "performance-fail")
         if verdict not in known:
             raise ValueError(f"未知试次判定 {verdict}")
         passed = verdict == "pass"
@@ -80,7 +90,10 @@ def next_trial(history, first_number=1, *, reviewed_reference=False):
         elif stage == "overload":
             overload = verdict
             status = "complete"
-    next_config = capacity_trial(stage, rate, first_number + len(history), candidate) if status == "ready" else None
+    next_config = None
+    if status == "ready":
+        next_config = capacity_trial(stage, rate, first_number + len(history), candidate,
+                                     async_confirmation=async_confirmation)
     return dict(status=status, trial=next_config, shortPassRate=lower, shortFailRate=upper,
                 stablePasses=stable_passes, capacity=candidate, capacityIsLowerBound=candidate == CAPACITY_MAX_RATE,
                 normalRate=working_rate(candidate) if candidate is not None else None,

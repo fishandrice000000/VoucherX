@@ -132,4 +132,4 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 
 ## BeThere 性能基线
 
-[基线逐场入口](bt_capacity.py)冻结当前试次并按子批次编号启动、查询、回收和复算。基线使用现有 WSL 源码锁、tmux 和校时包装。操作及检查点见[性能基线手册](../eval/bethere-capacity-baseline.md)，原件按[基线索引](../../eval/bt-000-capacity-baseline/README.md)登记。
+[基线逐场入口](bt_capacity.py)冻结当前试次并按子批次编号启动、查询、回收和复算。基线使用现有 WSL 源码锁、tmux 和校时包装。可以使用独立检查点从 150/s 恒定新购票直接摸底，操作见[性能基线手册](../eval/bethere-capacity-baseline.md)，原件按[基线索引](../../eval/bt-000-capacity-baseline/README.md)登记。

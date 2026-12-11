@@ -1,3 +1,4 @@
+from argparse import Namespace
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from bt_capacity import EVAL, MOCK, ORIGIN, PLATFORM, RECEIPT, ROUND, check_receipt, identity, orphan_manifest, recount, verdict
+from bt_capacity import (EVAL, MOCK, ORIGIN, PLATFORM, RECEIPT, ROUND, check_receipt, identity, local,
+                         orphan_manifest, read, recount, verdict, write)
 from bt_job import digest
 from bt_plan import capacity_trial
 
@@ -24,6 +26,74 @@ class CapacityArchiveTest(unittest.TestCase):
         self.assertNotEqual(identity(plan), identity(dict(plan, revision="c" * 40)))
         with self.assertRaises(ValueError):
             identity(dict(plan, series="../bad"))
+
+    def test_direct_start_requires_current_budget_and_freezes_without_reviewed_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            state, raw = path / "state", path / "raw"
+            raw.mkdir()
+            with patch("bt_capacity.RAW", raw), patch("bt_capacity.revision", return_value="b" * 40):
+                info = local(Namespace(state=state, command="init", first_number=13,
+                                       start_coarse=True, reviewed_reference=None))
+                self.assertEqual((True, [], None, None),
+                                 tuple(info[key] for key in ("startCoarse", "history", "pending", "artifacts")))
+                plan = local(Namespace(state=state, command="freeze"))
+                self.assertEqual(capacity_trial("coarse", 150, 13), plan["trial"])
+                self.assertEqual(plan, read(state / (identity(plan) + ".json")))
+                self.assertEqual(plan, local(Namespace(state=state, command="freeze")))
+        self.assertNotIn("reviewedReference", plan)
+        self.assertNotEqual(identity(plan), identity({k: v for k, v in plan.items() if k != "startCoarse"}))
+        for invalid in (dict(startCoarse=False), dict(reviewedReference={}),
+                        dict(trial=capacity_trial("reference", 150, 13)),
+                        dict(trial=capacity_trial("calibration", 300, 13)),
+                        dict(trial=capacity_trial("coarse", 150, 13, async_confirmation=False))):
+            with self.subTest(invalid=invalid.keys()), self.assertRaises(ValueError):
+                identity(dict(plan, **invalid))
+
+    def test_old_state_replays_using_its_frozen_budget(self):
+        plan = descriptor("reference", 150)
+        plan["trial"] = capacity_trial("reference", 150, 1, async_confirmation=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            info = dict(plan, firstNumber=1, history=[dict(trial=plan["trial"], verdict="pass")], pending=None,
+                        artifacts=None)
+            write(state / "series.json", info)
+            next_plan = local(Namespace(state=state, command="next"))
+            self.assertEqual(capacity_trial("calibration", 300, 2, async_confirmation=False), next_plan["trial"])
+
+    def test_direct_recount_only_reclassifies_valid_business_failure_with_payment_proof(self):
+        plan = dict(descriptor(), startCoarse=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            client = folder / ROUND / "client"
+            client.mkdir(parents=True)
+            for file in (client / "run.json", client.parent / "trial.json", folder / RECEIPT):
+                write(file, {})
+
+            def score(command, **_):
+                for original, output in zip(("report.json", "capacity-summary.json"), command[-3::2], strict=True):
+                    value = summary if original == "capacity-summary.json" else {}
+                    write(client.parent / original, value)
+                    write(Path(output), value)
+                return subprocess.CompletedProcess(command, 0)
+
+            base = dict(trial=plan["trial"], measurement=True, business=False, provenSafetyIssues=[],
+                        performance={"verdict": "fail"})
+            proof = {"rejectedOriginals": ["purchase-1"], "executorRejections": {"full": 1}, "settledOrders": 1}
+            cases = [({}, [], proof, "payment-overload"), ({}, [], None, "safety-fail"),
+                     ({}, ["missing-round-file"], proof, "invalid"),
+                     ({"provenSafetyIssues": ["duplicate-ticket"]}, [], proof, "safety-fail")]
+            for i, (overrides, issues, result, expected) in enumerate(cases):
+                summary = dict(base, **overrides)
+                with (self.subTest(expected=expected), patch("bt_capacity.check_receipt", return_value=plan),
+                      patch("bt_capacity.dependencies_match", return_value=(issues, {})),
+                      patch("bt_capacity.subprocess.run", side_effect=score),
+                      patch("bt_capacity.payment_overload", return_value=result) as review):
+                    write(folder / RECEIPT, {"job": "offline", "exit": 0})
+                    outcome = recount(folder, folder / f"case-{i}")
+                    self.assertEqual(expected, outcome["verdict"])
+                    self.assertEqual(not issues and not summary["provenSafetyIssues"], review.called)
+                    self.assertEqual(result if expected == "payment-overload" else None, outcome.get("paymentOverload"))
 
     def test_interrupted_originals_are_sealed_without_inventing_exit(self):
         plan = descriptor()

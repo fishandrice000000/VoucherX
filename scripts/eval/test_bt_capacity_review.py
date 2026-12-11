@@ -71,8 +71,12 @@ class OverloadProofTest(unittest.TestCase):
         path.write_text("".join(json.dumps(row) + "\n" for row in data) if name.endswith(".jsonl") else json.dumps(data))
 
     def test_only_pre_execution_rejection_with_closed_ledger_qualifies(self):
-        self.assertEqual({"rejectedOriginals": ["old"], "executorRejections": {"queue_timeout": 1}, "settledOrders": 1},
-                         payment_overload(self.raw, self.trial))
+        for reason in ("queue_timeout", "full"):
+            with self.subTest(reason=reason):
+                self.samples[-1]["meters"][0]["tags"]["reason"] = reason
+                self.write("app-samples.jsonl", self.samples)
+                self.assertEqual({"rejectedOriginals": ["old"], "executorRejections": {reason: 1}, "settledOrders": 1},
+                                 payment_overload(self.raw, self.trial))
 
     def test_false_rejection_retry_or_missing_application_counter_fail_closed(self):
         for alias in ("PAYMENT_RESULT_UNKNOWN", "UNAVAILABLE", "PAYMENT_BUSY"):
@@ -91,11 +95,14 @@ class OverloadProofTest(unittest.TestCase):
                 self.write("app-samples.jsonl", samples)
                 self.assertIsNone(payment_overload(self.raw, self.trial))
 
-    def test_preparation_connection_busy_does_not_qualify_even_with_a_queue_counter(self):
-        calls = copy.deepcopy(self.calls)
-        calls[-1]["body"]["reason"] = "PREPARATION_CONNECTION"
-        self.write("client/http.jsonl", calls)
-        self.assertIsNone(payment_overload(self.raw, self.trial))
+    def test_other_payment_failures_do_not_qualify_even_with_a_queue_counter(self):
+        for status, body in ((503, {"code": "PAYMENT_BUSY", "reason": "PREPARATION_CONNECTION"}),
+                             (504, {"code": "PAYMENT_RESULT_UNKNOWN"}), (0, {}), (500, {})):
+            with self.subTest(status=status):
+                calls = copy.deepcopy(self.calls)
+                calls[-1].update(status=status, body=body)
+                self.write("client/http.jsonl", calls)
+                self.assertIsNone(payment_overload(self.raw, self.trial))
 
     def test_other_business_or_clock_failure_cannot_be_absorbed(self):
         for change in (dict(issue="unrelated", ids=["old"]), dict(issue="scheduled-payment-unsuccessful", ids=["new"])):
@@ -148,6 +155,38 @@ class ReviewedSequenceTest(unittest.TestCase):
                          (result["status"], result["capacity"], result["normal"], result["overload"]))
         with self.assertRaises(ValueError):
             next_trial(history, 4)
+
+
+class DirectCoarseSequenceTest(unittest.TestCase):
+    def test_direct_start_replays_invalid_boundary_and_three_long_passes(self):
+        history = []
+
+        def next_result():
+            return next_trial(history, 13, start_coarse=True)
+
+        for stage, rate, verdict in (
+            ("coarse", 150, "invalid"), ("coarse", 150, "payment-overload"), ("coarse", 120, "pass"),
+            ("fine", 130, "pass"), ("fine", 140, "performance-fail"), ("boundary", 140, "pass"),
+            ("stable", 130, "payment-overload"), ("stable", 120, "pass"), ("stable", 120, "pass"),
+            ("stable", 120, "pass"), ("normal", 95, "pass"), ("overload", 180, "pass"),
+        ):
+            trial = next_result()["trial"]
+            self.assertEqual(capacity_trial(stage, rate, 13 + len(history), 120 if stage in ("normal", "overload")
+                                            else None), trial)
+            self.assertEqual((5000, 4000), (trial["load"]["paymentHttpTimeoutMs"], trial["load"]["httpTimeoutMs"]))
+            history.append(dict(trial=trial, verdict=verdict))
+        self.assertEqual(("complete", 120, 130, 140), tuple(next_result()[k] for k in
+                         ("status", "capacity", "shortPassRate", "shortFailRate")))
+
+    def test_direct_start_rejects_calibration_history_and_stops_on_safety_failure(self):
+        for options in (dict(reviewed_reference=True), dict(async_confirmation=False)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                next_trial([], 13, start_coarse=True, **options)
+        wrong = dict(trial=capacity_trial("calibration", 300, 13), verdict="pass")
+        with self.assertRaises(ValueError):
+            next_trial([wrong], 13, start_coarse=True)
+        first = dict(trial=capacity_trial("coarse", 150, 13), verdict="safety-fail")
+        self.assertEqual("safety-stop", next_trial([first], 13, start_coarse=True)["status"])
 
 
 if __name__ == "__main__":

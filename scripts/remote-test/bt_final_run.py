@@ -200,6 +200,7 @@ def main():
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS, default=(1, 2, 7, 3, 4, 5, 6))
     parser.add_argument("--resume")
+    parser.add_argument("--rehearsal-repair", help="Record a facility-only source correction before formal input")
     parser.add_argument("--await-collection", action="store_true")
     parser.add_argument("--rehearsal-only", action="store_true")
     args = parser.parse_args()
@@ -225,12 +226,21 @@ def main():
         root = out
     revision = bt_job.output("git", "rev-parse", "HEAD")
     manifest = root / "campaign.json"
-    if manifest.exists() and json.loads(manifest.read_text())["revision"] != revision:
-        raise ValueError("The final campaign revision changed")
-    if not manifest.exists():
+    state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {}
+    if manifest.exists():
+        description = json.loads(manifest.read_text())
+        if description["revision"] != revision:
+            if (not args.rehearsal_repair or not args.rehearsal_only
+                    or any(slot.split("/")[1][:1].isdigit() and any("path" in row for row in history)
+                           for slot, history in state.items())):
+                raise ValueError("The final campaign revision changed")
+            description.setdefault("rehearsalRepairs", []).append(dict(previous=description["revision"],
+                            current=revision, reason=args.rehearsal_repair, atNs=time.time_ns()))
+            description["revision"] = revision
+            atomic(manifest, description)
+    else:
         atomic(manifest, dict(revision=revision, maxAttempts=MAX_ATTEMPTS, officialOrder=ORDER,
                               directed=DIRECTED, groups=GROUPS, minDiskBytes=MIN_FREE_BYTES))
-    state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {}
     valid = True
     for group in args.groups:
         for scenario in DIRECTED.get(group, ()):

@@ -85,7 +85,11 @@ async def fixtures(d, stores, t, rows):
     hot_inventory = await inventory(stores, hot, f)
     warm_session = hot
     final_group = t.get("final", {}).get("group")
+    warm_fixture = f
     if capacity and capacity["stage"] != "reference" and final_group not in (5, 6):
+        # 预热场显式提交桶数，正式场才按对照设计验证生产默认值。
+        if final_group == 4:
+            warm_fixture = dict(f, omitBuckets=False)
         warm_session = await publish(d, t, "warmup", f["quantity"], f["buckets"])
         if warm_session == hot:
             raise ValueError("容量场预热与正式场次的数据库 ID 重合")
@@ -138,7 +142,7 @@ async def fixtures(d, stores, t, rows):
         confirmed_hot = await inventory(stores, hot, expected_hot)
         if final_group == 6:
             receipt.update(preparedPaymentOrders=len(by_id), initialQuantity=hot_inventory["quantity"])
-        warm_inventory = confirmed_hot if warm_session == hot else await inventory(stores, warm_session, f)
+        warm_inventory = confirmed_hot if warm_session == hot else await inventory(stores, warm_session, warm_fixture)
         receipt.update(
             confirmed_hot,
             warmupSessionId=warm_session,

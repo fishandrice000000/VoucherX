@@ -1,6 +1,7 @@
 """Independent MySQL statement digest counters for the isolated entry workload."""
 
 import json
+import re
 import time
 
 from bt_drive_http import until
@@ -27,7 +28,7 @@ async def observe(stores, path, start, end):
     previous = {r["digest"]: r["count"] for r in before["digests"]}
     summary = []
     for row in after["digests"]:
-        text = row["sql"].replace("`", "").lower()
+        text = re.sub(r"\s*,\s*", ", ", row["sql"].replace("`", "").lower())
         if "purchase_request_id as request_id" in text and "from ticket_order where purchase_request_id" in text:
             name = "request"
         elif "from ticket_session where id =" in text and text.startswith("select reservation_version, entry_state") and not text.endswith("for share"):

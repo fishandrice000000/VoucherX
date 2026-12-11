@@ -15,7 +15,7 @@ import threading
 import time
 
 from bt_drive_http import Client, log
-from bt_plan import arrivals, write_json
+from bt_plan import arrivals, http_timeouts, write_json
 
 
 NS = 10**9
@@ -133,11 +133,11 @@ def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version,
         raise ValueError(f"每个回环源地址的容量连接预算不足 {slots}，临时端口范围 {port_range}")
     nofile = limit_files(reserve + 256)
     evidence = Evidence(out)
-    client = Client(url, out, capacity_slots=slots, source_ip=source, evidence=evidence)
+    client = Client(url, out, capacity_slots=slots, source_ip=source, evidence=evidence, timeouts=http_timeouts(t))
     exp = Experiment(client, None, t, session, version, out, warm_session=warm_session, evidence=evidence)
     info = dict(cpu=cpu, cpus=sorted(os.sched_getaffinity(0)), pid=os.getpid(),
                 sourceAddress=source, openFiles=nofile, ephemeralPortRange=list(port_range), slotLimits=slots,
-                sourceSocketReserve=reserve)
+                sourceSocketReserve=reserve, httpTimeoutsMs=client.timeouts)
     # 避免单次扫描冻结的主计划以及准备阶段的长期对象。
     gc.collect()
     gc.freeze()
@@ -236,6 +236,7 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
                 sessionId=session,
                 warmupSessionId=warm_session,
                 driverCpus=list(WORKER_CPUS),
+                httpTimeoutsMs=http_timeouts(t),
                 driverLimits=dict(
                     regularInflight=t["load"]["maxInflight"],
                     purchaseInflight=slots["purchase"] * len(ready),
@@ -311,7 +312,7 @@ async def run(raw, t, args):
         rows = list(arrivals(t))
         url = os.environ["BT_BASE_URL"]
         stores = Stores()
-        d = Client(url, out, slots=t["load"]["maxInflight"])
+        d = Client(url, out, slots=t["load"]["maxInflight"], timeouts=http_timeouts(t))
         try:
             start = time.time_ns()
             session, version, warm_session = await fixtures(d, stores, t, rows)

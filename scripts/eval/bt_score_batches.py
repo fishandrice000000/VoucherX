@@ -957,7 +957,9 @@ def breaker(s, stages):
             sum(in_window(c["sentNs"], a, b) for c in calls)
             for a, b in ((s.begin, start), (start, end), (end, s.end))
         ]
-        unknown_orders = [r["requestId"] for r in old if body(r).get("attemptStatus") == "SENT_UNKNOWN"]
+        from bt_score_payment import unknown_receipt
+
+        unknown_orders = [r["requestId"] for r in old if unknown_receipt(r, s.trial)]
         metric["unknownReceipts"] = len(unknown_orders)
         metric["unknownPaymentClicks"] = unknown_orders
         newly_started = [r for r in calls if in_window(r["sentNs"], end, s.end)]

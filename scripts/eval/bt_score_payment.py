@@ -2,8 +2,17 @@
 
 from collections import Counter, defaultdict
 
+from bt_plan import PAYMENT_TIMEOUT_KEY
 from bt_score import NS, body, in_window
 from bt_score_identity import iso_ns
+
+
+def unknown_receipt(call, trial):
+    """识别该原件执行时期返回的未知付款结论。"""
+    if PAYMENT_TIMEOUT_KEY in trial["load"]:
+        return call["status"] == 504 and body(call).get("code") == "PAYMENT_RESULT_UNKNOWN"
+    return body(call).get("attemptStatus") == "SENT_UNKNOWN"
+
 
 
 def audit(s, stages, roster, wire, start, end, whole):
@@ -29,7 +38,7 @@ def audit(s, stages, roster, wire, start, end, whole):
                 c
                 for c in calls
                 if c["action"] in ("prepare-attempt", "prepare-callback")
-                and body(c).get("attemptStatus") == "SENT_UNKNOWN"
+                and unknown_receipt(c, s.trial)
                 and c.get("attemptId") == row["attemptId"]
             ]
             if len(prep) != 1 or (s.clock_ok and prep[0]["returnedNs"] >= start):
@@ -94,6 +103,8 @@ def audit(s, stages, roster, wire, start, end, whole):
                 continue
             c = clicks[0]
             outcome = body(c).get("attemptStatus")
+            if unknown_receipt(c, s.trial):
+                outcome = "SENT_UNKNOWN"
             new_clicks[outcome or "missing"] += 1
             obj = body(follow[0]).get("order") or {}
             expected = {"SENT_UNKNOWN": "PAYMENT_VERIFYING", "NOT_SENT": "AWAITING_PAYMENT"}.get(outcome)

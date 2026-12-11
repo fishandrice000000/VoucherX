@@ -108,7 +108,7 @@ class ConsumerProfileSelection(unittest.TestCase):
         current = current_trial(old)
         self.assertIn("bethere.recovery.lock-order.scan-delay", old["app"])
         self.assertNotIn("bethere.recovery.lock-order.scan-delay", current["app"])
-        self.assertEqual(old["load"], current["load"])
+        self.assertEqual({**old["load"], "paymentHttpTimeoutMs": 5000}, current["load"])
 
     def test_fixed_rate_rejects_invalid_values_and_other_trials_before_deploy(self):
         import sys

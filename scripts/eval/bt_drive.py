@@ -12,7 +12,7 @@ import resource
 import time
 from bt_drive_http import Client, log, until
 from bt_fixture import Stores, prepare_order, publish, payment_window, finish_payment_drain, wait_for_admission
-from bt_plan import arrivals, make_row, outbox_trial, trial_config, write_json
+from bt_plan import PAYMENT_TIMEOUT_KEY, arrivals, http_timeouts, make_row, outbox_trial, trial_config, write_json
 
 NS = 10**9
 FOLLOW_SLOTS = 512
@@ -484,7 +484,7 @@ async def execute(args):
     expected = trial_config(t["batch"], t["trial"], t["kind"], t["case"],
                             three_quarter_purchase=t["load"].get("purchaseSampling") == "three-of-four-by-phase")
     if t.get("paymentContract") == "outbox-v1":
-        expected = outbox_trial(expected)
+        expected = outbox_trial(expected, async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"])
     if t != expected:
         raise ValueError("场次配置与受支持矩阵不符")
     rows = list(arrivals(t))
@@ -500,7 +500,7 @@ async def execute(args):
     if soft != resource.RLIM_INFINITY and soft < required:
         resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
     d = Client(url, out, slots=slots, follow_slots=FOLLOW_SLOTS,
-               purchase_slots=purchase_slots, payment_slots=payment_slots)
+               purchase_slots=purchase_slots, payment_slots=payment_slots, timeouts=http_timeouts(t))
     stores = Stores()
     exp = None
     try:
@@ -587,6 +587,7 @@ async def execute(args):
                 stopNs=stop,
                 sessionId=session,
                 driverCpus=sorted(os.sched_getaffinity(0)),
+                httpTimeoutsMs=d.timeouts,
                 driverLimits=dict(
                     regularInflight=slots,
                     followInflight=FOLLOW_SLOTS,
@@ -624,7 +625,7 @@ async def execute(args):
             await exp.close_tasks()
             d.events.flush()
             d.plans.flush()
-            parallel(formal, url, out, session, epoch, t["load"]["formalSeconds"])
+            parallel(formal, url, out, session, epoch, t["load"]["formalSeconds"], timeouts=d.timeouts)
             d.events.seek(0, 2)
             d.plans.seek(0, 2)
         else:

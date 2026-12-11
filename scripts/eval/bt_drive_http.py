@@ -9,7 +9,7 @@ import math
 import socket
 import time
 from urllib.parse import urlsplit
-from bt_plan import ORGANIZER, actor_token
+from bt_plan import HTTP_TIMEOUT_MS, ORGANIZER, PAYMENT_HTTP_TIMEOUT_MS, actor_token, payment_post
 
 token = functools.lru_cache(maxsize=65536)(actor_token)
 PURCHASE_RECEIPT = "X-BeThere-Receipt"
@@ -192,9 +192,10 @@ def log(f, d):
 
 class Client:
     def __init__(self, url, out, suffix="", slots=256, *, follow_slots=None, purchase_slots=None,
-                 payment_slots=None, capacity_slots=None, source_ip=None, evidence=None):
+                 payment_slots=None, capacity_slots=None, source_ip=None, evidence=None, timeouts=None):
         self.http = Http(url, source_ip=source_ip)
         self.evidence = evidence
+        self.timeouts = timeouts or {"default": HTTP_TIMEOUT_MS, "payment": PAYMENT_HTTP_TIMEOUT_MS}
         self.events = (out / f"http{suffix}.jsonl").open("x", buffering=256 * 1024) if not evidence else None
         self.plans = (out / f"actions{suffix}.jsonl").open("x", buffering=256 * 1024) if not evidence else None
         self.slot = collections.defaultdict(lambda: asyncio.Semaphore(slots))
@@ -261,6 +262,8 @@ class Client:
         now = time.time_ns()
         planned = planned if planned is not None else now
         record = dict(row, action=action, actionId=identity, plannedNs=planned, method=method, path=path)
+        timeout_ms = self.timeouts["payment" if payment_post(method, path) else "default"]
+        record["clientTimeoutMs"] = timeout_ms
         if path.startswith("/internal/eval/") or path == "/api/organizer/check-ins":
             record["requestBody"] = body
         if not primary:
@@ -314,11 +317,11 @@ class Client:
                 self.peaks[actual_lane] = max(self.peaks[actual_lane], self.inflight[actual_lane])
             try:
                 if self.capacity:
-                    async with asyncio.timeout(4):
+                    async with asyncio.timeout(timeout_ms / 1000):
                         status, reply, server = await self.http.request(method, path, headers, body, clock, stop)
                 else:
                     status, reply, server = await asyncio.wait_for(
-                        self.http.request(method, path, headers, body, clock, stop), 4
+                        self.http.request(method, path, headers, body, clock, stop), timeout_ms / 1000
                     )
             except (OSError, asyncio.TimeoutError, EOFError, ValueError) as exc:
                 status, reply, server = 0, {"error": type(exc).__name__}, None

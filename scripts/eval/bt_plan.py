@@ -62,6 +62,9 @@ CAPACITY_ARCHIVE = "bt-000-capacity-baseline"
 CAPACITY_RATES = (150, 180, 210, 240, 270, 300)
 CAPACITY_MIN_RATE = 120
 CAPACITY_MAX_RATE = 300
+HTTP_TIMEOUT_MS = 4000
+PAYMENT_HTTP_TIMEOUT_MS = 5000
+PAYMENT_TIMEOUT_KEY = "paymentHttpTimeoutMs"
 CAPACITY_STAGES = ("reference", "calibration", "coarse", "fine", "boundary", "stable", "normal", "overload")
 
 
@@ -176,7 +179,7 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three
             gatePerSecond=60 if n == 10 else 0 if n in (4, 9) else 10,
             pollMs=250,
             pollAfterPayment=n not in (2, 3),
-            httpTimeoutMs=4000,
+            httpTimeoutMs=HTTP_TIMEOUT_MS,
             maxInflight=256,
             paymentInflight=128,
         ),
@@ -202,21 +205,35 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three
     return config
 
 
-def outbox_trial(t):
+def outbox_trial(t, *, async_confirmation=True):
     """应用现行契约标记，冻结计划的场次及到达参数仍由 trial_config 负责。"""
     unsupported = ("last-device", "dual-accepted", "notice-recovery")
     if t["fault"]["kind"] == "skip-lock" or t["case"] in unsupported:
         raise ValueError("该历史试次依赖已退役的持久记录或补投协议，使用其原制品与脚本")
     obsolete = ("bethere.recovery.lock-order.", "bethere.payment.direct-confirm", "bethere.payment.callback.fast-ack")
-    return dict(t, paymentContract="outbox-v1", app={key: value for key, value in t["app"].items()
-                                                   if not key.startswith(obsolete)})
+    load = dict(t["load"])
+    if async_confirmation:
+        load[PAYMENT_TIMEOUT_KEY] = PAYMENT_HTTP_TIMEOUT_MS
+    return dict(t, load=load, paymentContract="outbox-v1", app={key: value for key, value in t["app"].items()
+                                                              if not key.startswith(obsolete)})
+
+
+def http_timeouts(trial):
+    """从同一冻结计划提取各 HTTP 来路预算，旧原件沿用当时的 4 秒。"""
+    load = trial["load"]
+    return {"default": load["httpTimeoutMs"], "payment": load.get(PAYMENT_TIMEOUT_KEY, load["httpTimeoutMs"])}
+
+
+def payment_post(method, path):
+    """识别用户付款请求，保留查单、取消、购票和验票的原有时限。"""
+    return method == "POST" and path.startswith("/api/orders/") and path.endswith("/payments")
 
 
 def working_rate(candidate):
     return 5 * (4 * candidate // 25)
 
 
-def capacity_trial(stage, rate, number, candidate=None):
+def capacity_trial(stage, rate, number, candidate=None, *, async_confirmation=True):
     """冻结一个可独立核验的基线试次，令牌速率与需求速率分别记录。"""
     if stage not in CAPACITY_STAGES or type(number) is not int or not 1 <= number <= 9999:
         raise ValueError("基线阶段或原件编号无效")
@@ -238,7 +255,8 @@ def capacity_trial(stage, rate, number, candidate=None):
         if rate not in choices:
             raise ValueError("基线到达速率与阶段不符")
         limit = 150 if stage == "reference" else 500
-    t = outbox_trial(trial_config("bt-002", 1, three_quarter_purchase=stage == "reference"))
+    t = outbox_trial(trial_config("bt-002", 1, three_quarter_purchase=stage == "reference"),
+                     async_confirmation=async_confirmation)
     if stage != "reference":
         t["random"] = False
         t["load"].pop("purchaseStride")
@@ -267,10 +285,11 @@ def capacity_trial(stage, rate, number, candidate=None):
 
 
 def validate_capacity_trial(t):
-    """只接受当前版本的完整冻结配置，任何改动均在展开或部署前报错。"""
+    """验证现行或历史冻结配置，禁止以新的预算改写旧试次。"""
     try:
         params = t["capacity"]
-        expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"])
+        expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"],
+                                  async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"])
     except (KeyError, TypeError) as exc:
         raise ValueError("缺少基线冻结参数") from exc
     if json.dumps(t, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
@@ -583,6 +602,8 @@ def main():
         if not args.batch:
             parser.error("--batch 或 --trial-config 必填")
         t = trial_config(args.batch, args.trial, args.kind, args.case)
+        if t["fault"]["kind"] != "skip-lock" and t["case"] not in ("last-device", "dual-accepted", "notice-recovery"):
+            t = outbox_trial(t)
     if args.command == "show":
         if args.output:
             write_json(args.output, t)

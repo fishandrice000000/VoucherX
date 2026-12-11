@@ -41,11 +41,11 @@ def request(row, session):
     return "GET", f"/api/purchase-requests/{rid}", None
 
 
-def _worker(cpu, rows, base, out, session, epoch, stop, ready, start, calibration):
+def _worker(cpu, rows, base, out, session, epoch, stop, ready, start, calibration, timeouts):
     os.sched_setaffinity(0, {cpu})
 
     async def run():
-        client = Client(base, out, f"-cpu{cpu}", slots=64)
+        client = Client(base, out, f"-cpu{cpu}", slots=64, timeouts=timeouts)
         pending = set()
         inflight = collections.Counter()
         errors = []
@@ -194,7 +194,7 @@ def stub(pipe, expected):
     asyncio.run(main())
 
 
-def parallel(rows, base, out, session, epoch, seconds, calibration=False):
+def parallel(rows, base, out, session, epoch, seconds, calibration=False, *, timeouts=None):
     # Linux WSL 使用 fork 共享已冻结的大清单，子进程只创建各自的 HTTP 池。
     ctx = mp.get_context("fork")
     gate = ctx.Event()
@@ -215,6 +215,7 @@ def parallel(rows, base, out, session, epoch, seconds, calibration=False):
                     ready,
                     gate,
                     calibration,
+                    timeouts,
                 ),
             )
             worker.start()

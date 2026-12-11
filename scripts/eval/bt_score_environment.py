@@ -5,8 +5,8 @@ from bisect import bisect_right
 import bt_mock
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
-from bt_plan import LEGACY_MATRIX, accounts, credential_identity
-from bt_score import delta_ms, in_window, distribution
+from bt_plan import LEGACY_MATRIX, PAYMENT_TIMEOUT_KEY, accounts, credential_identity, http_timeouts, payment_post
+from bt_score import body, delta_ms, in_window, distribution
 
 
 def expected_settings(trial, requested_app=None, *, order_outcomes=False):
@@ -67,7 +67,9 @@ def expected_settings(trial, requested_app=None, *, order_outcomes=False):
                     if not key.startswith("bethere.recovery.payment-notice.")}
         expected.update({
             consumers.PAYMENT_CONTRACT: consumers.OUTBOX,
-            "bethere.payment.confirmation-wait": "PT0.25S",
+            **({"bethere.payment.confirmation-waiter-capacity": 512,
+                "bethere.payment.executor.response-timeout": "PT5S"} if PAYMENT_TIMEOUT_KEY in trial.get("load", {})
+               else {"bethere.payment.confirmation-wait": "PT0.25S"}),
             "bethere.payment.callback.threads": 32,
             "bethere.payment.callback.queue-capacity": 256,
             "bethere.payment.outbox.send-threads": 8,
@@ -134,6 +136,8 @@ def params(s, deployment, runtime):
         obsolete = sorted(k for k in platform if k.startswith(("bethere.background.payment-notice.",
                           "bethere.recovery.payment-notice.", "bethere.payment.direct-confirm",
                           "bethere.payment.callback.fast-ack")))
+        if PAYMENT_TIMEOUT_KEY in s.trial["load"] and "bethere.payment.confirmation-wait" in platform:
+            obsolete.append("bethere.payment.confirmation-wait")
         if obsolete:
             s.problem("obsolete-payment-platform-setting", *obsolete)
         if s.trial["load"].get("purchaseSampling") == "three-of-four-by-phase":
@@ -221,6 +225,8 @@ def environment(s):
         if runtime.get("outcomeStore") != OUTCOME_STORE:
             s.problem("missing-runtime-outcome-store", runtime.get("outcomeStore"))
         s.extra["environment"]["outcomeStore"] = OUTCOME_STORE
+    if PAYMENT_TIMEOUT_KEY in s.trial["load"]:
+        payment_http(s, runtime)
     run = s.run
     durations = {
         "deploy": delta_ms(lifecycle.get("deployEnd"), lifecycle.get("deployStart")),
@@ -285,6 +291,35 @@ def environment(s):
         s.problem("execution-errors", errors)
 
 
+def payment_http(s, runtime):
+    """核对发生器的实际时限，并分别保留客户端超时与平台返回的未知结论。"""
+    expected = http_timeouts(s.trial)
+    if s.run.get("httpTimeoutsMs") != expected or runtime.get("clientHttpTimeoutsMs") != expected:
+        s.problem("client-http-timeout-receipt", expected, runtime.get("clientHttpTimeoutsMs"),
+                  s.run.get("httpTimeoutsMs"))
+    for worker in s.run.get("workers", ()):
+        if worker.get("httpTimeoutsMs") != expected:
+            s.problem("client-worker-http-timeout-receipt", worker.get("cpu"), expected)
+    outcomes, mismatches = Counter(), 0
+    for c in s.calls:
+        payment = payment_post(c.get("method"), c.get("path", ""))
+        if c.get("clientTimeoutMs") != expected["payment" if payment else "default"]:
+            mismatches += 1
+        if payment and c.get("sentNs") is not None:
+            status, receipt = c["status"], body(c)
+            if not status:
+                outcomes["clientTimeout" if receipt.get("error") == "TimeoutError" else "clientTransportError"] += 1
+            elif status == 504 and receipt.get("code") == "PAYMENT_RESULT_UNKNOWN":
+                outcomes["platformUnknown"] += 1
+            elif status == 503 and receipt.get("code") == "PAYMENT_BUSY":
+                outcomes["preparationConnection" if receipt.get("reason") == "PREPARATION_CONNECTION"
+                         else "busyWithoutPreparationFailure"] += 1
+    if mismatches:
+        s.problem("client-http-timeout-mismatch", mismatches)
+    s.extra["paymentHttp"] = {"timeoutsMs": expected, "outcomes": dict(outcomes)}
+
+
+
 def audit_mock(s, runtime, deploy):
     opening = runtime.get("containers", {}).get("mock-channel", {})
     closing = s.file("mock-final-container.json", {})
@@ -320,10 +355,13 @@ def audit_mock(s, runtime, deploy):
         bool(row.get("acknowledged")) and row["notice_id"] not in notice_ids for row in callbacks
     )
     execution = defaultdict(list)
+    prefixes = ("bethere.payment.executor.",)
+    if PAYMENT_TIMEOUT_KEY in s.trial.get("load", {}):
+        prefixes += ("bethere.payment.confirmation.flight", "bethere.payment.calls")
     for row in s.rows("app-samples.jsonl"):
         if in_window(row["ns"], s.begin, s.end):
             for meter in row.get("meters", ()):
-                if meter["name"].startswith("bethere.payment.executor."):
+                if meter["name"].startswith(prefixes):
                     tags = tuple(sorted(meter.get("tags", {}).items()))
                     execution[(meter["name"], meter["statistic"], tags)].append(meter["value"])
     s.extra["paymentExecutor"] = [

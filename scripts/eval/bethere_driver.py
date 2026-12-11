@@ -15,6 +15,8 @@ import time
 from urllib import error, parse, request
 import uuid
 
+from bt_plan import HTTP_TIMEOUT_MS, PAYMENT_HTTP_TIMEOUT_MS, payment_post
+
 RECEIPT_HEADER = "X-BeThere-Receipt"
 
 
@@ -58,11 +60,12 @@ class Driver:
                     headers[RECEIPT_HEADER] = purchase_receipt
         outgoing = request.Request(self.base_url + path, data=body, method=method, headers=headers)
         start = time.time_ns()
+        timeout_ms = PAYMENT_HTTP_TIMEOUT_MS if payment_post(method, path) else HTTP_TIMEOUT_MS
         received = None
         accepted_receipt = None
         try:
             try:
-                reply = request.urlopen(outgoing, timeout=4)
+                reply = request.urlopen(outgoing, timeout=timeout_ms / 1000)
             except error.HTTPError as failure:
                 reply = failure
             with reply:
@@ -78,7 +81,8 @@ class Driver:
         except (ValueError, UnicodeDecodeError):
             result = {"raw": raw.decode(errors="replace")}
         receipt = {"requestId": r, "method": method, "path": path, "sentNs": start,
-                   "returnedNs": end, "status": code, "body": result, "serverReceivedAt": received}
+                   "returnedNs": end, "status": code, "body": result, "serverReceivedAt": received,
+                   "clientTimeoutMs": timeout_ms}
         if submission_no is not None:
             receipt.update(submissionNo=submission_no, postAttempt=post_attempt, plannedNs=planned_ns)
         with self.lock:

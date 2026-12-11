@@ -91,6 +91,12 @@ class OverloadProofTest(unittest.TestCase):
                 self.write("app-samples.jsonl", samples)
                 self.assertIsNone(payment_overload(self.raw, self.trial))
 
+    def test_preparation_connection_busy_does_not_qualify_even_with_a_queue_counter(self):
+        calls = copy.deepcopy(self.calls)
+        calls[-1]["body"]["reason"] = "PREPARATION_CONNECTION"
+        self.write("client/http.jsonl", calls)
+        self.assertIsNone(payment_overload(self.raw, self.trial))
+
     def test_other_business_or_clock_failure_cannot_be_absorbed(self):
         for change in (dict(issue="unrelated", ids=["old"]), dict(issue="scheduled-payment-unsuccessful", ids=["new"])):
             with self.subTest(change=change):

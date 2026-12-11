@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from bt_drive_http import Client
-from bt_plan import make_row, trial_config
+from bt_plan import capacity_trial, http_timeouts, make_row, outbox_trial, trial_config, validate_capacity_trial
 
 
 class FixtureTests(unittest.IsolatedAsyncioTestCase):
@@ -70,6 +70,40 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(sent["receiptReceived"])
             self.assertTrue(follow["receiptSent"])
             self.assertNotIn("receiptSent", other)
+
+    async def test_user_payment_timeout_matches_frozen_plan_for_both_clients(self):
+        legacy = capacity_trial("coarse", 150, 1, async_confirmation=False)
+        current = capacity_trial("coarse", 150, 1)
+        validate_capacity_trial(legacy)
+        validate_capacity_trial(current)
+        self.assertEqual({"default": 4000, "payment": 4000}, http_timeouts(legacy))
+        wanted = {"default": 4000, "payment": 5000}
+        self.assertEqual(wanted, http_timeouts(current))
+        self.assertEqual(wanted, http_timeouts(outbox_trial(trial_config("bt-009", 1))))
+        row = make_row(current, "payment", 0, 0, "formal")
+        for mode in (None, {"payment": 1, "follow": 1, "control": 1}):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, {"BT_AUTH_SECRET": "offline"}
+            ):
+                d = Client("http://127.0.0.1", Path(tmp), capacity_slots=mode, timeouts=wanted)
+                try:
+                    async def stub(method, path, headers, body, clock, stop):
+                        clock["sentNs"] = time.time_ns()
+                        if path.endswith("/payments"):
+                            raise TimeoutError("客户端先到期")
+                        return 200, {}, None
+
+                    d.http.request = stub
+                    timer_name = "timeout" if mode else "wait_for"
+                    with patch(f"bt_drive_http.asyncio.{timer_name}", wraps=getattr(asyncio, timer_name)) as timer:
+                        expired = await d.call(row, "payment", "POST", "/api/orders/1/payments", lane="payment")
+                        self.assertEqual((0, "TimeoutError"), (expired["status"], expired["body"]["error"]))
+                        self.assertEqual(5000, expired["clientTimeoutMs"])
+                        returned = await d.call(row, "get", "GET", "/api/purchase-requests/x", lane="follow")
+                        self.assertEqual(4000, returned["clientTimeoutMs"])
+                        self.assertEqual([5, 4], [call.args[-1] for call in timer.call_args_list])
+                finally:
+                    d.close()
 
     async def test_follow_budget_is_independent_of_regular_and_payment_slots(self):
         with tempfile.TemporaryDirectory() as tmp:

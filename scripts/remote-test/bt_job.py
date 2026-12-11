@@ -26,7 +26,8 @@ ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
-from bt_plan import BATCHES, COUNTS, MATRIX, accounts, credential_identity, trial_config, outbox_trial
+from bt_plan import (BATCHES, COUNTS, MATRIX, PAYMENT_HTTP_TIMEOUT_MS, PAYMENT_TIMEOUT_KEY, accounts,
+                     credential_identity, http_timeouts, trial_config, outbox_trial)
 from bt_observe import api
 import bt_consumer_resources as consumers
 import bt_mock
@@ -41,7 +42,8 @@ PAYMENT = {
     "bethere.payment.executor.concurrency": 128,
     "bethere.payment.executor.queue-capacity": 64,
     "bethere.payment.executor.queue-timeout": "PT0.25S",
-    "bethere.payment.executor.response-timeout": "PT3.5S",
+    "bethere.payment.executor.response-timeout": "PT5S",
+    "bethere.payment.confirmation-waiter-capacity": 512,
     "bethere.payment.executor.shutdown-timeout": "PT10S",
 }
 PURCHASE_HANDOFF = "bethere.purchase.handoff"
@@ -328,6 +330,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, None, issue_resources,
                                          lock_resources=lock_resources)
     settings = {k: v for k, v in settings.items() if not k.startswith(consumers.BASE + "payment-notice.")}
+    if t["load"].get(PAYMENT_TIMEOUT_KEY) != PAYMENT_HTTP_TIMEOUT_MS:
+        raise ValueError("现行制品要求新付款计划，历史原件由其冻结参数离线复算")
     requested_app = {**settings, **PAYMENT, **t["app"], consumers.PAYMENT_CONTRACT: consumers.OUTBOX}
     if fixed_admission_rate is not None:
         requested_app["bethere.admission.fixed-rate"] = fixed_admission_rate
@@ -580,6 +584,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 queues=queues,
                 jvm=jvm,
                 requestedApp=requested_app,
+                clientHttpTimeoutsMs=http_timeouts(t),
                 credentialRoster=credential_roster,
                 artifacts={p.name: digest(p) for p in (platform_jar, MOCK)},
                 containers=containers,

@@ -104,7 +104,7 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 
 渠道 Mock 的 Docker 构建上下文为独立 Maven 工程 `mock-channel/`。在 WSL 先打包该工程，再按[票务启动说明](../../README.md)启动平台 MySQL 和独立 Mock。
 
-单笔冒烟接受 DIRECT 或 NOTICE 收款来源，独立验证渠道收到回调应答、平台已入库通知最终处理完成及平台和独立渠道交易一致。单笔冒烟先回读 Broker 实际刷盘类型，在 WSL 启动并关闭一次平台 JVM。购票收到 202 时核对凭据，并在原号 GET 带回。同一 Mock 进程内重复运行可复核原收款、原票及验票回执。Mock 重启清空独立账本，须使用新夹具和独立部署。每次的 `ledger/verification.json` 保存逐笔裁决、资金和库存，`ledger/deployment.json` 保存平台 Flyway、渠道启动号、进程实际 CPU 掩码及启动预算。
+单笔冒烟按 5 秒用户付款时限验收到 `attemptStatus=PAID`。接受 DIRECT 或 NOTICE 收款来源，独立验证渠道收到回调应答、平台已入库通知最终处理完成及平台和独立渠道交易一致。单笔冒烟先回读 Broker 实际刷盘类型，在 WSL 启动并关闭一次平台 JVM。购票收到 202 时核对凭据，并在原号 GET 带回。同一 Mock 进程内重复运行可复核原收款、原票及验票回执。Mock 重启清空独立账本，须使用新夹具和独立部署。每次的 `ledger/verification.json` 保存逐笔裁决、资金和库存，`ledger/deployment.json` 保存平台 Flyway、渠道启动号、进程实际 CPU 掩码及启动预算。
 
 票务验收结果按独立编号回收。例如 `scripts/remote-test/collect.sh "$JOB" bt-001-checkin bt-001-1` 写入 `eval/bt-001-checkin/raw/bt-001-1/`。回收要求任务日志及实际退出码齐全。只有实际试次产生后才在评测索引登记编号。[票务驱动、采集和逐单核对](../eval/README.md#bethere-购票驱动与账实核对)
 
@@ -114,7 +114,7 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 
 新计划按[票务购票流量](../eval/bethere-experiments.md#选批与选场)折半。协调器将购票步长保存在检查点，已有全量试次的目录保留给原版本和离线统计，新负载使用独立目录。
 
-[设施验收](verify-bt-facilities.sh)运行离线矩阵、评分和组件测试。[整套协调器](bt_campaign.py)管理 40 场正式矩阵的执行、暂停、旧检查点转换和编号回收。[整套启动脚本](launch-bt-campaign.sh)组合 [Windows 电源工具](bt_windows.py)和[本场电源请求](bt_windows_guard.ps1)。部署、线端和原件分别由[实验模板](bt-compose.yaml)、[健康吞吐双向直连接线](bt-compose-direct.yaml)、[协议代理](bt_proxy.py)、[运行采样](bt_observe.py)和[独立队列读取](BtTopicEvidence.java)提供。
+[设施验收](verify-bt-facilities.sh)运行离线矩阵、评分和组件测试。新计划的用户付款客户端预算 5 秒、其他请求 4 秒。启动回执核对平台 5 秒付款预算和 512 个跟随订阅位置，运行回执保存发生器预算。[整套协调器](bt_campaign.py)管理 40 场正式矩阵的执行、暂停、旧检查点转换和编号回收。[整套启动脚本](launch-bt-campaign.sh)组合 [Windows 电源工具](bt_windows.py)和[本场电源请求](bt_windows_guard.ps1)。部署、线端和原件分别由[实验模板](bt-compose.yaml)、[健康吞吐双向直连接线](bt-compose-direct.yaml)、[协议代理](bt_proxy.py)、[运行采样](bt_observe.py)和[独立队列读取](BtTopicEvidence.java)提供。
 
 电源工具的 `wait-hibernate` 读取已保存的任务回执，等待约定时刻过后连续观察 Windows SSH 端口离线。该回执供监控会话在本地统计前核对。
 

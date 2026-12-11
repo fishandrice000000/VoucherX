@@ -493,6 +493,34 @@ class ScoreTest(unittest.TestCase):
             score.performance(stages)
             self.assertEqual(score.thresholds["first-checkin-p99-ms"]["maximum"], 150)
 
+    def test_payment_timeout_receipts_are_distinct_and_legacy_unknown_is_preserved(self):
+        from types import SimpleNamespace
+        from bt_plan import outbox_trial, trial_config
+        from bt_score_environment import payment_http
+        from bt_score_payment import unknown_receipt
+
+        legacy = trial_config("bt-009", 1)
+        trial = outbox_trial(legacy)
+        old = {"status": 200, "body": {"attemptStatus": "SENT_UNKNOWN"}}
+        actual = {"status": 504, "body": {"code": "PAYMENT_RESULT_UNKNOWN"}}
+        self.assertTrue(unknown_receipt(old, legacy))
+        self.assertFalse(unknown_receipt(actual, legacy))
+        self.assertTrue(unknown_receipt(actual, trial))
+        self.assertFalse(unknown_receipt(old, trial))
+        defaults = {"default": 4000, "payment": 5000}
+        payment = {"method": "POST", "path": "/api/orders/7/payments", "sentNs": 1, "clientTimeoutMs": 5000}
+        problems, extra = [], {}
+        score = SimpleNamespace(trial=trial, run={"httpTimeoutsMs": defaults}, extra=extra,
+                                problem=lambda *issue: problems.append(issue), calls=[
+            dict(payment, **actual),
+            dict(payment, status=0, body={"error": "TimeoutError"}),
+            dict(payment, status=503, body={"code": "PAYMENT_BUSY", "reason": "PREPARATION_CONNECTION"}),
+        ])
+        payment_http(score, {"clientHttpTimeoutsMs": defaults})
+        self.assertEqual([], problems)
+        self.assertEqual({"platformUnknown": 1, "clientTimeout": 1, "preparationConnection": 1},
+                         extra["paymentHttp"]["outcomes"])
+
     def test_successful_original_and_exact_quantile(self):
         self.assertEqual(distribution(range(1, 101), 98), dict(n=100, p50=50, p99=99, max=100, over=2))
         self.assertIsNone(distribution([])["p99"])

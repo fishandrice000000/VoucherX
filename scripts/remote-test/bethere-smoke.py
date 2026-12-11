@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from bt_job import check_platform_outcome_store, check_synchronous_broker
 import bt_mock
+from bt_plan import HTTP_TIMEOUT_MS, PAYMENT_HTTP_TIMEOUT_MS, payment_post
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE = Path(os.environ.get("BETHERE_STATE_DIR", Path.home() / "voucherx-runner/state/bethere"))
@@ -34,8 +35,9 @@ def api(method, path, token=None, body=None, *, receipt=None):
         headers[RECEIPT_HEADER] = receipt
     req = Request(BASE + path, headers=headers, method=method,
                   data=None if body is None else json.dumps(body).encode())
+    timeout_ms = PAYMENT_HTTP_TIMEOUT_MS if payment_post(method, path) else HTTP_TIMEOUT_MS
     try:
-        with urlopen(req, timeout=4) as response:
+        with urlopen(req, timeout=timeout_ms / 1000) as response:
             return response.status, json.load(response), response.headers.get(RECEIPT_HEADER)
     except HTTPError as error:
         return error.code, json.load(error), None
@@ -117,7 +119,8 @@ def exercise(tokens, platform_pid):
         assert sql(f"SELECT COUNT(*) FROM ticket_payment WHERE order_id={order['id']}") == "0"
     pay_status, payment, _ = api("POST", f"/api/orders/{order['id']}/payments", tokens[1],
                                  {"attemptId": fixture["attemptId"]})
-    assert pay_status == 200, (pay_status, payment)
+    assert pay_status == 200 and payment.get("attemptStatus") == "PAID", (pay_status, payment)
+    assert (payment["orderId"], payment["attemptId"]) == (order["id"], fixture["attemptId"]), payment
     for _ in range(160):
         _, progress, _ = api("GET", f"/api/purchase-requests/{request}", tokens[1], receipt=purchase_receipt)
         if progress["progress"] in ("PAID_PENDING_ISSUE","ISSUED","CHECKED_IN"):
@@ -146,11 +149,12 @@ def exercise(tokens, platform_pid):
     independent = channel_payments[payment["paymentId"]]
     assert independent["order_id"] == int(order["id"]), independent
     channel = f"{independent['transaction_id']}\t{independent['received_cents']}"
-    assert channel == receipt, (channel, receipt)
+    assert channel == receipt and payment["transactionId"] == independent["transaction_id"], (payment, channel, receipt)
     fixture["paymentId"] = payment["paymentId"]
     FIXTURE.write_text(json.dumps(fixture))
     print(json.dumps({"stage":"payment", "orderId":order["id"], "payment":payment, "receipt":receipt,
-                      "progress":progress["progress"], "notification":notice or "FAST_ACK", "channelAcknowledged":acknowledged, "confirmedBy":source, "channelReceipt":channel}))
+                      "progress":progress["progress"], "notification":notice or "FAST_ACK", "channelAcknowledged":acknowledged, "confirmedBy":source, "channelReceipt":channel,
+                      "clientTimeoutMs":PAYMENT_HTTP_TIMEOUT_MS}))
 
     env = dict(os.environ, BETHERE_AUDIENCE_TOKEN=tokens[1], BETHERE_ORGANIZER_TOKEN=tokens[0])
     client, ledger = RESULT / "client", RESULT / "ledger"

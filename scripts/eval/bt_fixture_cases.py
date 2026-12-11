@@ -297,6 +297,7 @@ def fixture_wire(raw, paid, close, hold, callback=(), lookup=()):
 
 async def mock_outage(exp, raw, whole):
     from bt_drive import window
+    from bt_score_payment import unknown_receipt
 
     d = exp.d
     n = 100 if whole else 1
@@ -331,12 +332,15 @@ async def mock_outage(exp, raw, whole):
         )
         check(all(r["status"] == 200 for r in successful), successful)
         replies = await asyncio.gather(*(click(r) for r in old[pos : pos + 4]))
-        check(all(r["body"].get("attemptStatus") == "SENT_UNKNOWN" for r in replies), replies)
+        check(all(unknown_receipt(r, exp.t) for r in replies), replies)
     callback_payment = None
     if healthy:
         third = await click(healthy[0], "prepare-callback")
-        check(third["body"].get("attemptStatus") == "SENT_UNKNOWN", third)
-        callback_payment = third["body"]["paymentId"]
+        check(unknown_receipt(third, exp.t), third)
+        oid = int(healthy[0]["expectedOrderId"])
+        callback_payment = await exp.stores.sql(
+            f"SELECT payment_id FROM ticket_payment WHERE order_id={oid} AND possibly_sent=1")
+        check(callback_payment, "缺少已登记过发送的回调测试原单")
     for r in close:
         cancel = await d.call(r, "request-close", "POST", f"/api/orders/{r['expectedOrderId']}/cancel")
         check(cancel["body"].get("status") == "CLOSE_VERIFYING", cancel)
@@ -358,7 +362,7 @@ async def mock_outage(exp, raw, whole):
     for r in paid + close + new:
         deadline = dt.datetime.fromisoformat(r["expectedPaymentDeadline"].replace("Z", "+00:00")).timestamp()
         check(deadline > end / 10**9 + 120, ("定向原单未覆盖解除后120秒观察窗", r["requestId"], deadline))
-    write_json(exp.out / "run.json", dict(epochNs=begin, stopNs=end, sessionId=exp.session))
+    write_json(exp.out / "run.json", dict(epochNs=begin, stopNs=end, sessionId=exp.session, httpTimeoutsMs=d.timeouts))
     write_json(
         exp.out / "outage-roster.json",
         dict(
@@ -527,6 +531,7 @@ async def run_case(exp, raw):
         if not (exp.out / "run.json").exists():
             write_json(
                 exp.out / "run.json",
-                dict(epochNs=result["startedNs"], stopNs=result["endedNs"], sessionId=exp.session),
+                dict(epochNs=result["startedNs"], stopNs=result["endedNs"], sessionId=exp.session,
+                     httpTimeoutsMs=exp.d.timeouts),
             )
         (exp.out / "plan.jsonl").touch(exist_ok=True)

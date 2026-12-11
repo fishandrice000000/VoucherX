@@ -1,9 +1,12 @@
 package com.bethere.admission;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 import static org.mockito.Mockito.*;
 import java.io.IOException;
 import java.sql.SQLException;
+import java.time.Duration;
+import java.util.Map;
 import javax.sql.DataSource;
 import com.bethere.order.OrderPaymentWindow;
 import com.bethere.order.lock.LockDeliveryProperties;
@@ -20,11 +23,54 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.ApplicationContext;
 import org.springframework.core.io.support.ResourcePropertySource;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.mock.env.MockEnvironment;
 import tools.jackson.databind.json.JsonMapper;
 
 /** 用真实配置绑定和覆盖验证平台审计反映实际行为参数，不泄漏连接及身份秘密。 */
 class PlatformRuntimeSettingsTest {
+    /**
+     * 从打包配置绑定 AIMD 默认值，并通过环境变量切换固定模式和令牌补充速率。
+     * @throws IOException 无法读取平台打包的配置
+     */
+    @Test
+    void bindsAdmissionDefaultsAndHonorsEnvironmentOverrides() throws IOException {
+        var env = new StandardEnvironment();
+        env.getPropertySources().replace(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+                new SystemEnvironmentPropertySource(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+                        Map.of()));
+        env.getPropertySources().addLast(new ResourcePropertySource("classpath:application.properties"));
+        var binder = Binder.get(env);
+        var admission = binder.bindOrCreate("bethere.admission", PurchaseAdmissionProperties.class);
+        var redis = binder.bindOrCreate("bethere.purchase.redis", RedisPurchaseProperties.class);
+        assertThat(admission.mode()).isEqualTo(PurchaseAdmissionProperties.Mode.AIMD);
+        assertThat(redis.tokensPerSecond()).isEqualTo(180);
+        assertThat(env.getRequiredProperty("bethere.admission.fixed-rate", Integer.class)).isEqualTo(180);
+        assertThat(redis.tokenCapacity()).isEqualTo(100);
+        assertThat(admission.minimumRate()).isEqualTo(10);
+        assertThat(admission.maximumRate()).isEqualTo(200);
+        assertThat(admission.increaseStep()).isEqualTo(10);
+        assertThat(admission.decreaseFactor()).isCloseTo(0.75, within(0.000001));
+        assertThat(admission.resumeRate()).isEqualTo(50);
+        assertThat(admission.resumeLimit()).isEqualTo(60);
+        assertThat(admission.warningLimit()).isEqualTo(150);
+        assertThat(admission.protectionLimit()).isEqualTo(500);
+        assertThat(admission.sampleDelay()).isEqualTo(Duration.ofMillis(500));
+        assertThat(admission.sampleValidity()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(admission.resumeSamples()).isEqualTo(2);
+        assertThat(admission.growthSamples()).isEqualTo(2);
+
+        env.getPropertySources().replace(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+                new SystemEnvironmentPropertySource(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+                        Map.of("BETHERE_ADMISSION_MODE", "fixed", "BETHERE_ADMISSION_FIXED_RATE", "165")));
+        var overridden = Binder.get(env);
+        assertThat(overridden.bindOrCreate("bethere.admission", PurchaseAdmissionProperties.class).adaptive())
+                .isFalse();
+        assertThat(overridden.bindOrCreate("bethere.purchase.redis", RedisPurchaseProperties.class).tokensPerSecond())
+                .isEqualTo(165);
+    }
+
     /** 内部运行覆盖、生效池和未显式设置的默认参数均能进入可解析的单行快照。
      * @throws IOException 无法读取平台打包的配置
      * @throws SQLException 无法展开测试连接池

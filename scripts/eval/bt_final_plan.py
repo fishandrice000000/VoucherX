@@ -50,6 +50,8 @@ def config(group, seed, arm, sample=False, calibration=False):
     warm, formal, valley = (90, 300, 60) if mixed else (15, 60 if group == 5 else 30, 0 if group == 5 else 30)
     if sample:
         warm, formal, valley = (12, 18, 4) if mixed else (5, 15, 0 if group == 5 else 10)
+        if group == 4:
+            formal = 60
     t = capacity_trial("coarse", 180, 1, run_profile=FAST_RUN_PROFILE)
     t.update(
         batch={3: "bt-002", 4: "bt-003", 5: "bt-004", 6: "bt-009"}[group], seed=seed, arm=arm,
@@ -66,6 +68,8 @@ def config(group, seed, arm, sample=False, calibration=False):
                      pollAfterPayment=False)
     t["fixtures"].update(quantity=100000, buckets=1 if group == 4 and arm == "A" else 128,
                          omitBuckets=group == 4 and arm == "B")
+    if group == 4:
+        t["final"]["socketMode"] = "defer-port"
     if group == 5:
         t["app"]["bethere.eval.front-reads"] = arm == "A"
         t["app"]["bethere.eval.mysql-entry-tag"] = True

@@ -94,3 +94,35 @@ class FinalRetryTest(unittest.TestCase):
                 verify_environment(folder, pair, runtime, t)
                 self.assertEqual(runtime["requestedApp"], {key: arm == "B"})
                 self.assertTrue((folder / "pair-environment.json").exists())
+
+    def test_bound_stock_socket_gets_its_port_on_connect(self):
+        import asyncio
+        from bt_drive_http import Http
+
+        async def check():
+            peer = asyncio.Event()
+
+            async def received(reader, writer):
+                peer.set()
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_server(received, "127.0.0.1", 0)
+            client = Http(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+                          source_ip="127.0.0.2", defer_port=True)
+            try:
+                await client.prepare_source_sockets(1)
+                prepared, _ = client.sources.prepared[0].result()
+                self.assertEqual(prepared.getsockname(), ("127.0.0.2", 0))
+                _, writer = await client.connect_source_socket()
+                await asyncio.wait_for(peer.wait(), timeout=2)
+                self.assertEqual(writer.get_extra_info("sockname")[0], "127.0.0.2")
+                self.assertGreater(writer.get_extra_info("sockname")[1], 0)
+                writer.close()
+                await writer.wait_closed()
+            finally:
+                client.sources.close()
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(check())

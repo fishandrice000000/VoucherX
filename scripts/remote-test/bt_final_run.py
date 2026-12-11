@@ -50,6 +50,7 @@ def verify_environment(raw, counterpart, runtime, t):
         brokerFlush=runtime["brokerFlushDiskType"],
         redo=runtime["mysqlRedoCapacityBytes"],
         logicalInputs=fingerprint(t),
+        driverSocketMode=t["final"].get("socketMode"),
     )
     if counterpart is not None:
         if counterpart.exists():
@@ -189,7 +190,7 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
             continue
         for seed, arm in ORDER:
             t = config(group, seed, arm)
-            counterpart = work / f"{group}-{seed}.json"
+            counterpart = payloads / f"{group}-{seed}.json"
             valid = perform(root, group, f"{seed}-{arm.lower()}",
                             lambda path: round_for(t, path, pair=counterpart), state, collect_before_retry)
             all_valid &= valid
@@ -214,6 +215,8 @@ def main():
     parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS, default=(1, 2, 7, 3, 4, 5, 6))
     parser.add_argument("--resume")
     parser.add_argument("--rehearsal-repair", help="Record a facility-only source correction before formal input")
+    parser.add_argument("--repair-group", type=int, choices=VARIABLE,
+                        help="Apply a facility repair to an independently invalid experimental group")
     parser.add_argument("--recheck", action="append", default=[],
                         choices=[f"{group:03d}/prerun-{arm}" for group in VARIABLE for arm in "ab"])
     parser.add_argument("--await-collection", action="store_true")
@@ -247,12 +250,19 @@ def main():
     if manifest.exists():
         description = json.loads(manifest.read_text())
         if description["revision"] != revision:
-            if (not args.rehearsal_repair
-                    or any(slot.split("/")[1][:1].isdigit() and any("path" in row for row in history)
-                           for slot, history in state.items())):
+            formal_runs = {slot: history for slot, history in state.items()
+                           if slot.split("/")[1][:1].isdigit() and any("path" in row for row in history)}
+            if args.repair_group is None:
+                allowed = not formal_runs
+            else:
+                affected = f"{args.repair_group:03d}/"
+                allowed = not any(key.startswith(affected) and any(row.get("valid") for row in history)
+                                  for key, history in formal_runs.items())
+            if not args.rehearsal_repair or not allowed:
                 raise ValueError("The final campaign revision changed")
             description.setdefault("rehearsalRepairs", []).append(dict(previous=description["revision"],
-                            current=revision, reason=args.rehearsal_repair, recheck=args.recheck, atNs=time.time_ns()))
+                            current=revision, group=args.repair_group, reason=args.rehearsal_repair,
+                            recheck=args.recheck, atNs=time.time_ns()))
             description["revision"] = revision
             atomic(manifest, description)
     else:

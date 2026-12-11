@@ -18,8 +18,9 @@ PURCHASE_RECEIPT = "X-BeThere-Receipt"
 class SourceSockets:
     """在专用线程准备未连接的源地址 socket，供 HTTP 循环按需连接。"""
 
-    def __init__(self, source_ip, reserve):
+    def __init__(self, source_ip, reserve, *, defer_port=False):
         self.source = (source_ip, 0)
+        self.defer_port = defer_port
         self.reserve = reserve
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capacity-bind")
         self.prepared = collections.deque(self.executor.submit(self.bind) for _ in range(reserve))
@@ -32,6 +33,9 @@ class SourceSockets:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             start = time.monotonic_ns()
+            if self.defer_port:
+                # 允许内核在 connect 时分配端口，避免串行补位向 WSL 逐个预留闲置端口。
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_BIND_ADDRESS_NO_PORT, 1)
             sock.bind(self.source)
             elapsed = (time.monotonic_ns() - start) / 1e6
             sock.setblocking(False)
@@ -83,17 +87,18 @@ class SourceSockets:
 
 
 class Http:
-    def __init__(self, url, *, source_ip=None):
+    def __init__(self, url, *, source_ip=None, defer_port=False):
         u = urlsplit(url)
         if u.scheme != "http" or u.hostname not in ("localhost", "127.0.0.1"):
             raise ValueError("仅支持本机实验 HTTP 入口")
         self.host, self.port = u.hostname, u.port or 80
         self.source_ip = source_ip
+        self.defer_port = defer_port
         self.sources = None
         self.idle = []
 
     async def prepare_source_sockets(self, reserve):
-        self.sources = SourceSockets(self.source_ip, reserve)
+        self.sources = SourceSockets(self.source_ip, reserve, defer_port=self.defer_port)
         await self.sources.preload()
 
     async def connect_source_socket(self):
@@ -194,8 +199,8 @@ def log(f, d):
 
 class Client:
     def __init__(self, url, out, suffix="", slots=256, *, follow_slots=None, purchase_slots=None,
-                 payment_slots=None, capacity_slots=None, source_ip=None, evidence=None, timeouts=None):
-        self.http = Http(url, source_ip=source_ip)
+                 payment_slots=None, capacity_slots=None, source_ip=None, evidence=None, timeouts=None, defer_port=False):
+        self.http = Http(url, source_ip=source_ip, defer_port=defer_port)
         self.evidence = evidence
         self.timeouts = timeouts or {"default": HTTP_TIMEOUT_MS, "payment": PAYMENT_HTTP_TIMEOUT_MS}
         self.events = (out / f"http{suffix}.jsonl").open("x", buffering=256 * 1024) if not evidence else None

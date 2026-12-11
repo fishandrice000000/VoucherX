@@ -134,6 +134,8 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 
 ## BeThere 性能基线
 
-[基线逐场入口](bt_capacity.py)冻结当前试次并按子批次编号启动、查询、回收和复算。基线使用现有 WSL 源码锁、tmux 和校时包装。可以使用独立检查点从 150/s 恒定新购票直接摸底，操作见[性能基线手册](../eval/bethere-capacity-baseline.md)，原件按[基线索引](../../eval/bt-000-capacity-baseline/README.md)登记。
+[基线逐场入口](bt_capacity.py)冻结当前试次并按子批次编号启动、查询、回收和复算。基线使用现有 WSL 源码锁、tmux 和校时包装。新系列的静置和付款观察各 30 秒，历史回放与原始计划一致，详见[试次准备与回收](../eval/bethere-capacity-baseline.md#试次准备与回收)。可以使用独立检查点从 150/s 恒定新购票直接摸底，操作见[性能基线手册](../eval/bethere-capacity-baseline.md)，原件按[基线索引](../../eval/bt-000-capacity-baseline/README.md)登记。
+
+[制品管理](bt_capacity_artifacts.py)在同系列中按提交和摘要复用构建产物与 Mock 镜像。[归档器](bt_archive.py)记录无损压缩传输的实际字节数，逐文件比对远端和场内摘要。[制品回归](test_bt_capacity_artifacts.py)与[回收回归](test_bt_capacity_archive.py)覆盖缓存漂移、回执篡改和重复回收。基线的 `wait --timeout 1800` 只监听当前冻结任务，返回后核对真实退出码再回收。
 
 [长稳态单场 redo 容量对照](../eval/bethere-capacity-baseline.md#长稳态单场-redo-容量对照)用独立检查点和归档号重放已复核的长稳态输入，并归档 MySQL 容量回读。

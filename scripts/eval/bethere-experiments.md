@@ -69,7 +69,7 @@ JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-b
 JOB=$(ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/run-bt-experiment.sh --batch bt-002 --kind rerun --trial 3')
 ```
 
-预跑、定向、正式和补跑均在部署完成后静置 60 秒，让 Broker 的消费者完成首次拉取的准备。背景验票夹具从受理回包开始最多按原号观察 120 秒，给 Broker 普通重投留出时间，夹具齐全后才进入预热和正式发压。任务标识用启动命令的标准输出保存。SSH 断开时用 `ssh voucherx-runner 'tmux list-sessions'` 查看，重新连接同一个任务。状态命令读取 `task.log` 尾部和真实 `exit.status`。源码锁占用时新作业退出 75。WSL 停机后的恢复见[远程执行说明](../remote-test/README.md)。
+单独启动的预跑、正式和补跑计划使用 `runProfile=fast-v1`。部署就绪检查通过后静置 30 秒。定向夹具和存量协调器沿用原计划，未标记版本的试次静置 60 秒。背景验票夹具从受理回包开始最多按原号观察 120 秒，给 Broker 普通重投留出时间，夹具齐全后才进入预热和正式发压。任务标识用启动命令的标准输出保存。SSH 断开时用 `ssh voucherx-runner 'tmux list-sessions'` 查看，重新连接同一个任务。状态命令读取 `task.log` 尾部和真实 `exit.status`。源码锁占用时新作业退出 75。WSL 停机后的恢复见[远程执行说明](../remote-test/README.md)。
 
 ### Broker 同步刷盘受理专项
 
@@ -140,7 +140,7 @@ bt-002 健康场和 bt-003 的预跑、正式及补跑在 `trial.json` 中冻结
 
 健康 bt-002 与 bt-003 将 `score.visibleLockP99Ms=5000` 和 `score.firstPaymentToIssueP99Ms=10000` 写入试次。按正式段首次购票所属原号计分，锁票成功与失败分组，首次付款实发至出票提交 P99 单独判定。等于门槛视为达标。渠道实收至出票仅用于诊断。无样本时该项留空，漏票仍逐单判业务失败。
 
-bt-002、bt-003 的新计划在 `trial.json` 记录 `load.pollAfterPayment=false`。收到 202 后仍每次间隔 250 ms 查锁票。所有派生付款请求结束后，驱动按本场最后一次付款实发与渠道最后实收的较晚时刻观察 60 秒，到期重读渠道主库，迟到实收延长观察。`client/drain.json` 记录实发、最后实收、截止和实际观察时刻。最终逐笔结果取自平台和渠道快照及出票提交事件。
+bt-002、bt-003 的新计划在 `trial.json` 记录 `load.pollAfterPayment=false`。收到 202 后仍每次间隔 250 ms 查锁票。所有派生付款请求结束后，驱动从本场最后一次付款实发与渠道最后实收的较晚时刻起观察 30 秒（原计划 60 秒），到期重读渠道账本，迟到实收延长观察。`client/drain.json` 记录实发、最后实收、截止和实际观察时刻。最终逐笔结果取自平台和渠道快照及出票提交事件。
 
 `metrics.paymentFulfillment` 按原购票所属预热、正式、波谷分别统计。每组列出下列时间分布及其样本数。
 
@@ -231,7 +231,7 @@ bt-007、bt-008 额外安排五次旧单付款和五次旧单 GET，两侧使用
 
 ## 消费资源专项
 
-在 WSL 源码目录运行 `scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal --consumer-profile isolated`。同一入口支持 shared18、shared32、isolated、isolated32 四档。isolated 的普通池最小空闲 12、上限 48，三个消费专池仍为 16/8/8。实验代理的付款、查单及回调 HTTP 共用 96 个转发线程，默认值可用 BT_PROXY_FORWARD_WORKERS 覆盖。实际配置随 proxy.ready 和 runtime.json 回收。每次使用新任务目录，按当次授权选择档位和场数。各场按 CPU 掩码部署、静置 60 秒后准备夹具，按同一种子与原定时窗发流，独立回收。本命令仅选实验二固定健康侧一场。
+在 WSL 源码目录运行 `scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal --consumer-profile isolated`。同一入口支持 shared18、shared32、isolated、isolated32 四档。isolated 的普通池最小空闲 12、上限 48，三个消费专池仍为 16/8/8。实验代理的付款、查单及回调 HTTP 共用 96 个转发线程，默认值可用 BT_PROXY_FORWARD_WORKERS 覆盖。实际配置随 proxy.ready 和 runtime.json 回收。每次使用新任务目录，按当次授权选择档位和场数。各场按 CPU 掩码部署，按冻结版本静置后准备夹具，按同一种子与原定时窗发流，独立回收。本命令仅选实验二固定健康侧一场。
 
 报告的 `consumerGroups` 按消费组记录八队列的客户端缓存峰值、平均在用线程、满占比例及停发后首次观察到最终主题水位和队列排空的时间。该时间包含采样间隔。带标签订阅的位点在整个物理主题内推进；组内缓存只含交付给该组的消息。`firstBrokerToCallbackMs` 按正式窗开始回调的首投消息分标签计量。各池平均借连接耗时取窗口首末获取耗时增量除以次数增量，另列等待人数及活动峰值、超时增量。内存渠道每秒从私有控制面采样进程启动号、账目量、回调在途和 JVM 堆用量。容器内存与 CPU 见 `host.jsonl`。旧场继续核验 `mock-pool.jsonl` 与渠道 MySQL 连接数。行锁明细记录会话、事务、请求锁、阻塞锁的模式、可得的池名和 SQL 摘要；累计等待边观测次数可重复采到同一等待。业务和性能打分沿用原场。[采集与评分口径](bt_consumer_resources.py)
 

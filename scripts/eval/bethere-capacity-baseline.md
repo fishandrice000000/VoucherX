@@ -4,7 +4,7 @@
 
 ## 运行条件
 
-从 [第 36 场](../../eval/bt-002-admission-rate/bt-002-36.md) 继承平台 JVM 256/768 MiB、8 个活跃处理器，平台和中间件 CPU 4–7、12–15，驱动 8–9，采集和 MQ 代理 10–11，Mock 20–21。渠道使用进程内账本、新付款 100–120 ms 模拟延迟和双向回环直连。平台 `split32` 的前台购票、付款、回调物理池上限分别为 48、96、32，锁票和出票各 32 个线程及 32 个连接，验票 4 个连接，MySQL 上限 312。业务主题八条读写队列和单 Broker 同步刷盘，OTel 比例 5%。部署静置 60 秒后准备夹具。原号查锁票间隔 250 ms，首见待付时付款一次，出票通过提交探针和快照确认。
+从 [第 36 场](../../eval/bt-002-admission-rate/bt-002-36.md) 继承平台 JVM 256/768 MiB、8 个活跃处理器，平台和中间件 CPU 4–7、12–15，驱动 8–9，采集和 MQ 代理 10–11，Mock 20–21。渠道使用进程内账本、新付款 100–120 ms 模拟延迟和双向回环直连。平台 `split32` 的前台购票、付款、回调物理池上限分别为 48、96、32，锁票和出票各 32 个线程及 32 个连接，验票 4 个连接，MySQL 上限 312。业务主题八条读写队列和单 Broker 同步刷盘，OTel 比例 5%。新版计划在部署检查通过后静置 30 秒，再准备夹具。原号查锁票间隔 250 ms，首见待付时付款一次，出票通过提交探针和快照确认。
 
 每次固定 100 个令牌容量，未决预占保护线 500。正式和低谷共用一个预发布的 100,000 张、128 桶热门场次。四取三 reference 的预热沿用同场，其余场使用相同规格的预热专场。验票在另一个场次保持 10/s。各次实验创建独立库和渠道账本，恒定负载的购票和验票账号区间随子批次编号分配。reference 保留原归档的逻辑原号、账号和到达微秒。
 
@@ -15,6 +15,18 @@
 容量场的行锁探针从真实等待边出发，按锁 ID 查等待端和阻塞端。无等待边时直接得到空样本。
 
 新基线系列在 `init` 时把独立平台 MySQL 的 redo 容量冻结为 256 MiB，逐场回收时核对 `mysql-redo.json` 与冻结值。原有基线检查点沿用其冻结的版本和部署设置。单场对照仍由 `replay-freeze --redo-capacity-mib` 显式指定容量。[部署与回读](../remote-test/README.md#票务性能实验设施)
+
+## 试次准备与回收
+
+新系列的 `trial.json` 使用 `runProfile=fast-v1`。部署就绪后静置 30 秒。付款后观察 30 秒，起点取末次付款实发与末次渠道实收中的较晚时刻。付款观察到期重读渠道账本，若有迟到实收就顺延截止时间。预热、正式、低谷和锁票排空仍分别计时。缺少该标记的存量计划保留各 60 秒的原始约定，历史回放沿用来源计划。
+
+背景验票使用独立的 10,000 张场次，按实际验票输入数备票。夹具通过购票、查锁、付款、出票取得，最多同时处理 64 笔，按每秒 90 笔平滑启动。驱动在备票期间并行预绑回环 socket。两路驱动就绪、夹具全部可用后才设定发流起点。准备耗时按两个区间的并集统计，重叠部分只记一次。
+
+同一系列首次运行时在 WSL 源码锁下构建平台、Mock 和 Broker 取证类，固定文件摘要及 Mock 镜像 ID。后续场在同一提交上逐文件核验后复用，部署时再核对实际 JAR、镜像及容器中的渠道 JAR。固定清单缺失或内容漂移时停止。各场仍独立创建 Compose 项目、数据卷、账本、凭据和场次。
+
+`deployment-phases.json` 记录构建、部署、静置、驱动、核查、快照、清场、导出和评分的时间点。`client/readiness.json` 记录夹具和各路驱动准备过程，`client/drain.json` 记录观察截止及渠道回读。评分完成才写入的 `scoreEnd` 仅用于统计耗时。
+
+回收通过 rsync 协商无损压缩，优先使用 zstd。传输计量在 `raw/.collection-metrics/<归档名>.json`，检查点的复算目录另存 `collection-metrics.json`。远端清单、本地逐文件 SHA-256、场内摘要、实际退出码、当场和离线两份评分仍逐项核对。单次回收中只复用同一设备、inode、大小、修改时间及状态变更时间均未变化的文件摘要，独立复算重新读取。
 
 ## 选场规则
 
@@ -63,9 +75,11 @@ python3 -B scripts/remote-test/bt_capacity.py init
 python3 -B scripts/remote-test/bt_capacity.py next
 python3 -B scripts/remote-test/bt_capacity.py freeze
 python3 -B scripts/remote-test/bt_capacity.py launch
-python3 -B scripts/remote-test/bt_capacity.py status
+python3 -B scripts/remote-test/bt_capacity.py wait --timeout 1800
 python3 -B scripts/remote-test/bt_capacity.py collect
 ```
+
+`wait` 只监听本次已启动的冻结作业。返回 `ended` 时检查 JSON 的 `exit`，超时后可重新等待同一场。
 
 `freeze` 持久化当前选场及 Git 版本。重复 `launch` 使用同一冻结身份查找 WSL 原作业。中断 SSH 后先读 `status`，可用 `tmux attach -t <作业名>` 检查任务日志。WSL 重启使 tmux 和退出回执缺失时，`collect` 回收仍在的文件并保留退出状态为空。正常结束回收实际作业、逐场和驱动退出码，在同盘临时目录核对每个文件 SHA-256 后发布原件。`collect` 按原件离线重算并与当场的逐号和精简评分比较，通过校验后写入本地检查点。`next` 给出下一场，再按冻结、启动、状态、回收的顺序执行。`retry-reference` 只用于已归档的参照有效性能失败。
 

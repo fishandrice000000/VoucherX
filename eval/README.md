@@ -86,3 +86,13 @@ VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 
 - [bt-001-idempotency](bt-001-idempotency/README.md) 票务试次与原始证据。
 
 - [bt-002-admission-rate](bt-002-admission-rate/README.md) 票务试次与原始证据。
+
+## BeThere 最终取证
+
+本轮场次和定向夹具使用独立数据。原件按尝试号保存，报告区分无效、业务失败和有效的性能结果。
+
+| 归档 | 实验 |
+| --- | --- |
+| [bt-final-001](bt-final-001-business-consistency/README.md) | 并发抢票与收款竞争 |
+| [bt-final-002](bt-final-002-mq-recovery/README.md) | Broker 同步受理、消费重投和死信恢复 |
+| [bt-final-007](bt-final-007-payment-isolation/README.md) | 付款池耗尽时的真实业务隔离 |

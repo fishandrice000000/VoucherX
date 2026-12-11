@@ -8,6 +8,7 @@
 | [bt-022-2](raw/bt-022-2/task.log) | 1 | 94 项单测通过。21 项定向组件中 19 项通过，含实际 Broker 和真实 MySQL 资源隔离。Redis 夹具的 100% 门槛未打开熔断，付款夹具误把共用测试库中的其他待查订单也计入单笔核对。 |
 | [bt-022-3](raw/bt-022-3/task.log) | 1 | 94 项单测通过。5 项真实 Redis、3 项真实 MySQL 隔离和 1 项实际 Broker 验证通过，付款夹具仍保留上轮的精确调用次数断言。 |
 | [bt-022-4](raw/bt-022-4/task.log) | 0 | 修正夹具后通过 95 项平台单测和 12 项真实 MySQL 付款组件。离线设施通过 211 项用例，冻结矩阵与计划可正常展开。合计 21 项定向组件在最后两轮分组通过。 |
+| [bt-022-5](raw/bt-022-5/task.log) | 0 | 从干净的 `a32939a` 检出运行完整平台功能套件。95 项单测、108 项组件测试全部通过，零失败、零错误、零跳过，Maven 耗时 5 分 48 秒。 |
 
 ## 证据范围
 
@@ -19,6 +20,6 @@
 
 ## 命令
 
-- 平台预验使用 `mvn -B -ntp clean verify`。
+- 平台预验和最终全量复验均使用 `mvn -B -ntp clean verify`。
 - 定向组件使用 `mvn -B -ntp clean verify -Dit.test=ConsumerIsolationIT,PaymentLedgerIT,RedisRateLimitIT,PurchaseDeliveryIT#recoversOnlyAfterActualBrokerDeadLetter`。
-- 最后一轮使用 `mvn -B -ntp verify -Dit.test=PaymentLedgerIT` 和 `scripts/remote-test/verify-bt-facilities.sh --offline`。离线检查分别执行 124 项票务评测、15 项原号、65 项远程设施及 7 项 OTel 用例。未启动协调器或性能试次。
+- 定向付款和设施验证使用 `mvn -B -ntp verify -Dit.test=PaymentLedgerIT` 和 `scripts/remote-test/verify-bt-facilities.sh --offline`。离线检查分别执行 124 项票务评测、15 项原号、65 项远程设施及 7 项 OTel 用例。未启动协调器或性能试次。

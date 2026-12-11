@@ -40,7 +40,7 @@ class ConsumerProfileSelection(unittest.TestCase):
         import os
         import sys
         import bt_job
-        from bt_plan import trial_config
+        from bt_plan import FAST_RUN_PROFILE, trial_config
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -55,7 +55,8 @@ class ConsumerProfileSelection(unittest.TestCase):
                   patch("bt_job.freeze_build"), patch("bt_job.trial") as trial, patch("bt_job.os.umask"),
                   patch("bt_job.signal.signal")):
                 self.assertEqual(0, bt_job.main())
-            frozen = bt_job.current_trial(trial_config("bt-002", 1, "formal", None, three_quarter_purchase=True))
+            frozen = bt_job.current_trial(trial_config("bt-002", 1, "formal", None, three_quarter_purchase=True,
+                                                       run_profile=FAST_RUN_PROFILE))
             self.assertEqual([frozen], json.loads((out / "selection.json").read_text()))
             self.assertEqual(frozen, trial.call_args.args[3])
             self.assertEqual("split32", trial.call_args.args[-1])
@@ -66,6 +67,8 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
             self.assertEqual(312, trial.call_args.kwargs["platform_mysql_max"])
             self.assertEqual(268435456, trial.call_args.kwargs["redo_capacity_bytes"])
+            timings = trial.call_args.kwargs["build_phases"]
+            self.assertLessEqual(timings["buildStart"], timings["buildEnd"])
 
     def test_batch_smoke_keeps_the_image_default_redo_capacity(self):
         import os
@@ -84,6 +87,28 @@ class ConsumerProfileSelection(unittest.TestCase):
                   patch("bt_job.os.umask"), patch("bt_job.signal.signal")):
                 self.assertEqual(0, bt_job.main())
             self.assertIsNone(round_.call_args.kwargs["redo_capacity_bytes"])
+            self.assertNotIn("runProfile", round_.call_args.args[3])
+            self.assertIsNone(round_.call_args.kwargs["build_phases"])
+
+    def test_frozen_campaign_entry_keeps_its_legacy_timing(self):
+        import os
+        import sys
+        import bt_job
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            runner = home / "voucherx-runner"
+            out = runner / "results/example"
+            out.mkdir(parents=True)
+            (out / "campaign-start.json").write_text("{}")
+            args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "formal"]
+            with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
+                  patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
+                  patch("bt_job.freeze_build"), patch("bt_job.record_round", return_value=None) as round_,
+                  patch("bt_job.os.umask"), patch("bt_job.signal.signal")):
+                self.assertEqual(0, bt_job.main())
+            self.assertNotIn("runProfile", round_.call_args.args[3])
+            self.assertIsNone(round_.call_args.kwargs["build_phases"])
 
     def test_credentials_cover_the_actual_three_quarter_plan(self):
         import json

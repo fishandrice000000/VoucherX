@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from bt_plan import arrivals, trial_config
+from bt_plan import FAST_RUN_PROFILE, arrivals, capacity_trial, trial_config
 from bt_score import NS, MS, Round, distribution
 from bt_score_batches import fallback, lock_window, overlap, read_broker, wire_window, mock_receipts
 from bt_score_compare import compare
@@ -306,6 +306,130 @@ class RawFixture:
             "INFO io.opentelemetry.javaagent.tooling.VersionLogger - opentelemetry-javaagent - version: 2.28.1\n"
             + "".join("INFO BETHERE_EVAL " + json.dumps(e) + "\n" for e in events)
         )
+
+
+class FastTimingTests(unittest.TestCase):
+    def test_issue_window_uses_last_actual_send_and_rechecks_later_channel_payment(self):
+        with TemporaryDirectory() as tmp:
+            raw = Path(tmp)
+            fixture = RawFixture(raw)
+            score = Round(raw)
+            score.trial = trial_config("bt-003", 1, run_profile=FAST_RUN_PROFILE)
+            score.run_profile = FAST_RUN_PROFILE
+            score.stop = 25 * NS
+            score.extra["overWindow"] = {}
+            score.channel["channel"][0]["paid_at"] = 8
+            payment = dict(method="POST", path="/api/orders/13/payments", phase="formal", sentNs=4 * NS)
+            score.calls = [payment, dict(payment, sentNs=15 * NS), dict(payment, phase="fixture", sentNs=24 * NS)]
+            stages = {fixture.rid: dict(firstPaymentSentNs=4 * NS, paidNs=8 * NS, issueCommitNs=42 * NS)}
+            proof = dict(lastPaymentSentNs=15 * NS, lastChannelPaidNs=8 * NS, deadlineNs=45 * NS,
+                         channelReadStartedNs=45 * NS, channelReadFinishedNs=45 * NS + 1, observedNs=45 * NS + 1)
+
+            def audit():
+                score.invalid.clear()
+                write(raw / "client/drain.json", dict(atNs=100 * NS, issueObservation=proof))
+                score.audit_issue_observation(stages)
+                return score.extra["issueObservation"]["complete"]
+
+            self.assertTrue(audit())
+            self.assertEqual([], score.extra["overWindow"]["fulfillment"])
+            proof["channelReadStartedNs"] -= 1
+            self.assertFalse(audit())
+            self.assertEqual(["incomplete-issue-observation"], [row["issue"] for row in score.invalid])
+
+            score.channel["channel"][0]["paid_at"] = 46
+            stages[fixture.rid].update(paidNs=46 * NS, issueCommitNs=76 * NS + 1)
+            proof["channelReadStartedNs"] = 45 * NS
+            self.assertFalse(audit())
+            proof.update(lastChannelPaidNs=46 * NS, deadlineNs=76 * NS, channelReadStartedNs=76 * NS,
+                         channelReadFinishedNs=76 * NS + 1, observedNs=76 * NS + 1)
+            self.assertTrue(audit())
+            self.assertEqual([fixture.rid], score.extra["overWindow"]["fulfillment"])
+
+    def test_rest_and_readiness_use_independent_marks_without_requiring_score_end(self):
+        from bt_score_environment import fast_phases, fast_readiness
+
+        with TemporaryDirectory() as tmp:
+            raw = Path(tmp)
+            RawFixture(raw)
+            score = Round(raw)
+            score.trial = trial_config("bt-003", 1, run_profile=FAST_RUN_PROFILE)
+            score.run_profile = FAST_RUN_PROFILE
+            score.extra["clock"]["firstSampleNs"] = 15 * NS
+            score.extra["driverDrain"] = dict(atNs=421 * NS)
+            score.begin, score.end, score.stop = 150 * NS, 330 * NS, 390 * NS
+            score.run = dict(prepStartNs=49 * NS, preparedNs=54 * NS, warmupStartNs=60 * NS, warmupEndNs=150 * NS)
+            phases = {name: seconds * NS for name, seconds in dict(
+                buildStart=1, buildEnd=5, setupStart=6, credentialsStart=7, credentialsEnd=8, deployStart=9,
+                composeUpEnd=10, proxyReady=11, brokerReady=12, platformReady=13, observerReady=14, deployEnd=15,
+                restStart=16, restEnd=46, restStartMonoNs=16, restEndMonoNs=46, driverStart=47, driverEnd=424,
+                checksStart=425, checksEnd=426, snapshotStart=427, snapshotEnd=428, finalProofStart=429,
+                brokerArchiveStart=430, brokerArchiveEnd=431, finalProofEnd=432, cleanupStart=433, cleanupEnd=434,
+                exportStart=435, exportEnd=436, scoreStart=437,
+            ).items()}
+            runtime = dict(runProfile=FAST_RUN_PROFILE, restAfterDeploySeconds=30)
+
+            def mark(seconds):
+                return dict(atNs=seconds * NS, monotonicNs=seconds * NS)
+
+            readiness = dict(
+                fixture=dict(started=mark(49), finished=mark(53)),
+                driver=dict(started=mark(48), joined=mark(54), released=mark(55), cleanupStarted=mark(422),
+                            cleanupFinished=mark(423)),
+            )
+            write(raw / "client/readiness.json", readiness)
+            durations = fast_phases(score, phases, runtime)
+            self.assertEqual((4000, 30000, 1000), tuple(durations[k] for k in ("build", "restAfterDeploy", "snapshot")))
+            self.assertEqual(durations, fast_phases(score, dict(phases, scoreEnd=440 * NS), runtime))
+            self.assertEqual(4000, fast_readiness(score, phases))
+            self.assertEqual([], score.invalid)
+
+            phases["restEndMonoNs"] -= 1
+            fast_phases(score, phases, runtime)
+            self.assertIn("rest-after-deployment-too-short", {row["issue"] for row in score.invalid})
+            readiness["fixture"]["started"] = mark(45)
+            score.run["prepStartNs"] = 45 * NS
+            write(raw / "client/readiness.json", readiness)
+            fast_readiness(score, phases)
+            self.assertIn("fast-driver-phase-order", {row["issue"] for row in score.invalid})
+
+            score.invalid.clear()
+            score.trial = capacity_trial("coarse", 150, 1, run_profile=FAST_RUN_PROFILE)
+            score.run["prepStartNs"] = 49 * NS
+            readiness["fixture"]["started"] = mark(49)
+            readiness["driver"]["planReady"] = mark(53)
+            worker_marks = dict(bindingStarted=mark(48), bindingFinished=mark(52), ready=mark(54))
+            readiness["driver"]["workers"] = {cpu: dict(worker_marks) for cpu in (8, 9)}
+            score.run["workers"] = [dict(cpu=cpu, readiness=worker_marks) for cpu in (8, 9)]
+            write(raw / "client/readiness.json", readiness)
+            self.assertEqual(4000, fast_readiness(score, phases))
+            self.assertEqual([], score.invalid)
+            readiness["driver"]["workers"][8]["ready"] = mark(53)
+            write(raw / "client/readiness.json", readiness)
+            fast_readiness(score, phases)
+            self.assertIn("fast-worker-readiness", {row["issue"] for row in score.invalid})
+
+    def test_fast_gate_uses_isolated_stock_and_exact_frozen_ticket_count(self):
+        from bt_score_environment import audit_fast_gate
+
+        with TemporaryDirectory() as tmp:
+            raw = Path(tmp)
+            RawFixture(raw)
+            score = Round(raw)
+            score.platform["sessions"] = [dict(id=99, total_quantity=10000, bucket_count=128, defaulted_buckets=0)]
+            score.platform["tickets"] = [dict(id=7, session_id=99, account_id=100)]
+            score.plan = [dict(action="gate", expectedTicketId=7, expectedSessionId=99, accountId=100)]
+            proof = dict(sessionId=1, warmupSessionId=2, gateSessionId=99, preparedGateTickets=1,
+                         gateInventory=dict(quantity=10000, buckets=128, defaultedBuckets=False))
+            score.invalid.clear()
+            write(raw / "client/fixtures.json", proof)
+            audit_fast_gate(score)
+            self.assertEqual([], score.invalid)
+
+            proof["preparedGateTickets"] = 2
+            write(raw / "client/fixtures.json", proof)
+            audit_fast_gate(score)
+            self.assertEqual(["fast-gate-fixture"], [row["issue"] for row in score.invalid])
 
 
 class ScoreTest(unittest.TestCase):

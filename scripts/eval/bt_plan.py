@@ -65,6 +65,9 @@ CAPACITY_MAX_RATE = 300
 HTTP_TIMEOUT_MS = 4000
 PAYMENT_HTTP_TIMEOUT_MS = 5000
 PAYMENT_TIMEOUT_KEY = "paymentHttpTimeoutMs"
+FAST_RUN_PROFILE = "fast-v1"
+NORMAL_RUN_KINDS = ("formal", "rerun", "prerun")
+GATE_FIXTURE_QUANTITY = 10_000
 CAPACITY_STAGES = ("reference", "calibration", "coarse", "fine", "boundary", "stable", "normal", "overload")
 
 
@@ -76,7 +79,36 @@ def frozen(seed):
     return json.loads(raw)
 
 
-def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three_quarter_purchase=False):
+def active_run_profile(t):
+    """仅接受冻结的快速版标记。没有字段的试次使用历史时限。"""
+    if "runProfile" not in t:
+        return None
+    if t["runProfile"] != FAST_RUN_PROFILE or t["kind"] not in NORMAL_RUN_KINDS:
+        raise ValueError("未知运行配置或运行类型不支持该配置")
+    return FAST_RUN_PROFILE
+
+
+def rest_after_deploy_seconds(t):
+    """正式类试次按冻结版本静置，冒烟不等待。"""
+    if active_run_profile(t) == FAST_RUN_PROFILE:
+        return 30
+    return 0 if t["kind"] == "smoke" else 60
+
+
+def issue_observation_seconds(t):
+    """普通出流停发后的出票观察时限，不用于故障和关单。"""
+    return 30 if active_run_profile(t) == FAST_RUN_PROFILE else 60
+
+
+def fast_gate_fixtures(t):
+    """新版健康吞吐场在独立背景场次准备冻结计划所需的验票票券。"""
+    return (active_run_profile(t) == FAST_RUN_PROFILE and t["fault"]["kind"] == "none"
+            and ("capacity" in t or t["batch"] == "bt-003"
+                 or (t["batch"] == "bt-002" and t["condition"] == "healthy")))
+
+
+def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three_quarter_purchase=False,
+                 run_profile=None):
     n = BATCHES.index(batch) + 1
     if not 1 <= trial <= MATRIX_COUNTS[matrix][n - 1]:
         raise ValueError("场次越界")
@@ -202,6 +234,9 @@ def trial_config(batch, trial, kind="formal", case=None, *, matrix=MATRIX, three
             raise ValueError("购票负载 75% 只用于 bt-002 健康固定侧正式第 1 场")
         config["load"].pop("purchaseStride")
         config["load"]["purchaseSampling"] = "three-of-four-by-phase"
+    if run_profile is not None:
+        config["runProfile"] = run_profile
+        active_run_profile(config)
     return config
 
 
@@ -233,7 +268,7 @@ def working_rate(candidate):
     return 5 * (4 * candidate // 25)
 
 
-def capacity_trial(stage, rate, number, candidate=None, *, async_confirmation=True):
+def capacity_trial(stage, rate, number, candidate=None, *, async_confirmation=True, run_profile=None):
     """冻结一个可独立核验的基线试次，令牌速率与需求速率分别记录。"""
     if stage not in CAPACITY_STAGES or type(number) is not int or not 1 <= number <= 9999:
         raise ValueError("基线阶段或原件编号无效")
@@ -255,7 +290,7 @@ def capacity_trial(stage, rate, number, candidate=None, *, async_confirmation=Tr
         if rate not in choices:
             raise ValueError("基线到达速率与阶段不符")
         limit = 150 if stage == "reference" else 500
-    t = outbox_trial(trial_config("bt-002", 1, three_quarter_purchase=stage == "reference"),
+    t = outbox_trial(trial_config("bt-002", 1, three_quarter_purchase=stage == "reference", run_profile=run_profile),
                      async_confirmation=async_confirmation)
     if stage != "reference":
         t["random"] = False
@@ -289,7 +324,8 @@ def validate_capacity_trial(t):
     try:
         params = t["capacity"]
         expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"],
-                                  async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"])
+                                  async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"],
+                                  run_profile=active_run_profile(t))
     except (KeyError, TypeError) as exc:
         raise ValueError("缺少基线冻结参数") from exc
     if json.dumps(t, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
@@ -572,15 +608,20 @@ def main():
         "--kind", default="formal", choices=("formal", "smoke", "prerun", "rerun", "directed")
     )
     parser.add_argument("--case")
+    parser.add_argument("--run-profile", choices=(FAST_RUN_PROFILE,))
     parser.add_argument("--trial-config", type=Path,
                         help="credentials 使用部署写出的完整冻结试次，覆盖按批次重建的默认负载")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.trial_config is not None and args.command != "credentials":
         parser.error("--trial-config 仅用于 credentials")
+    if args.trial_config is not None and args.run_profile is not None:
+        parser.error("冻结试次文件已包含其运行配置")
+    if args.run_profile is not None and args.kind not in NORMAL_RUN_KINDS:
+        parser.error("该运行配置仅适用于正式类试次")
     if args.command in ("list", "validate"):
         trials = [
-            trial_config(b, i)
+            trial_config(b, i, run_profile=args.run_profile)
             for b, c in zip(BATCHES, COUNTS)
             for i in range(1, c + 1)
             if not args.batch or args.batch == b
@@ -601,7 +642,7 @@ def main():
     else:
         if not args.batch:
             parser.error("--batch 或 --trial-config 必填")
-        t = trial_config(args.batch, args.trial, args.kind, args.case)
+        t = trial_config(args.batch, args.trial, args.kind, args.case, run_profile=args.run_profile)
         if t["fault"]["kind"] != "skip-lock" and t["case"] not in ("last-device", "dual-accepted", "notice-recovery"):
             t = outbox_trial(t)
     if args.command == "show":

@@ -13,6 +13,7 @@ import sys
 import bt_mock
 from bethere_ledger import (CHANNEL, OUTCOME_PLATFORM, OUTCOME_SETTING, OUTCOME_STORE, PLATFORM, clock_check,
                             outcome_status, payable_orders, verify)
+from bt_plan import FAST_RUN_PROFILE, active_run_profile, issue_observation_seconds, payment_post
 
 NS = 1_000_000_000
 MS = 1_000_000
@@ -115,6 +116,7 @@ class Round:
         self.thresholds = {}
         self.extra = {}
         self.trial = read_json(root / "trial.json")
+        self.run_profile = active_run_profile(self.trial)
         if "capacity" in self.trial:
             from bt_plan import validate_capacity_trial
 
@@ -277,7 +279,9 @@ class Round:
         if not self.poll_after_payment:
             start = self.run.get("warmupStartNs", start)
             drain = self.file("client/drain.json", {})
-            end = max(end, (drain.get("issueObservation") or {}).get("observedNs", 0))
+            observed = (drain.get("issueObservation") or {}).get("observedNs", 0)
+            if self.run_profile != FAST_RUN_PROFILE or type(observed) is int:
+                end = max(end, observed)
         covers = bool(
             samples and min(samples) <= start + 250 * MS and max(samples) >= end - 250 * MS
         )
@@ -753,20 +757,41 @@ class Round:
             self.threshold("first-payment-to-issue-ms", phases["formal"]["firstPaymentToIssueMs"]["p99"], pay_limit)
         if self.poll_after_payment:
             return
+        self.audit_issue_observation(stages)
+
+    def audit_issue_observation(self, stages):
+        """比对实际付款起发、最终实收及观察截止，按归档版本复算越窗。"""
         drain = self.file("client/drain.json", {})
         observation = drain.get("issueObservation") or {}
-        last_send = max((r["firstPaymentSentNs"] or 0 for r in stages.values()), default=0)
+        fast = self.run_profile == FAST_RUN_PROFILE
+        if fast:
+            last_send = max((c["sentNs"] for c in self.calls if c.get("sentNs") is not None
+                             and c["phase"] != "fixture" and payment_post(c.get("method"), c.get("path") or "")),
+                            default=0)
+        else:
+            last_send = max((r["firstPaymentSentNs"] or 0 for r in stages.values()), default=0)
         last_paid = max((db_ns(c.get("paid_at")) or 0 for c in self.channel["channel"]), default=0)
-        deadline = max(last_send, last_paid) + 60 * NS
-        if (
-            observation.get("lastChannelPaidNs") != last_paid
-            or observation.get("lastPaymentSentNs") != last_send
-            or observation.get("deadlineNs") != deadline
-            or not deadline <= observation.get("observedNs", 0) <= drain.get("atNs", 0)
-        ):
+        window = issue_observation_seconds(self.trial)
+        deadline = max(last_send, last_paid) + window * NS
+        observed, drain_end = observation.get("observedNs", 0), drain.get("atNs", 0)
+        matching = (observation.get("lastChannelPaidNs") == last_paid
+                    and observation.get("lastPaymentSentNs") == last_send
+                    and observation.get("deadlineNs") == deadline)
+        if fast:
+            read_start = observation.get("channelReadStartedNs")
+            read_end = observation.get("channelReadFinishedNs")
+            complete = (all(type(stamp) is int for stamp in (read_start, read_end, observed, drain_end))
+                        and max(deadline, self.stop) <= read_start <= read_end == observed <= drain_end)
+            self.extra["issueObservation"] = dict(
+                seconds=window, lastPaymentSentNs=last_send, lastChannelPaidNs=last_paid,
+                deadlineNs=deadline, complete=matching and complete,
+            )
+        else:
+            complete = deadline <= observed <= drain_end
+        if not (matching and complete):
             self.problem("incomplete-issue-observation")
         if self.clock_ok:
-            cutoff = last_paid + 60 * NS
+            cutoff = deadline if fast else last_paid + window * NS
             over_window = sorted(
                 rid for rid, row in stages.items()
                 if rid in self.new_plan and row["paidNs"] is not None

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from bt_capacity_score import audit, check_dispatch_schedule, growth, window_metrics
 from bt_capacity_sequence import next_trial
-from bt_plan import accounts, arrivals, capacity_trial, trial_config, validate_capacity_trial
+from bt_plan import FAST_RUN_PROFILE, accounts, arrivals, capacity_trial, trial_config, validate_capacity_trial
 from bt_score import NS
 from bt_score_sampling import capacity_samples, coverage
 
@@ -78,6 +78,23 @@ class SequenceTest(unittest.TestCase):
     def start(self):
         self.advance("reference", 150, "pass")
         self.advance("calibration", 300, "pass")
+
+    def test_fast_series_freezes_a_profile_without_rewriting_legacy_trials(self):
+        old = next_trial([])["trial"]
+        fast = next_trial([], run_profile=FAST_RUN_PROFILE)["trial"]
+        self.assertEqual(dict(old, runProfile=FAST_RUN_PROFILE), fast)
+        validate_capacity_trial(old)
+        validate_capacity_trial(fast)
+        self.assertEqual(list(islice(arrivals(old), 10)), list(islice(arrivals(fast), 10)))
+        for profile, trial in ((None, old), (FAST_RUN_PROFILE, fast)):
+            history = [dict(trial=trial, verdict="pass")]
+            next_config = next_trial(history, run_profile=profile)["trial"]
+            self.assertEqual(capacity_trial("calibration", 300, 2, run_profile=profile), next_config)
+            wrong_profile = None if profile == FAST_RUN_PROFILE else FAST_RUN_PROFILE
+            with self.assertRaises(ValueError):
+                next_trial(history, run_profile=wrong_profile)
+        with self.assertRaises(ValueError):
+            validate_capacity_trial(dict(fast, runProfile="unknown"))
 
     def test_invalid_round_retries_and_stable_failure_restarts_three_passes(self):
         self.start()

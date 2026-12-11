@@ -3,7 +3,8 @@
 from bt_plan import CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, capacity_trial, working_rate
 
 
-def next_trial(history, first_number=1, *, reviewed_reference=False, start_coarse=False, async_confirmation=True):
+def next_trial(history, first_number=1, *, reviewed_reference=False, start_coarse=False, async_confirmation=True,
+               run_profile=None):
     """按顺序重放检查点，保留无效轮、边界抖动与长稳态失败。"""
     if start_coarse and (reviewed_reference or not async_confirmation):
         raise ValueError("直接摸底只使用新付款预算，且不能继承复核参照")
@@ -22,8 +23,9 @@ def next_trial(history, first_number=1, *, reviewed_reference=False, start_coars
     status = "ready"
     normal = overload = None
     for i, row in enumerate(history, first_number):
-        if status != "ready" or row["trial"] != capacity_trial(stage, rate, i, candidate,
-                                                                async_confirmation=async_confirmation):
+        if status != "ready" or row["trial"] != capacity_trial(
+            stage, rate, i, candidate, async_confirmation=async_confirmation, run_profile=run_profile
+        ):
             raise ValueError(f"基线检查点顺序不符 {i}")
         verdict = row["verdict"]
         if verdict == "invalid":
@@ -93,7 +95,7 @@ def next_trial(history, first_number=1, *, reviewed_reference=False, start_coars
     next_config = None
     if status == "ready":
         next_config = capacity_trial(stage, rate, first_number + len(history), candidate,
-                                     async_confirmation=async_confirmation)
+                                     async_confirmation=async_confirmation, run_profile=run_profile)
     return dict(status=status, trial=next_config, shortPassRate=lower, shortFailRate=upper,
                 stablePasses=stable_passes, capacity=candidate, capacityIsLowerBound=candidate == CAPACITY_MAX_RATE,
                 normalRate=working_rate(candidate) if candidate is not None else None,

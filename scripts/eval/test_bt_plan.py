@@ -2,7 +2,8 @@
 
 import collections
 import unittest
-from bt_plan import arrivals, BATCHES, COUNTS, frozen, trial_config, validate
+from bt_plan import (BATCHES, COUNTS, FAST_RUN_PROFILE, active_run_profile, arrivals, fast_gate_fixtures, frozen,
+                     issue_observation_seconds, rest_after_deploy_seconds, trial_config, validate)
 
 
 class MatrixTests(unittest.TestCase):
@@ -108,6 +109,24 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(limits, trial_config("bt-002", 1, three_quarter_purchase=True)["score"])
         self.assertNotIn("score", trial_config("bt-002", 3))
         self.assertNotIn("score", trial_config("bt-002", 1, "smoke"))
+
+    def test_fast_profile_preserves_traffic_and_limits_its_timing_changes(self):
+        old = trial_config("bt-002", 1)
+        fast = trial_config("bt-002", 1, run_profile=FAST_RUN_PROFILE)
+        self.assertEqual(dict(old, runProfile=FAST_RUN_PROFILE), fast)
+        self.assertEqual((60, 60), (rest_after_deploy_seconds(old), issue_observation_seconds(old)))
+        self.assertEqual((30, 30), (rest_after_deploy_seconds(fast), issue_observation_seconds(fast)))
+        self.assertEqual(60, fast["load"]["valleySeconds"])
+        self.assertTrue(fast_gate_fixtures(fast))
+        self.assertFalse(fast_gate_fixtures(trial_config("bt-002", 3, run_profile=FAST_RUN_PROFILE)))
+        smoke = trial_config("bt-002", 1, "smoke")
+        self.assertEqual((0, 60), (rest_after_deploy_seconds(smoke), issue_observation_seconds(smoke)))
+        with self.assertRaises(ValueError):
+            trial_config("bt-002", 1, "smoke", run_profile=FAST_RUN_PROFILE)
+        with self.assertRaises(ValueError):
+            active_run_profile(dict(old, runProfile=None))
+        with self.assertRaises(ValueError):
+            trial_config("bt-002", 1, run_profile="unknown")
 
     def test_single_target_wire_smokes(self):
         for batch, fault in (("bt-001", "pause-lock"), ("bt-005", "lose-reservation"), ("bt-007", "none")):

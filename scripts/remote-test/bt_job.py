@@ -26,8 +26,9 @@ ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
-from bt_plan import (BATCHES, COUNTS, MATRIX, PAYMENT_HTTP_TIMEOUT_MS, PAYMENT_TIMEOUT_KEY, accounts,
-                     credential_identity, http_timeouts, trial_config, outbox_trial)
+from bt_plan import (BATCHES, COUNTS, FAST_RUN_PROFILE, MATRIX, NORMAL_RUN_KINDS, PAYMENT_HTTP_TIMEOUT_MS,
+                     PAYMENT_TIMEOUT_KEY, accounts, active_run_profile, credential_identity, http_timeouts,
+                     outbox_trial, rest_after_deploy_seconds, trial_config)
 from bt_observe import api
 import bt_consumer_resources as consumers
 import bt_mock
@@ -384,7 +385,34 @@ def mysql_redo_matches(evidence, source_image, project, capacity):
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
           issue_resources=None, lock_resources=None, platform_jar=JAR,
           fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0),
-          redo_capacity_bytes=None, replay=None):
+          redo_capacity_bytes=None, replay=None, build_phases=None, mock_jar=MOCK, prebuilt_mock=None,
+          expected_artifacts=None):
+    setup_start = time.time_ns()
+    fast = active_run_profile(t) == FAST_RUN_PROFILE
+    rest_seconds = rest_after_deploy_seconds(t)
+    phases = dict(build_phases or {}) if fast else {}
+    errors = []
+    if fast and not all(type(phases.get(name)) is int for name in ("buildStart", "buildEnd")):
+        raise ValueError("快速试次缺少实际制品构建或复用的阶段时间")
+
+    def phase(name, *, monotonic=False):
+        if monotonic:
+            phases[name + "MonoNs"] = time.monotonic_ns()
+        phases[name] = time.time_ns()
+        write(raw / "deployment-phases.json", phases)
+        print(name, raw.name, flush=True)
+
+    def fast_phase(name):
+        if fast:
+            phase(name)
+
+    def attempt(name, action):
+        try:
+            action()
+        except Exception as exc:
+            errors.append([name, str(exc)])
+            print("采集或执行失败", name, str(exc), flush=True)
+
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, None, issue_resources,
                                          lock_resources=lock_resources)
     settings = {k: v for k, v in settings.items() if not k.startswith(consumers.BASE + "payment-notice.")}
@@ -416,6 +444,12 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         # JSON 是 YAML 的子集，按独立项目完整替换 mysql 的 command。
         write(override, {"services": {"mysql": {"command": command}}})
         compose_files.append(override)
+    if prebuilt_mock is not None:
+        override = state / "mock-image.yaml"
+        image = json.dumps(prebuilt_mock["tag"])
+        override.write_text(f"services:\n  mock-channel:\n    build: !reset null\n"
+                            f"    image: {image}\n    pull_policy: never\n")
+        compose_files.append(override)
     compose = ["docker", "compose", "-p", project, "--env-file", str(state / ".env")]
     for path in compose_files:
         compose.extend(["-f", str(path)])
@@ -435,6 +469,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     env.pop("BT_MOCK_BOOT_ID", None)
     raw.mkdir()
     write(raw / "trial.json", t)
+    if fast:
+        phases["setupStart"] = setup_start
+        write(raw / "deployment-phases.json", phases)
     gateway = output(
         "docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"
     )
@@ -453,7 +490,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         BT_PLATFORM_CPU_MASK=platform_mask,
         BT_PLATFORM_MYSQL_MAX_CONNECTIONS=platform_mysql_limit,
         BT_SOURCE_DIR=ROOT,
-        BT_MOCK_TAG=digest(MOCK)[:24],
+        BT_MOCK_TAG=digest(mock_jar)[:24],
         BT_UID=os.getuid(),
         BT_GID=os.getgid(),
         BT_CALLBACK_GATEWAY=gateway,
@@ -469,6 +506,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     (state / ".env").write_text("".join(f"{k}={v}\n" for k, v in config.items()))
     credentials = state / "auth.tsv"
     # 鉴权与发生器使用同一份冻结试次，包括显式选择的分阶段抽样。
+    fast_phase("credentialsStart")
     run(sys.executable, "-B", EVAL / "bt_plan.py", "credentials", "--trial-config", raw / "trial.json",
         "--output", credentials, env=env)
     with credentials.open() as roster:
@@ -477,20 +515,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     credential_roster = credential_identity(actual_accounts)
     if credential_roster != credential_identity(accounts(t)):
         raise RuntimeError("已写入的观众凭据与冻结计划账号不符，停止部署")
-    phases = {}
-    errors = []
-
-    def phase(name):
-        phases[name] = time.time_ns()
-        write(raw / "deployment-phases.json", phases)
-        print(name, raw.name, flush=True)
-
-    def attempt(name, action):
-        try:
-            action()
-        except Exception as exc:
-            errors.append([name, str(exc)])
-            print("采集或执行失败", name, str(exc), flush=True)
+    fast_phase("credentialsEnd")
 
     use_otel = bool(t["otelRatio"])
     profile = ["--profile", "otel"] if use_otel else []
@@ -554,6 +579,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     try:
         with contextlib.ExitStack() as stack:
             run(*compose, *profile, "up", "--build", "-d", "--wait", "--wait-timeout", "180")
+            fast_phase("composeUpEnd")
             mysql_limit = int(output(*compose, "exec", "-T", "mysql", "sh", "-ec",
                                     'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" -BN -e "SELECT @@GLOBAL.max_connections"'))
             if mysql_limit != config["BT_PLATFORM_MYSQL_MAX_CONNECTIONS"]:
@@ -578,8 +604,10 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 *(["--fixture"] if t["kind"] == "directed" else []),
             )
             until(lambda: (raw / "proxy.ready").exists(), proxy)
+            fast_phase("proxyReady")
             queues = wait_topic(compose, raw)
             flush_disk = check_synchronous_broker(compose, raw)
+            fast_phase("brokerReady")
             if use_otel:
                 collector_counters(otel / "before.prom")
             platform = start(
@@ -598,7 +626,10 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             until(lambda: api("health").get("status") == "UP", platform)
             outcome_store = until(lambda: check_platform_outcome_store(raw / "platform.log"), platform)
             until(lambda: consumers.ready(api("lockdiagnostics?broker=false"), requested_app, broker=False), platform)
+            fast_phase("platformReady")
             containers = inspect_services(compose, platform_mask)
+            if prebuilt_mock is not None and containers["mock-channel"]["image"] != prebuilt_mock["id"]:
+                raise RuntimeError("实际部署的 Mock 镜像与冻结制品不同")
             initial = until(lambda: bt_mock.request("status", {"runId": project}, env=env))
             if initial["payments"] or initial["attempts"] or containers["mock-channel"]["restarts"]:
                 raise RuntimeError("本场 Mock 首次读取须来自空账且未重启的进程")
@@ -656,7 +687,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 requestedApp=requested_app,
                 clientHttpTimeoutsMs=http_timeouts(t),
                 credentialRoster=credential_roster,
-                artifacts={p.name: digest(p) for p in (platform_jar, MOCK)},
+                artifacts={p.name: digest(p) for p in (platform_jar, mock_jar)},
                 containers=containers,
                 otelRatio=t["otelRatio"],
                 parentMask=mask(os.getpid()),
@@ -665,6 +696,10 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 outcomeStore=outcome_store,
                 brokerFlushDiskType=flush_disk,
             )
+            if expected_artifacts is not None and runtime["artifacts"] != expected_artifacts:
+                raise RuntimeError("平台或 Mock JAR 的实际摘要与本场冻结制品不符")
+            if fast:
+                runtime.update(runProfile=t["runProfile"], restAfterDeploySeconds=rest_seconds)
             if redo_capacity_bytes is not None:
                 runtime["mysqlRedoCapacityBytes"] = redo_capacity_bytes
             for k, pid in [("platform", platform.pid), ("proxy", proxy.pid)]:
@@ -679,7 +714,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                         raise RuntimeError(f"平台准入实际配置与基线冻结值不符 {key}")
                 deployed_mock = output(*compose, "exec", "-T", "mock-channel", "sha256sum",
                                        "/srv/channel.jar", timeout=10).split()[0]
-                if deployed_mock != runtime["artifacts"][MOCK.name]:
+                if deployed_mock != runtime["artifacts"][mock_jar.name]:
                     raise RuntimeError("实际部署的 Mock JAR 摘要与基线制品不同")
                 runtime["deployedMockJarSha256"] = deployed_mock
             otel_environ = {}
@@ -714,13 +749,17 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 env=env,
             )
             until(lambda: (raw / "observer.ready").exists(), observer)
+            fast_phase("observerReady")
             runtime["masks"]["collector-process"] = mask(observer.pid)
             phase("deployEnd")
-            # 队列分配先于首次拉取。定向场同样要等消费者脱离冷启动。
-            if t["kind"] != "smoke":
-                time.sleep(60)
-            phase("restEnd")
+            # 等待从全部启动检查通过之后实测，记录同一等待区间的两种时钟。
+            if fast:
+                phase("restStart", monotonic=True)
+            if rest_seconds:
+                time.sleep(rest_seconds)
+            phase("restEnd", monotonic=fast)
             driver_mask = "8,12,14,16,18" if t["batch"] == "bt-010" else "8-9"
+            fast_phase("driverStart")
             driver = start(
                 stack,
                 raw / "driver.log",
@@ -744,6 +783,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             if exit_code:
                 errors.append(["driver", exit_code])
             phase("driverEnd")
+            fast_phase("checksStart")
             attempt("pacing", lambda: write(raw / "pacing.json", api("lockpacing")))
             attempt("queues", lambda: drain_queues(raw, platform, requested_app, compose))
 
@@ -752,6 +792,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
 
             attempt("mockDrain", lambda: until(callbacks_drained, timeout=20))
             stop(observer)
+            fast_phase("checksEnd")
+            fast_phase("snapshotStart")
+            compose_from_env = redo_capacity_bytes is not None or prebuilt_mock is not None
             attempt(
                 "snapshot",
                 lambda: run(
@@ -761,8 +804,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     "snapshot",
                     "--compose-env",
                     state / ".env",
-                    *([] if redo_capacity_bytes is not None else ["--compose-file", COMPOSE]),
-                    *(["--compose-override", compose_files[1]] if direct and redo_capacity_bytes is None else []),
+                    *([] if compose_from_env else ["--compose-file", COMPOSE]),
+                    *(["--compose-override", compose_files[1]] if direct and not compose_from_env else []),
                     "--project",
                     project,
                     "--platform-pid",
@@ -772,24 +815,30 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     raw / "platform.log",
                     "--output",
                     raw / "snapshot",
-                    env=env if redo_capacity_bytes is None else dict(env, COMPOSE_FILE=env["BT_COMPOSE_FILE"]),
+                    env=dict(env, COMPOSE_FILE=env["BT_COMPOSE_FILE"]) if compose_from_env else env,
                 ),
             )
+            fast_phase("snapshotEnd")
+
             def record_final_mock():
                 observed = inspect_services(compose, platform_mask)["mock-channel"]
                 write(raw / "mock-final-container.json", observed)
                 if observed != containers["mock-channel"]:
                     raise RuntimeError("Mock 进程或容器身份在试次期间变化")
 
+            fast_phase("finalProofStart")
             attempt("mockContainer", record_final_mock)
             stop(platform)
             if use_otel:
                 attempt("collector", lambda: collector_counters(otel / "after.prom"))
+            fast_phase("brokerArchiveStart")
             attempt("broker", lambda: archive_broker(raw, classes, synchronous=True))
+            fast_phase("brokerArchiveEnd")
             if proxy.poll() is not None or any(
                 json.loads(s)["event"] == "error" for s in (raw / "proxy.jsonl").open()
             ):
                 errors.append(["proxy", "代理退出或出现协议错误"])
+            fast_phase("finalProofEnd")
             phase("cleanupStart")
     finally:
         with (raw / "services.log").open("x") as log:
@@ -797,19 +846,24 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         attempt("cleanup", lambda: run(*compose, *profile, "down", "--volumes", "--timeout", "15"))
         phase("cleanupEnd")
         write(raw / "execution-errors.json", errors)
+    fast_phase("exportStart")
     if (otel / "traces.jsonl").exists():
         with (otel / "traces.jsonl").open("rb") as src, gzip.open(otel / "traces.jsonl.gz", "xb") as dst:
             shutil.copyfileobj(src, dst)
         (otel / "traces.jsonl").unlink()
     if use_otel and not (otel / "traces.jsonl.gz").is_file():
         errors.append(["otel", "缺少诊断导出"])
-    if "capacity" in t:
+    fast_phase("exportEnd")
+    if fast or "capacity" in t:
         write(raw / "execution-errors.json", errors)
     report = raw / "report.json"
+    fast_phase("scoreStart")
     attempt(
         "score", lambda: run(sys.executable, "-B", EVAL / "bt_score.py", "round", raw, "--output", report,
                              *(["--capacity-summary", raw / "capacity-summary.json"] if "capacity" in t else []))
     )
+    # scoreEnd 是评分完成后的诊断证据，评分只读取此点之前的阶段。
+    fast_phase("scoreEnd")
     write(raw / "execution-errors.json", errors)
     if errors:
         raise RuntimeError(f"本场存在 {len(errors)} 项执行或采集错误，见 {raw.name}/execution-errors.json")
@@ -886,6 +940,11 @@ def main():
     runner = Path.home() / "voucherx-runner"
     if out.parent != runner / "results" or ROOT != runner / "src":
         raise RuntimeError("需要从 WSL 独立源码副本和 start-job.sh 任务目录启动")
+    # 旧协调器的冻结矩阵仍按其原时限执行，直接启动的正式类场次采用新版。
+    fast = args.kind in NORMAL_RUN_KINDS and not (out / "campaign-start.json").is_file()
+    if fast:
+        for t in series:
+            t["runProfile"] = FAST_RUN_PROFILE
     os.umask(0o077)
 
     def interrupted(*_):
@@ -906,8 +965,10 @@ def main():
     work.mkdir(parents=True)
     with TemporaryDirectory(dir=work) as temp:
         classes = Path(temp)
+        build_start = time.time_ns()
         platform_jar = freeze_build(classes, args.build_timestamp,
                                     args.platform_jar.resolve(strict=True) if args.platform_jar else None)
+        build_phases = {"buildStart": build_start, "buildEnd": time.time_ns()} if fast else None
         failures = []
         redo_capacity = None if args.kind == "smoke" else DEFAULT_REDO_CAPACITY_BYTES
         for t in series:
@@ -917,7 +978,8 @@ def main():
                                  lock_resources=args.lock_order_resources, issue_resources=args.issue_ticket_resources,
                                  platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
                                  platform_mysql_max=args.platform_mysql_max_connections,
-                                 mock_pay_delay=args.mock_pay_delay, redo_capacity_bytes=redo_capacity)
+                                 mock_pay_delay=args.mock_pay_delay, redo_capacity_bytes=redo_capacity,
+                                 build_phases=build_phases)
             if error is not None:
                 failures.append([key, error])
                 break

@@ -5,8 +5,10 @@ from bisect import bisect_right
 import bt_mock
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
-from bt_plan import LEGACY_MATRIX, PAYMENT_TIMEOUT_KEY, accounts, credential_identity, http_timeouts, payment_post
-from bt_score import body, delta_ms, in_window, distribution
+from bt_plan import (FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY, LEGACY_MATRIX, NORMAL_RUN_KINDS, PAYMENT_TIMEOUT_KEY,
+                     accounts, credential_identity, fast_gate_fixtures, http_timeouts, payment_post,
+                     rest_after_deploy_seconds)
+from bt_score import MS, NS, body, delta_ms, in_window, distribution
 
 
 def expected_settings(trial, requested_app=None, *, order_outcomes=False):
@@ -164,6 +166,126 @@ def params(s, deployment, runtime):
                 s.problem("actual-mock-setting", k, v, channel.get(k))
 
 
+def ordered_times(*timestamps):
+    return all(type(stamp) is int and stamp >= 0 for stamp in timestamps) and all(
+        start <= end for start, end in zip(timestamps, timestamps[1:])
+    )
+
+
+def fast_phases(s, lifecycle, runtime):
+    """校对新试次从实际部署就绪至评分开始的阶段回执。"""
+    phase_order = (
+        "buildStart", "buildEnd", "setupStart", "credentialsStart", "credentialsEnd", "deployStart",
+        "composeUpEnd", "proxyReady", "brokerReady", "platformReady", "observerReady", "deployEnd",
+        "restStart", "restEnd", "driverStart", "driverEnd", "checksStart", "checksEnd", "snapshotStart",
+        "snapshotEnd", "finalProofStart", "brokerArchiveStart", "brokerArchiveEnd", "finalProofEnd",
+        "cleanupStart", "cleanupEnd", "exportStart", "exportEnd", "scoreStart",
+    )
+    if not ordered_times(*(lifecycle.get(name) for name in phase_order)):
+        s.problem("fast-deployment-phase-order")
+    rest_start, rest_end = (lifecycle.get(name) for name in ("restStartMonoNs", "restEndMonoNs"))
+    wall_start, wall_end = (lifecycle.get(name) for name in ("restStart", "restEnd"))
+    rest_ms = delta_ms(rest_end, rest_start) if ordered_times(rest_start, rest_end) else None
+    wall_ms = delta_ms(wall_end, wall_start) if ordered_times(wall_start, wall_end) else None
+    expected = rest_after_deploy_seconds(s.trial)
+    if runtime.get("runProfile") != FAST_RUN_PROFILE or runtime.get("restAfterDeploySeconds") != expected:
+        s.problem("fast-runtime-profile")
+    if rest_ms is None or rest_ms < expected * 1000 or wall_ms is None or abs(wall_ms - rest_ms) > 10:
+        s.problem("rest-after-deployment-too-short")
+    first_clock = s.extra["clock"]["firstSampleNs"]
+    if type(wall_start) is not int or first_clock is None or first_clock > wall_start + 250 * MS:
+        s.problem("rest-observer-not-ready")
+
+    intervals = {
+        "build": ("buildStart", "buildEnd"),
+        "deploymentPreparation": ("setupStart", "deployStart"),
+        "credentials": ("credentialsStart", "credentialsEnd"),
+        "composeUp": ("deployStart", "composeUpEnd"),
+        "postChecks": ("checksStart", "checksEnd"),
+        "snapshot": ("snapshotStart", "snapshotEnd"),
+        "finalEvidence": ("finalProofStart", "finalProofEnd"),
+        "brokerArchive": ("brokerArchiveStart", "brokerArchiveEnd"),
+        "export": ("exportStart", "exportEnd"),
+    }
+    durations = {"restAfterDeploy": rest_ms, "restAfterDeployWall": wall_ms}
+    for label, (start, end) in intervals.items():
+        a, b = lifecycle.get(start), lifecycle.get(end)
+        durations[label] = delta_ms(b, a) if ordered_times(a, b) else None
+    for label in ("artifact", "mockImage"):
+        start, end = lifecycle.get(label + "Start"), lifecycle.get(label + "End")
+        if start is None and end is None and "capacity" not in s.trial:
+            continue
+        if ordered_times(lifecycle.get("buildStart"), start, end, lifecycle.get("buildEnd")):
+            durations[label] = delta_ms(end, start)
+        else:
+            s.problem("fast-build-phase-order", label)
+    return durations
+
+
+def fast_readiness(s, lifecycle):
+    """用发生器的独立回执约束夹具、工作进程、发流及清场时序。"""
+    evidence = s.file("client/readiness.json", {})
+    fixture, driver = (evidence.get(k, {}) for k in ("fixture", "driver"))
+    fixture_start, fixture_end = (fixture.get(k, {}) for k in ("started", "finished"))
+    driver_start, joined, released, cleanup_start, cleanup_end = (
+        driver.get(k, {}) for k in ("started", "joined", "released", "cleanupStarted", "cleanupFinished")
+    )
+    points = (driver_start, fixture_start, fixture_end, joined, released, cleanup_start, cleanup_end)
+    drain = s.extra.get("driverDrain", {})
+    run = s.run
+    warm_start, warm_end = run.get("warmupStartNs"), run.get("warmupEndNs")
+    load = s.trial["load"]
+    if (not all(ordered_times(*(point.get(clock) for point in points)) for clock in ("atNs", "monotonicNs"))
+            or not ordered_times(lifecycle.get("restEnd"), lifecycle.get("driverStart"), driver_start.get("atNs"))
+            or fixture_start.get("atNs") != run.get("prepStartNs")
+            or not ordered_times(joined.get("atNs"), run.get("preparedNs"), released.get("atNs"),
+                                 warm_start, warm_end, s.begin, s.end, s.stop, drain.get("atNs"),
+                                 cleanup_start.get("atNs"), cleanup_end.get("atNs"), lifecycle.get("driverEnd"))
+            or warm_end - warm_start != load["warmupSeconds"] * NS
+            or s.stop - s.end != load["valleySeconds"] * NS):
+        s.problem("fast-driver-phase-order")
+    if "capacity" in s.trial:
+        workers = driver.get("workers", {})
+        plan_ready = driver.get("planReady", {})
+        declared = {str(worker.get("cpu")): worker.get("readiness") for worker in run.get("workers", ())}
+        valid = set(workers) == {"8", "9"} and workers == declared
+        for clock in ("atNs", "monotonicNs"):
+            valid &= ordered_times(fixture_end.get(clock), plan_ready.get(clock), joined.get(clock))
+            for worker in workers.values():
+                valid &= ordered_times(driver_start.get(clock), worker.get("bindingStarted", {}).get(clock),
+                                       worker.get("bindingFinished", {}).get(clock), worker.get("ready", {}).get(clock),
+                                       joined.get(clock))
+                valid &= ordered_times(plan_ready.get(clock), worker.get("ready", {}).get(clock))
+        if not valid:
+            s.problem("fast-worker-readiness")
+    if ordered_times(fixture_start.get("monotonicNs"), fixture_end.get("monotonicNs")):
+        return delta_ms(fixture_end["monotonicNs"], fixture_start["monotonicNs"])
+    return None
+
+
+def audit_fast_gate(s):
+    """校对新背景场次的库存和实际准备的冻结验票分母。"""
+    fixtures = s.file("client/fixtures.json", {})
+    gate = fixtures.get("gateSessionId")
+    session = next((row for row in s.platform["sessions"] if row["id"] == gate), {})
+    inventory = fixtures.get("gateInventory", {})
+    planned = [row for row in s.plan if row["action"] == "gate"]
+    tickets = {row["id"]: row for row in s.platform["tickets"] if row["session_id"] == gate}
+    bound = {row.get("expectedTicketId") for row in planned}
+    if (gate is None or gate in (fixtures.get("sessionId"), fixtures.get("warmupSessionId"))
+            or (inventory.get("quantity"), inventory.get("buckets"), inventory.get("defaultedBuckets"))
+            != (GATE_FIXTURE_QUANTITY, 128, False)
+            or (session.get("total_quantity"), session.get("bucket_count"), session.get("defaulted_buckets"))
+            != (GATE_FIXTURE_QUANTITY, 128, 0)
+            or not 0 < len(planned) <= GATE_FIXTURE_QUANTITY
+            or fixtures.get("preparedGateTickets") != len(planned) or len(bound) != len(planned)
+            or bound != tickets.keys()
+            or any(row.get("expectedSessionId") != gate
+                   or tickets.get(row.get("expectedTicketId"), {}).get("account_id") != row["accountId"]
+                   for row in planned)):
+        s.problem("fast-gate-fixture")
+
+
 def environment(s):
     deploy = s.file("snapshot/deployment.json", {})
     runtime = s.file("runtime.json", {})
@@ -239,7 +361,12 @@ def environment(s):
         "cleanup": delta_ms(lifecycle.get("cleanupEnd"), lifecycle.get("cleanupStart")),
     }
     s.extra["phaseDurationsMs"] = durations
-    if s.trial["kind"] in ("formal", "rerun", "prerun") and (durations["restAfterDeploy"] or 0) < 60000:
+    if s.run_profile == FAST_RUN_PROFILE:
+        durations.update(fast_phases(s, lifecycle, runtime))
+        durations["fixture"] = fast_readiness(s, lifecycle)
+        if fast_gate_fixtures(s.trial):
+            audit_fast_gate(s)
+    elif s.trial["kind"] in NORMAL_RUN_KINDS and (durations["restAfterDeploy"] or 0) < 60000:
         s.problem("rest-after-deployment-too-short")
     # 采集失败的行保留；采集稀疏时不能以零作无竞争的证据。
     gauges = []

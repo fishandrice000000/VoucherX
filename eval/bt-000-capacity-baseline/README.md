@@ -1,5 +1,7 @@
 # bt-000 BeThere 性能基线
 
+[256 MiB 基线 021–031](bt-000-021-031.md)从 150/s 独立摸底，180 秒探查边界为 190/200。190/s、180/s 的 300 秒长稳态各一次有效失败。按补充条件独立补测 029–031，三场均通过，确定 180 笔新购票/s、正式 180 秒的实验基线。长稳态容量 C、工作点 W 和过载结果未产生。
+
 [020 redo 容量对照](bt-000-020.md)按 018 的 130/s、300 秒条件单场复跑。256 MiB 下锁票提交空档 ≥500 ms 从 34 次降至 2 次，正式验票 P99 为 329.39 ms，按原门槛通过。后续 BeThere 压测采用 256 MiB，仍按 500 ms 判定验票 P99。报告附 015 的 180 秒 HTTP 实发复算。
 
 [付款改造后 013–019 结果](bt-000-013-019.md)记录从 150/s 恒定输入独立启动的新系列。7 场计量和业务通过。180 秒短窗最高通过 130/s，300 秒长稳态在 130/s、120/s 均触发持续积压且验票超限。该系列到达 `no-stable-floor`，未确认稳定容量及工作点。
@@ -51,3 +53,25 @@
 - [bt-000-019](raw/bt-000-019/archive-receipt.json)　stable 120/s · performance-fail · `btc-4d7d2b8cd13a-0019-92a1469628bda790-20261211T040129Z-6wvMQ6`
 
 - [bt-000-020](raw/bt-000-020/archive-receipt.json)　stable 130/s · 复现 018 · redo 256 MiB · pass · `btc-replay-0020-10d74dfbf70e5d2d-20261211T061124Z-G082lO`
+
+- [bt-000-021](raw/bt-000-021/archive-receipt.json)　coarse 150/s · pass · `btc-67dc7afa8fb3-0021-67b9b24f2b7b0198-20261211T064214Z-xlZ7vF`
+
+- [bt-000-022](raw/bt-000-022/archive-receipt.json)　coarse 180/s · pass · `btc-67dc7afa8fb3-0022-e249fd0e3fe6373f-20261211T065817Z-CP3IFS`
+
+- [bt-000-023](raw/bt-000-023/archive-receipt.json)　coarse 210/s · performance-fail · `btc-67dc7afa8fb3-0023-506af4f629e58828-20261211T071557Z-pQR4pH`
+
+- [bt-000-024](raw/bt-000-024/archive-receipt.json)　fine 190/s · pass · `btc-67dc7afa8fb3-0024-ec1746c4580206f9-20261211T073243Z-pDk5FD`
+
+- [bt-000-025](raw/bt-000-025/archive-receipt.json)　fine 200/s · performance-fail · `btc-67dc7afa8fb3-0025-c5aac91039e662c7-20261211T075011Z-OjjVKR`
+
+- [bt-000-026](raw/bt-000-026/archive-receipt.json)　boundary 200/s · performance-fail · `btc-67dc7afa8fb3-0026-c31eb02209b0ac8d-20261211T080631Z-3wk413`
+
+- [bt-000-027](raw/bt-000-027/archive-receipt.json)　stable 190/s · payment-overload · `btc-67dc7afa8fb3-0027-f7a0af09c3502471-20261211T082340Z-Szj62t`
+
+- [bt-000-028](raw/bt-000-028/archive-receipt.json)　stable 180/s · payment-overload · `btc-67dc7afa8fb3-0028-2ece70ee78264f3b-20261211T084421Z-jowqry`
+
+- [bt-000-029](raw/bt-000-029/archive-receipt.json)　补测短窗 180/s × 180 秒 · pass · `btc-67dc7afa8fb3-0029-99f5d909dcc7f1a3-20261211T090515Z-vLOtc8`
+
+- [bt-000-030](raw/bt-000-030/archive-receipt.json)　补测短窗 180/s × 180 秒 · pass · `btc-67dc7afa8fb3-0030-dd321f485ee56ff6-20261211T092134Z-4wGhUQ`
+
+- [bt-000-031](raw/bt-000-031/archive-receipt.json)　补测短窗 180/s × 180 秒 · pass · `btc-67dc7afa8fb3-0031-c81600e5e43e9302-20261211T093900Z-4FZSsr`

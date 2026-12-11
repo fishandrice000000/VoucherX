@@ -97,4 +97,5 @@ VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 
 | [bt-final-002](bt-final-002-mq-recovery/README.md) | Broker 同步受理、消费重投和死信恢复 |
 | [bt-final-003](bt-final-003-aimd/README.md) | AIMD 对固定 180/s |
 | [bt-final-004](bt-final-004-stock-buckets/README.md) | 单桶对 128 桶 |
+| [bt-final-005](bt-final-005-entry-reads/README.md) | 前置点查对入口读保护 |
 | [bt-final-007](bt-final-007-payment-isolation/README.md) | 付款池耗尽时的真实业务隔离 |

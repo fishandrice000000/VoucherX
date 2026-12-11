@@ -463,6 +463,10 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         override = state / "mysql-redo.yaml"
         command = [f"--max-connections={platform_mysql_limit}",
                    f"--innodb-redo-log-capacity={redo_capacity_bytes}"]
+        if t.get("final", {}).get("group") == 5:
+            # 两臂均保留独立的 MySQL 语句历史，按物理连接所属池核对入口点查。
+            command.extend(("--performance-schema-events-statements-history-long-size=500000",
+                            "--performance-schema-consumer-events-statements-history-long=ON"))
         # JSON 是 YAML 的子集，按独立项目完整替换 mysql 的 command。
         write(override, {"services": {"mysql": {"command": command}}})
         compose_files.append(override)
@@ -866,7 +870,11 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             def callbacks_drained():
                 return bt_mock.request("status", env=env)["outstanding"] == 0
 
-            attempt("mockDrain", lambda: until(callbacks_drained, timeout=20))
+            if "final" in t:
+                # 已达到本场冻结观察终点。留存未完成回调，作为业务结果参与核账。
+                attempt("mockDrainEvidence", lambda: write(raw / "mock-drain.json", bt_mock.request("status", env=env)))
+            else:
+                attempt("mockDrain", lambda: until(callbacks_drained, timeout=20))
             stop(observer)
             fast_phase("checksEnd")
             fast_phase("snapshotStart")

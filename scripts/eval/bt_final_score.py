@@ -123,14 +123,15 @@ def entry_reads(s, events):
     counts = dict(Counter("202" if r["status"] == 202 else cause.get(r["requestId"])
                           or f"{r['status']}/{body(r).get('code', '')}" for r in sent))
     independent = s.file("client/sql-digest.json", {})
-    if not independent.get("before") or not independent.get("after"):
+    if (not independent.get("before") or not independent.get("after")
+            or not all(independent.get("timers", {}).get(k) is not None for k in ("started", "ended"))):
         s.problem("final-mysql-independent-statement-count")
     bounds = {}
     if independent.get("before") and independent.get("after"):
         before, after = independent["before"], independent["after"]
         selected = [(e.get("atNs"), e["reason"]) for e in events["entry_sql"]
                     if e["statement"] != "detail"]
-        for reason in ("request", "session"):
+        for reason in ("request", "session", "account"):
             low = sum(kind == reason and before["endNs"] <= at < after["beginNs"] for at, kind in selected)
             high = sum(kind == reason and before["beginNs"] <= at < after["endNs"] for at, kind in selected)
             actual_count = sum(r["delta"] for r in independent["summary"] if r["reason"] == reason)
@@ -287,6 +288,10 @@ def score(raw):
                                     and c.get("sentNs") is not None and c["phase"] in ("warmup", "formal", "valley")})
     metrics = (mixed(s, rows, events) if group in (3, 4) else entry_reads(s, events) if group == 5
                else payments(s, events))
+    mock_drain = raw / "mock-drain.json"
+    if mock_drain.is_file():
+        ending = json.loads(mock_drain.read_text())
+        metrics["callbackObservation"] = {k: ending[k] for k in ("outstanding", "sends", "callbacks") if k in ending}
     return dict(trial=s.trial, pairInputHash=fingerprint(s.trial), valid=not s.invalid,
                 measurementIssues=s.invalid, businessIssues=s.incorrect, ledger=ledger,
                 checks=s.thresholds, traffic=traffic, coverage=coverage_metrics, timing=s.extra.get("clock"), metrics=metrics, originals=rows)

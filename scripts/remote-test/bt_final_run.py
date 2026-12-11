@@ -237,7 +237,7 @@ def main():
     if manifest.exists():
         description = json.loads(manifest.read_text())
         if description["revision"] != revision:
-            if (not args.rehearsal_repair or not args.rehearsal_only
+            if (not args.rehearsal_repair
                     or any(slot.split("/")[1][:1].isdigit() and any("path" in row for row in history)
                            for slot, history in state.items())):
                 raise ValueError("The final campaign revision changed")

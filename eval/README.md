@@ -2,7 +2,7 @@
 
 VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 `bt-001-<name>` 起按 `bt-0XX-<name>` 编号，产生结果后在此登记。重试、失败与提前停止同样归档。每个编号目录跟踪结论、复现配置和必要的复算说明，原始回执、日志、快照和远端退出记录保存在 Git 忽略的 `raw/`。
 
-[BeThere 性能基线](bt-000-capacity-baseline/README.md)的[首轮 12 场](bt-000-capacity-baseline/bt-000-001-012.md)在 180 秒内通过 120/s 和 130/s，140/s 两场未通过。130/s 的首场 300 秒长稳态出现付款 HTTP 500，已停止，稳定容量和工作点尚未确认。
+[BeThere 性能基线](bt-000-capacity-baseline/README.md)的[付款改造后 013–019](bt-000-capacity-baseline/bt-000-013-019.md)共 7 场计量和业务通过，正式段 195,863 笔受理全部履约。180 秒最高通过档为 130/s，300 秒下 130/s 和 120/s 均未达标。[首轮 001–012](bt-000-capacity-baseline/bt-000-001-012.md)保留旧版付款 HTTP 500 的逐单结论和安全停止记录。
 
 [BeThere 付款结果与异步确认验收](bt-012-payment-http/README.md)记录 WSL 正确性、评测设施、单笔购票付款至验票原号回执及 Broker 独立读回。
 

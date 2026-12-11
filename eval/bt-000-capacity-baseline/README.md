@@ -1,5 +1,7 @@
 # bt-000 BeThere 性能基线
 
+[付款改造后 013–019 结果](bt-000-013-019.md)记录从 150/s 恒定输入独立启动的新系列。7 场计量和业务通过。180 秒短窗最高通过 130/s，300 秒长稳态在 130/s、120/s 均触发持续积压且验票超限。该系列到达 `no-stable-floor`，未确认稳定容量及工作点。
+
 [首轮 001–012 结果与停止原因](bt-000-001-012.md)记录突发参照、校准、短窗边界与五分钟长稳态。180 秒通过档最高为 130/s。012 因付款异常进入 `safety-stop`，稳定容量、日常负载和过载验证尚未完成。[基线操作手册](../../scripts/eval/bethere-capacity-baseline.md)
 
 每个尝试分配 `bt-000-NNN`，成功、有效失败、无效以及中断均保留 `raw/bt-000-NNN/`。回执链接随收集更新。目录包含冻结输入、远端作业与逐场 SHA-256、实际退出状态、环境实效、HTTP 与服务端证据、账本、采样、当场评分和离线复算入口。
@@ -31,3 +33,17 @@
 - [bt-000-011](raw/bt-000-011/archive-receipt.json)　boundary 140/s · performance-fail · `btc-d76fda7ee359-0011-c7dbadfb56141069-20261211T001048Z-yztg8M`
 
 - [bt-000-012](raw/bt-000-012/archive-receipt.json)　stable 130/s · safety-fail · `btc-d76fda7ee359-0012-88ff8ee57fe9cc50-20261211T002600Z-kpmvrH`
+
+- [bt-000-013](raw/bt-000-013/archive-receipt.json)　coarse 150/s · performance-fail · `btc-4d7d2b8cd13a-0013-e684c438cda34dc5-20261211T022511Z-uSImVx`
+
+- [bt-000-014](raw/bt-000-014/archive-receipt.json)　coarse 120/s · pass · `btc-4d7d2b8cd13a-0014-72e94730d878ce5b-20261211T024041Z-mJW71t`
+
+- [bt-000-015](raw/bt-000-015/archive-receipt.json)　fine 130/s · pass · `btc-4d7d2b8cd13a-0015-75ac6a34f8e8d683-20261211T025610Z-MiEI59`
+
+- [bt-000-016](raw/bt-000-016/archive-receipt.json)　fine 140/s · performance-fail · `btc-4d7d2b8cd13a-0016-f69642e40258d528-20261211T031129Z-q2bAWP`
+
+- [bt-000-017](raw/bt-000-017/archive-receipt.json)　boundary 140/s · performance-fail · `btc-4d7d2b8cd13a-0017-7844170e05da430c-20261211T032734Z-sOr39D`
+
+- [bt-000-018](raw/bt-000-018/archive-receipt.json)　stable 130/s · performance-fail · `btc-4d7d2b8cd13a-0018-147a4d84d7ca42a4-20261211T034240Z-UPVsYb`
+
+- [bt-000-019](raw/bt-000-019/archive-receipt.json)　stable 120/s · performance-fail · `btc-4d7d2b8cd13a-0019-92a1469628bda790-20261211T040129Z-6wvMQ6`

@@ -49,9 +49,9 @@ class PlatformRuntimeSettingsTest {
         assertThat(env.getRequiredProperty("bethere.admission.fixed-rate", Integer.class)).isEqualTo(180);
         assertThat(redis.tokenCapacity()).isEqualTo(100);
         assertThat(admission.minimumRate()).isEqualTo(10);
-        assertThat(admission.maximumRate()).isEqualTo(200);
-        assertThat(admission.increaseStep()).isEqualTo(10);
-        assertThat(admission.decreaseFactor()).isCloseTo(0.75, within(0.000001));
+        assertThat(admission.maximumRate()).isEqualTo(240);
+        assertThat(admission.increaseStep()).isEqualTo(20);
+        assertThat(admission.decreaseFactor()).isCloseTo(0.70, within(0.000001));
         assertThat(admission.resumeRate()).isEqualTo(50);
         assertThat(admission.resumeLimit()).isEqualTo(60);
         assertThat(admission.warningLimit()).isEqualTo(150);

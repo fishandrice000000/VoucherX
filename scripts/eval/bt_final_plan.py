@@ -68,6 +68,7 @@ def config(group, seed, arm, sample=False, calibration=False):
                          omitBuckets=group == 4 and arm == "B")
     if group == 5:
         t["app"]["bethere.eval.front-reads"] = arm == "A"
+        t["app"]["bethere.eval.mysql-entry-tag"] = True
     if group == 6:
         t["app"]["bethere.breaker.payment-channel.enabled"] = arm == "B"
         t["app"]["logging.level.com.bethere.admission.DependencyCircuitBreaker"] = "DEBUG"

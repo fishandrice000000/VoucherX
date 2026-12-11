@@ -89,10 +89,10 @@ def component(raw, name):
     return result
 
 
-def perform(root, group, slot, action, state, collect_before_retry=False):
+def perform(root, group, slot, action, state, collect_before_retry=False, recheck=False):
     key = f"{group:03d}/{slot}"
     history = state.setdefault(key, [])
-    if history and (history[-1].get("valid") or len(history) >= MAX_ATTEMPTS):
+    if history and ((history[-1].get("valid") and not recheck) or len(history) >= MAX_ATTEMPTS):
         return history[-1]["valid"]
     parent = root / identity(group)
     parent.mkdir(exist_ok=True)
@@ -131,7 +131,7 @@ def perform(root, group, slot, action, state, collect_before_retry=False):
     return False
 
 
-def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry=False):
+def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry=False, recheck=()):
     work.mkdir(exist_ok=True, parents=True)
     from bt_capacity_artifacts import prepare, prepare_broker
 
@@ -169,7 +169,9 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
         rehearsed = True
         for arm in ("A", "B"):
             t = config(group, 131701, arm, sample=True)
-            valid = perform(root, group, f"prerun-{arm.lower()}", lambda path: round_for(t, path), state, collect_before_retry)
+            slot = f"prerun-{arm.lower()}"
+            valid = perform(root, group, slot, lambda path: round_for(t, path), state, collect_before_retry,
+                            f"{group:03d}/{slot}" in recheck)
             rehearsed &= valid
         if not rehearsed:
             all_valid = False
@@ -208,12 +210,16 @@ def main():
     parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS, default=(1, 2, 7, 3, 4, 5, 6))
     parser.add_argument("--resume")
     parser.add_argument("--rehearsal-repair", help="Record a facility-only source correction before formal input")
+    parser.add_argument("--recheck", action="append", default=[],
+                        choices=[f"{group:03d}/prerun-{arm}" for group in VARIABLE for arm in "ab"])
     parser.add_argument("--await-collection", action="store_true")
     parser.add_argument("--rehearsal-only", action="store_true")
     args = parser.parse_args()
     validate_offline()
     if args.offline:
         return 0
+    if args.recheck and not args.rehearsal_repair:
+        parser.error("A facilities repair receipt is required to recheck a successful calibration")
     runner = Path.home() / "voucherx-runner"
     out = Path(os.environ["VOUCHERX_RESULT_DIR"]).resolve(strict=True)
     if out.parent != runner / "results" or bt_job.ROOT != runner / "src":
@@ -242,7 +248,7 @@ def main():
                            for slot, history in state.items())):
                 raise ValueError("The final campaign revision changed")
             description.setdefault("rehearsalRepairs", []).append(dict(previous=description["revision"],
-                            current=revision, reason=args.rehearsal_repair, atNs=time.time_ns()))
+                            current=revision, reason=args.rehearsal_repair, recheck=args.recheck, atNs=time.time_ns()))
             description["revision"] = revision
             atomic(manifest, description)
     else:
@@ -254,7 +260,7 @@ def main():
             valid &= perform(root, group, scenario, lambda path: component(path, scenario), state, args.await_collection)
     groups = [n for n in args.groups if n in VARIABLE]
     if groups:
-        valid &= paired(root, runner / "state" / "bt-final" / root.name, groups, state, args.rehearsal_only, args.await_collection)
+        valid &= paired(root, runner / "state" / "bt-final" / root.name, groups, state, args.rehearsal_only, args.await_collection, args.recheck)
     return int(not valid)
 
 

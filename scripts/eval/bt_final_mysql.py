@@ -23,14 +23,15 @@ WITH boundaries AS (
     FROM performance_schema.events_statements_history_long
 )
 SELECT JSON_OBJECT('digest',h.DIGEST,'sql',h.DIGEST_TEXT,'count',COUNT(*),
-                   'pool',a.ATTR_VALUE,'firstTimer',MIN(h.TIMER_START),'lastTimer',MAX(h.TIMER_START))
+                   'pool',a.ATTR_VALUE,'tagged',h.SQL_TEXT LIKE '%/* bt-final-entry */%',
+                   'firstTimer',MIN(h.TIMER_START),'lastTimer',MAX(h.TIMER_START))
 FROM boundaries b
 JOIN performance_schema.events_statements_history_long h ON h.TIMER_START >= b.started AND h.TIMER_START < b.ended
 LEFT JOIN performance_schema.threads t ON h.THREAD_ID=t.THREAD_ID
 LEFT JOIN performance_schema.session_connect_attrs a ON t.PROCESSLIST_ID=a.PROCESSLIST_ID AND a.ATTR_NAME='bt_pool'
 WHERE h.CURRENT_SCHEMA='bethere' AND h.DIGEST_TEXT LIKE 'SELECT%'
   AND (h.DIGEST_TEXT LIKE '%ticket_order%' OR h.DIGEST_TEXT LIKE '%ticket_session%')
-GROUP BY h.DIGEST,h.DIGEST_TEXT,a.ATTR_VALUE;
+GROUP BY h.DIGEST,h.DIGEST_TEXT,a.ATTR_VALUE,(h.SQL_TEXT LIKE '%/* bt-final-entry */%');
 """
 
 
@@ -60,5 +61,5 @@ async def observe(stores, path, start, end):
     summary = []
     for row in digests:
         if reason := statement_kind(row["sql"]):
-            summary.append(dict(row, reason=reason, delta=row["count"] if row["pool"] == "ordinary" else 0))
+            summary.append(dict(row, reason=reason, delta=row["count"] if row["pool"] == "ordinary" and row["tagged"] else 0))
     write_json(path, dict(before=before, after=after, timers=timers, digests=digests, summary=summary))

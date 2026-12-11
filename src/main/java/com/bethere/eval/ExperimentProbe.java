@@ -287,6 +287,11 @@ public final class ExperimentProbe {
         }
     }
 
+    /** @return 当前真实 SQL 处于已绑定的购票入口查询时为真 */
+    boolean inEntryRead() {
+        return read.get() != null;
+    }
+
     /**
      * MyBatis 即将执行真实查询时计数，同次读取订单详情的 SQL 独立列出。
      * @param sql 即将执行的预编译 SQL

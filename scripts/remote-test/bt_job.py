@@ -26,7 +26,8 @@ ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
-from bt_plan import (BATCHES, COUNTS, FAST_RUN_PROFILE, MATRIX, NORMAL_RUN_KINDS, PAYMENT_HTTP_TIMEOUT_MS,
+from bt_plan import (BATCHES, COUNTS, EXPERIMENT_B, EXPERIMENT_B_ADMISSION, FAST_RUN_PROFILE,
+                     LEGACY_ADMISSION_DEFAULTS, MATRIX, NORMAL_RUN_KINDS, PAYMENT_HTTP_TIMEOUT_MS,
                      PAYMENT_TIMEOUT_KEY, accounts, active_run_profile, credential_identity, http_timeouts,
                      outbox_trial, rest_after_deploy_seconds, trial_config)
 from bt_observe import api
@@ -339,6 +340,17 @@ def replay_environment(runtime):
                 images={key: runtime["containers"][key]["image"] for key in REPLAY_IMAGES})
 
 
+def experiment_b_environment(runtime):
+    """保留配对共用的实际资源、拓扑和镜像，去除部署身份与准入模式。"""
+    observed = replay_environment(runtime)
+    observed["settings"]["requestedApp"] = {
+        key: value for key, value in runtime["requestedApp"].items() if key != "bethere.admission.mode"
+    }
+    observed["images"] = {key: item["image"] for key, item in runtime["containers"].items()}
+    observed["masks"] = {key: runtime["masks"][key] for key in (*observed["images"], "platform", "proxy")}
+    return observed
+
+
 def mysql_redo_evidence(raw, compose, project, capacity, *, source_image=None):
     """在发压前核对隔离 MySQL 的镜像默认值、实际容量和持久性设置。"""
     cid = output(*compose, "ps", "-q", "mysql")
@@ -386,7 +398,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
           issue_resources=None, lock_resources=None, platform_jar=JAR,
           fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0),
           redo_capacity_bytes=None, replay=None, build_phases=None, mock_jar=MOCK, prebuilt_mock=None,
-          expected_artifacts=None):
+          expected_artifacts=None, pair_environment=None):
     setup_start = time.time_ns()
     fast = active_run_profile(t) == FAST_RUN_PROFILE
     rest_seconds = rest_after_deploy_seconds(t)
@@ -519,7 +531,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
 
     use_otel = bool(t["otelRatio"])
     profile = ["--profile", "otel"] if use_otel else []
-    props = dict(requested_app)
+    experiment_b = t.get("capacity", {}).get("stage") == EXPERIMENT_B
+    # 历史矩阵与容量回放保留原准入配置。健康 B 直接验证新制品的默认值。
+    props = dict(requested_app) if experiment_b else {**LEGACY_ADMISSION_DEFAULTS, **requested_app}
     props.update(
         {
             "bethere.eval.credentials-file": str(state / "auth.tsv"),
@@ -707,10 +721,13 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 runtime["pids"][k] = pid
             if "capacity" in t:
                 runtime["procStatClockTicks"] = os.sysconf("SC_CLK_TCK")
-                requested_admission = ("mode", "fixed-rate", "token-capacity", "protection-limit")
-                for name in requested_admission:
-                    key = "bethere.admission." + name
-                    if str(platform_settings["settings"].get(key)) != str(requested_app[key]):
+                expected_admission = dict(EXPERIMENT_B_ADMISSION) if experiment_b else {
+                    "bethere.admission." + name: requested_app["bethere.admission." + name]
+                    for name in ("fixed-rate", "token-capacity", "protection-limit")
+                }
+                expected_admission["bethere.admission.mode"] = requested_app["bethere.admission.mode"]
+                for key, value in expected_admission.items():
+                    if str(platform_settings["settings"].get(key)) != str(value):
                         raise RuntimeError(f"平台准入实际配置与基线冻结值不符 {key}")
                 deployed_mock = output(*compose, "exec", "-T", "mock-channel", "sha256sum",
                                        "/srv/channel.jar", timeout=10).split()[0]
@@ -730,6 +747,18 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             runtime["jvmActual"] = output("jcmd", str(platform.pid), "VM.flags")
             runtime["topology"] = output("lscpu", "-e=CPU,CORE,SOCKET,ONLINE")
             write(raw / "runtime.json", runtime)
+            if experiment_b:
+                observed = experiment_b_environment(runtime)
+                if pair_environment.is_file():
+                    if json.loads(pair_environment.read_text()) != observed:
+                        raise RuntimeError("健康实验 B 的资源、拓扑或镜像与固定侧不同，尚未发流")
+                else:
+                    if t["arm"] != "fixed":
+                        raise RuntimeError("健康实验 B 缺少固定侧的运行环境回执，尚未发流")
+                    frozen_environment = pair_environment.with_suffix(".tmp")
+                    write(frozen_environment, observed)
+                    frozen_environment.replace(pair_environment)
+                write(raw / "pair-environment.json", observed)
             if replay is not None:
                 observed = replay_environment(runtime)
                 if observed != replay["environment"]:
@@ -784,7 +813,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 errors.append(["driver", exit_code])
             phase("driverEnd")
             fast_phase("checksStart")
-            attempt("pacing", lambda: write(raw / "pacing.json", api("lockpacing")))
+            if not experiment_b:
+                attempt("pacing", lambda: write(raw / "pacing.json", api("lockpacing")))
             attempt("queues", lambda: drain_queues(raw, platform, requested_app, compose))
 
             def callbacks_drained():

@@ -139,3 +139,5 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 [制品管理](bt_capacity_artifacts.py)在同系列中按提交和摘要复用构建产物与 Mock 镜像。[归档器](bt_archive.py)记录无损压缩传输的实际字节数，逐文件比对远端和场内摘要。[制品回归](test_bt_capacity_artifacts.py)与[回收回归](test_bt_capacity_archive.py)覆盖缓存漂移、回执篡改和重复回收。基线的 `wait --timeout 1800` 只监听当前冻结任务，返回后核对真实退出码再回收。
 
 [长稳态单场 redo 容量对照](../eval/bethere-capacity-baseline.md#长稳态单场-redo-容量对照)用独立检查点和归档号重放已复核的长稳态输入，并归档 MySQL 容量回读。
+
+[健康实验 B](../eval/bethere-experiments.md#健康实验-b)使用独立的固定 180/s 与 AIMD 配对检查点，发流前从同一冻结制品和两套隔离环境核对默认准入预算。

@@ -1,6 +1,30 @@
 """从已归档的有效判定选择 BeThere 容量基线的下一场。"""
 
-from bt_plan import CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, capacity_trial, working_rate
+from bt_plan import CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, capacity_trial, experiment_b_trial, working_rate
+
+
+def next_experiment_b(history, first_number):
+    """固定侧在前，确认实发后只接受每侧一次。"""
+    arms = ("fixed", "aimd")
+    index = 0
+    status = "ready"
+    for number, row in enumerate(history, first_number):
+        if status != "ready" or row["trial"] != experiment_b_trial(arms[index], number):
+            raise ValueError(f"健康实验 B 的检查点顺序不符 {number}")
+        verdict = row["verdict"]
+        if verdict == "invalid":
+            if row.get("released") is not False:
+                status = "measurement-stop"
+        elif verdict == "safety-fail":
+            status = "safety-stop"
+        elif verdict in ("pass", "performance-fail", "payment-overload"):
+            index += 1
+            if index == len(arms):
+                status = "complete"
+        else:
+            raise ValueError(f"未知试次判定 {verdict}")
+    trial = experiment_b_trial(arms[index], first_number + len(history)) if status == "ready" else None
+    return dict(status=status, trial=trial)
 
 
 def next_trial(history, first_number=1, *, reviewed_reference=False, start_coarse=False, async_confirmation=True,

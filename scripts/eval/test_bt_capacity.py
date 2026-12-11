@@ -5,14 +5,46 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from bt_capacity_score import audit, check_dispatch_schedule, growth, window_metrics
-from bt_capacity_sequence import next_trial
-from bt_plan import FAST_RUN_PROFILE, accounts, arrivals, capacity_trial, trial_config, validate_capacity_trial
+from bt_capacity_score import audit, check_dispatch_schedule, experiment_b_rejections, growth, window_metrics
+from bt_capacity_sequence import next_experiment_b, next_trial
+from bt_plan import (FAST_RUN_PROFILE, accounts, arrivals, capacity_trial, experiment_b_trial, trial_config,
+                     validate_capacity_trial)
 from bt_score import NS
+from bt_score_environment import expected_settings
 from bt_score_sampling import capacity_samples, coverage
 
 
 class PlanTest(unittest.TestCase):
+    def test_experiment_b_reuses_exact_arrivals_and_preserves_historical_limits(self):
+        fixed, aimd = experiment_b_trial("fixed", 37), experiment_b_trial("aimd", 38)
+        self.assertEqual((180, 200), (fixed["capacity"]["limit"], aimd["capacity"]["limit"]))
+        self.assertEqual(accounts(fixed), accounts(aimd))
+        self.assertEqual(fixed["seed"], 131701)
+        self.assertEqual(fixed["runProfile"], FAST_RUN_PROFILE)
+        counts = Counter()
+        starts = {}
+        for left, right in zip(arrivals(fixed), arrivals(aimd), strict=True):
+            self.assertEqual(left, right)
+            at = left["offsetUs"]
+            period = (at // 1_000_000)
+            counts[left["action"], period] += 1
+            starts.setdefault((left["action"], period), at)
+        for start, end, rate in ((-90, -45, 90), (-45, 0, 135), (0, 30, 130), (30, 120, 250),
+                                 (120, 180, 220), (180, 240, 70)):
+            for second in range(start, end):
+                self.assertEqual(rate, counts["purchase", second])
+                self.assertEqual(10, counts["gate", second])
+                self.assertEqual(second * 1_000_000, starts["purchase", second])
+        self.assertEqual(39_600, sum(counts["purchase", i] for i in range(180)))
+        self.assertEqual(3_300, sum(counts["gate", i] for i in range(-90, 240)))
+        self.assertEqual(200, expected_settings(aimd)["bethere.admission.maximum-rate"])
+        self.assertEqual(180, expected_settings(fixed)["bethere.admission.fixed-rate"])
+        legacy = expected_settings(trial_config("bt-002", 1))
+        self.assertEqual((210, 300), (legacy["bethere.admission.fixed-rate"], legacy["bethere.admission.maximum-rate"]))
+        aimd["capacity"]["purchaseSegments"][1][0] += 1
+        with self.assertRaises(ValueError):
+            validate_capacity_trial(aimd)
+
     def test_reference_reuses_all_legacy_arrivals_and_accounts(self):
         baseline = capacity_trial("reference", 150, 1)
         legacy = trial_config("bt-002", 1, three_quarter_purchase=True)
@@ -96,6 +128,23 @@ class SequenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_capacity_trial(dict(fast, runProfile="unknown"))
 
+    def test_experiment_b_advances_on_performance_only_and_stops_after_one_pair(self):
+        fixed = next_experiment_b([], 37)["trial"]
+        self.assertEqual(fixed["arm"], "fixed")
+        for verdict in ("pass", "performance-fail", "payment-overload"):
+            history = [dict(trial=fixed, verdict=verdict, released=True)]
+            aimd = next_experiment_b(history, 37)["trial"]
+            self.assertEqual(aimd, experiment_b_trial("aimd", 38))
+            history.append(dict(trial=aimd, verdict=verdict, released=True))
+            self.assertEqual({"status": "complete", "trial": None}, next_experiment_b(history, 37))
+        for verdict, released, status in (("invalid", True, "measurement-stop"),
+                                          ("invalid", None, "measurement-stop"),
+                                          ("safety-fail", False, "safety-stop")):
+            history = [dict(trial=fixed, verdict=verdict, released=released)]
+            self.assertEqual({"status": status, "trial": None}, next_experiment_b(history, 37))
+        startup = [dict(trial=fixed, verdict="invalid", released=False)]
+        self.assertEqual(experiment_b_trial("fixed", 38), next_experiment_b(startup, 37)["trial"])
+
     def test_invalid_round_retries_and_stable_failure_restarts_three_passes(self):
         self.start()
         self.advance("coarse", 150, "invalid")
@@ -148,6 +197,20 @@ class SequenceTest(unittest.TestCase):
 
 
 class ScoringTest(unittest.TestCase):
+    def test_experiment_b_needs_unique_same_request_token_evidence(self):
+        busy = dict(status=503, body={"code": "BUSY"}, sentNs=NS, returnedNs=NS + 5_000_000)
+        submits = {rid: busy for rid in ("token", "admission", "late", "duplicate", "missing")}
+        submits["accepted"] = dict(busy, status=202, body={})
+        events = [dict(requestId=rid, reason=reason, atNs=when) for rid, reason, when in (
+            ("token", "token", NS + 1), ("admission", "admission", NS + 1), ("late", "token", 2 * NS),
+            ("duplicate", "token", NS + 1), ("duplicate", "token", NS + 2), ("fixture", "token", NS + 1),
+        )]
+        source = SimpleNamespace(event={"reserve_overload": events})
+        reasons, anomalous, counters = experiment_b_rejections(source, submits)
+        self.assertEqual({"token": "token", "admission": "admission"}, reasons)
+        self.assertEqual(["admission", "late", "duplicate", "missing"], anomalous)
+        self.assertEqual(Counter(token=4, admission=1), counters)
+
     def test_commit_window_and_cohort_capture_crossings_exactly_once(self):
         rows = {"warm": dict(mqAcceptedNs=-NS, lockCommitNs=0, paidNs=29 * NS, confirmedCommitNs=30 * NS,
                              issueCommitNs=61 * NS),

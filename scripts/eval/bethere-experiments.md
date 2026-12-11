@@ -91,6 +91,25 @@ scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal 
 
 部署用同一份冻结试次生成凭据，发压前核对账号名册，并在 `runtime.json` 留存账号数量和摘要。评分从实际文件交叉核实 `PAYMENT_CONFIRMED` 是否使用稳定 ID、版本化资金事实与同步刷盘属性，逐笔关联原支付、发件箱、Broker、消费或直接恢复、票或退款。发布状态按 Broker 确认后合批写回，`payment-drain.json` 记录最终发布、待出票、异步发送和状态写回积压。定向 `outbox-recovery` 分别注入首次漏投、Broker 确认未写回和已发布事件的出票消费受阻。
 
+### 健康实验 B
+
+固定 180/s 在前，AIMD 从 180/s 起步、上限 200/s 在后。两侧直接回读制品默认的准入参数，分别核对 Redis 实际起点与各阶段的速率。旧矩阵和容量试次沿用各自冻结的历史参数。健康 B 在种子 131701 下使用同一逻辑输入，预热前后各 45 秒为 90/s、135/s，正式三个窗口为 130/s × 30 秒、250/s × 90 秒、220/s × 60 秒，共 39,600 笔。低谷 70/s × 60 秒，全程在另一场次验票 10/s。锁票消费全程健康。
+
+两场复用 [容量基线的硬件分配及 fast-v1](bethere-capacity-baseline.md#运行条件)，采用独立数据库、凭据和渠道账本。两场同源核对平台与渠道 JAR、Mock 镜像、Broker 取证类、实际 CPU 分配和基础镜像。每侧使用同一冻结的到达微秒、账号、购票原号、付款尝试及验票请求号。
+
+```bash
+state="$HOME/.local/state/bethere-experiment-b"
+python3 -B scripts/remote-test/bt_capacity.py --state "$state" init --experiment-b --first-number 37
+python3 -B scripts/remote-test/bt_capacity.py --state "$state" freeze
+python3 -B scripts/remote-test/bt_capacity.py --state "$state" launch
+python3 -B scripts/remote-test/bt_capacity.py --state "$state" wait --timeout 1800
+python3 -B scripts/remote-test/bt_capacity.py --state "$state" collect
+```
+
+固定侧回收后执行 `next`。给出 AIMD 时沿用相同步骤执行该侧，原件发布到 [bt-002 限流归档](../../eval/bt-002-admission-rate/README.md)。回收校验文件摘要，独立重算完整和精简评分。计量有效的性能失败保留，账实安全失败停试。计量无效且已有发流起点时停止，待查明实发范围。证据确认发流起点尚未发布的启动失败按新编号保留并重试。
+
+健康 B 有意让正式流量超出两侧放行预算。逐号核对入口拒绝是否来自令牌耗尽，硬保护与付款拒绝均须为零。沿用容量基线的计量、业务核账、入口和锁可见 P99、首次付款至出票 P99、首次验票及锁票排空门槛。正式报窗内锁票与出票、按首次实发归组的原号最终结果、速率轨迹及积压。此对照衡量增加上限后的策略表现。
+
 ## 环境、故障与原件
 
 每场运行器生成随机项目名和私有凭据文件。部署端口由[实验 Compose](../remote-test/bt-compose.yaml)和[作业入口](../remote-test/bt_job.py)定义。平台 JVM 默认使用 256/768 MiB、4 个处理器；平台/平台库/Redis/MQ 绑定 4–7，驱动 8–9，采集和代理 10–11，Mock 20–21、渠道库 22–23。bt-010 四个发流进程各用 8、12、14、16 中的一个核，每进程 64 在途，CPU 18 校准回包。平台共享 18 个消费线程，普通池 32–40、验票池 0–4、渠道池 2–64。每场在 `runtime.json` 的 `requestedApp` 记录消费线程数和普通池上限，并与实际启动值核对。旧归档缺少这两个键时按 18 和 40 复算。共用业务主题的读写各 8 条队列。采集使用实际容器进程和 JVM 掩码、JVM flags、平台和渠道实际绑定配置。渠道池请求上限写入 `runtime.json`，评分按回执核对，早期未记录该项的归档按 16 个连接复算。

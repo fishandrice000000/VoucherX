@@ -7,7 +7,7 @@ import math
 
 import bt_consumer_resources as consumers
 import bt_mock
-from bt_plan import accounts, credential_identity
+from bt_plan import EXPERIMENT_B, EXPERIMENT_B_ADMISSION, accounts, capacity_segments, credential_identity
 from bt_score import MS, NS, accepted_original, body, db_ns, distribution, in_window
 
 WINDOW = 30
@@ -21,6 +21,7 @@ COMMITS = {
 PENDING = "bethere.admission.pending"
 PAUSED = "bethere.admission.paused"
 RATE = "bethere.admission.rate"
+ROUND = "bethere.admission.round"
 OUTBOX_QUEUES = ("bethere.payment.outbox.send.queue", "bethere.payment.outbox.ack.queue")
 POOL_CONFIGURATION = consumers.profile_settings("split32", (48, 96, 32), None, (32, 32),
                                                lock_resources=(32, 32))
@@ -103,6 +104,8 @@ def driver_timing(s):
                 or any(result.get(k) for k in ("evidenceDropped", "evidenceErrors", "driverErrors"))):
             s.problem("capacity-driver-worker", cpu)
             continue
+        if s.trial["capacity"]["stage"] == EXPERIMENT_B and worker.get("sourceSocketReserve") != 3136:
+            s.problem("experiment-b-worker-prebound-sockets", cpu, worker.get("sourceSocketReserve"))
         sources.add(source)
         for lane in lanes:
             limit, peak = limits[lane], stats[lane].get("peakInflight")
@@ -317,13 +320,30 @@ def collect_samples(s, segments):
     samples = [dict(pending=[], outboxQueues=[], rate=[], paused=[]) for _ in segments]
     index = 0
     max_pending = 0
+    experiment_b = s.trial["capacity"]["stage"] == EXPERIMENT_B
+    opening = None
+    last_round = None
     for r in s.rows("app-samples.jsonl"):
         now = r["ns"]
-        if "error" in r or now < segments[0]["startNs"] or now >= s.stop:
+        if "error" in r or now >= s.stop:
+            continue
+        if now < segments[0]["startNs"] and not experiment_b:
+            continue
+        meters = {m["name"]: m["value"] for m in r.get("meters", ()) if m.get("statistic") == "VALUE"}
+        if experiment_b:
+            rate, round_no = meters.get(RATE), meters.get(ROUND)
+            if all(type(v) in (int, float) and math.isfinite(v) and int(v) == v for v in (rate, round_no)):
+                if opening is None and now < segments[0]["startNs"]:
+                    opening = dict(rate=rate, round=round_no, atNs=now)
+                if last_round is not None and round_no < last_round:
+                    s.problem("experiment-b-admission-round-regressed", now, round_no, last_round)
+                last_round = round_no
+            elif now >= segments[0]["startNs"]:
+                s.problem("experiment-b-admission-rate-or-round-missing", now)
+        if now < segments[0]["startNs"]:
             continue
         while now >= segments[index]["endNs"]:
             index += 1
-        meters = {m["name"]: m["value"] for m in r.get("meters", ()) if m.get("statistic") == "VALUE"}
         required = {PENDING, RATE, PAUSED, *OUTBOX_QUEUES}
         if any(type(meters.get(m)) not in (int, float) or not math.isfinite(meters[m]) for m in required):
             s.problem("capacity-missing-gauge", now)
@@ -337,8 +357,19 @@ def collect_samples(s, segments):
     for w, r in zip(segments, samples):
         w["samples"] = {k: dict(mean=mean(v) if v else None, peak=max(v, default=None), count=len(v))
                         for k, v in r.items()}
-        if not r["rate"] or any(rate != s.trial["capacity"]["limit"] for rate in r["rate"]):
+        arm_max = s.trial["capacity"]["limit"]
+        if experiment_b and s.trial["arm"] == "aimd":
+            arm_min = EXPERIMENT_B_ADMISSION["bethere.admission.minimum-rate"]
+            if not r["rate"] or any(not arm_min <= rate <= arm_max for rate in r["rate"]):
+                s.problem("experiment-b-actual-aimd-rate", w["phase"], w["index"], sorted(set(r["rate"])))
+        elif not r["rate"] or any(rate != arm_max for rate in r["rate"]):
             s.problem("capacity-actual-fixed-rate", w["phase"], w["index"], sorted(set(r["rate"])))
+        if experiment_b:
+            w["samples"]["rate"]["observedCounts"] = dict(sorted(Counter(r["rate"]).items()))
+    if experiment_b:
+        if not opening or opening["rate"] != EXPERIMENT_B_ADMISSION["bethere.admission.initial-rate"] or opening["round"] != 1:
+            s.problem("experiment-b-opening-redis-rate", opening)
+        s.extra["experimentBAdmissionOpening"] = opening
     return max_pending
 
 
@@ -405,6 +436,28 @@ def cpu_windows(s, formal):
                 w["cpuSingleCorePercent"][name] = 100 * (u1 - u0) * NS / (t1 - t0)
 
 
+def experiment_b_rejections(s, submits):
+    """确认真实令牌耗尽的 503，并保留硬保护与其他不符合的入口响应。"""
+    events = defaultdict(list)
+    for event in s.event["reserve_overload"]:
+        if event["requestId"] in submits:
+            events[event["requestId"]].append(event)
+    reasons, anomalies, counts = {}, [], Counter()
+    for rid, call in submits.items():
+        observations = events[rid]
+        counts.update(event["reason"] for event in observations)
+        if call["status"] == 202 and not observations:
+            continue
+        if call["status"] == 503 and body(call).get("code") == "BUSY" and len(observations) == 1:
+            event = observations[0]
+            if call.get("returnedNs") is not None and call["sentNs"] - 10 * MS <= event["atNs"] <= call["returnedNs"] + 10 * MS:
+                reasons[rid] = event["reason"]
+                if reasons[rid] == "token":
+                    continue
+        anomalies.append(rid)
+    return reasons, anomalies, counts
+
+
 def audit(s, rows):
     c = s.trial["capacity"]
     stage, rate = c["stage"], c["rate"]
@@ -420,6 +473,10 @@ def audit(s, rows):
             reason_counts[e["reason"]] += 1
     submits = {call["requestId"]: call for call in s.calls
                if call["action"] == "purchase" and call.get("sentNs") is not None}
+    if stage == EXPERIMENT_B:
+        rejects, anomalies, reason_counts = experiment_b_rejections(s, submits)
+        s.threshold("experiment-b-non-token-entry", len(anomalies), 0)
+        s.extra["experimentBNonTokenEntryOriginals"] = anomalies
     check_dispatch_schedule(s, submits)
     segments = window_metrics(rows, submits, rejects, s.begin, s.end, s.stop, warmup_start=warm)
     pending = collect_samples(s, segments)
@@ -434,6 +491,9 @@ def audit(s, rows):
         formal_cohort.update(w["firstSent"])
     seconds = s.trial["load"]["formalSeconds"]
     demand = seconds * rate
+    if stage == EXPERIMENT_B:
+        demand = sum(seconds * num // den for _, seconds, num, den, phase in capacity_segments(s.trial)
+                     if phase == "formal")
 
     unfulfilled = sorted(rid for rid, call in submits.items()
                          if (call["status"] == 202 or accepted_original(rows[rid])) and not all(
@@ -450,6 +510,8 @@ def audit(s, rows):
         rid = call["requestId"]
         status = call["status"]
         info = body(call)
+        if stage == EXPERIMENT_B and status == 503 and info == {"code": "PAYMENT_BUSY", "reason": "PREPARATION_CONNECTION"}:
+            s.problem("experiment-b-payment-preparation-connection", rid, business=True)
         if (not status or status == 504 or info.get("code") == "PAYMENT_RESULT_UNKNOWN"
                 or info.get("attemptStatus") == "SENT_UNKNOWN"):
             if rows[rid].get("paidNs") is not None and rows[rid].get("ticketId") is not None:
@@ -522,10 +584,12 @@ def summarize(result):
     by_measurement = Counter(row["issue"] for row in measurement["issues"])
     by_business = Counter(row["issue"] for row in business["issues"])
     # 这些问题由已存在的账本记录直接证明，独立于发生器迟发或采样缺口。
-    observed_safety = sorted(code for code in by_business if metric["snapshotComplete"] and (
-        code.startswith("duplicate-") or code in (
-            "source-bucket-balance", "session-balance", "channel-charge-mismatch", "unexpected-refund",
-            "capacity-order-wrong-session", "capacity-gate-wrong-session", "mq-wait-store-mismatch",
+    observed_safety = sorted(code for code in by_business if (
+        code == "experiment-b-payment-preparation-connection" or metric["snapshotComplete"] and (
+            code.startswith("duplicate-") or code in (
+                "source-bucket-balance", "session-balance", "channel-charge-mismatch", "unexpected-refund",
+                "capacity-order-wrong-session", "capacity-gate-wrong-session", "mq-wait-store-mismatch",
+            )
         )
     ))
     return dict(

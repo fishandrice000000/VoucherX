@@ -5,7 +5,8 @@ from bisect import bisect_right
 import bt_mock
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
-from bt_plan import (FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY, LEGACY_MATRIX, NORMAL_RUN_KINDS, PAYMENT_TIMEOUT_KEY,
+from bt_plan import (EXPERIMENT_B, EXPERIMENT_B_ADMISSION, FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY,
+                     LEGACY_ADMISSION_DEFAULTS, LEGACY_MATRIX, NORMAL_RUN_KINDS, PAYMENT_TIMEOUT_KEY,
                      accounts, credential_identity, fast_gate_fixtures, http_timeouts, payment_post,
                      rest_after_deploy_seconds)
 from bt_score import MS, NS, body, delta_ms, in_window, distribution
@@ -19,14 +20,15 @@ def expected_settings(trial, requested_app=None, *, order_outcomes=False):
         "spring.datasource.hikari.minimum-idle": 32,
         "bethere.check-in.datasource.hikari.maximum-pool-size": 4,
         "bethere.check-in.datasource.hikari.minimum-idle": 0,
-        "bethere.admission.fixed-rate": requested_app.get("bethere.admission.fixed-rate", 210),
-        "bethere.admission.initial-rate": 200,
+        "bethere.admission.fixed-rate": requested_app.get("bethere.admission.fixed-rate",
+                                                          LEGACY_ADMISSION_DEFAULTS["bethere.admission.fixed-rate"]),
+        "bethere.admission.initial-rate": LEGACY_ADMISSION_DEFAULTS["bethere.admission.initial-rate"],
         "bethere.admission.minimum-rate": 10,
-        "bethere.admission.maximum-rate": 300,
-        "bethere.admission.increase-step": 20,
-        "bethere.admission.decrease-factor": 0.7,
+        "bethere.admission.maximum-rate": LEGACY_ADMISSION_DEFAULTS["bethere.admission.maximum-rate"],
+        "bethere.admission.increase-step": LEGACY_ADMISSION_DEFAULTS["bethere.admission.increase-step"],
+        "bethere.admission.decrease-factor": LEGACY_ADMISSION_DEFAULTS["bethere.admission.decrease-factor"],
         "bethere.admission.resume-rate": 50,
-        "bethere.admission.warning-limit": 90,
+        "bethere.admission.warning-limit": LEGACY_ADMISSION_DEFAULTS["bethere.admission.warning-limit"],
         "bethere.admission.resume-limit": 60,
         "bethere.admission.sample-delay": "PT0.5S",
         "bethere.admission.sample-validity": "PT5S",
@@ -115,6 +117,8 @@ def expected_settings(trial, requested_app=None, *, order_outcomes=False):
         expected.update({k: v for k, v in requested_app.items() if k.startswith("bethere.purchase.registration.")})
         if "bethere.purchase.handoff" in requested_app:
             expected["bethere.purchase.handoff"] = requested_app["bethere.purchase.handoff"]
+    if trial.get("capacity", {}).get("stage") == EXPERIMENT_B:
+        expected.update(EXPERIMENT_B_ADMISSION)
     expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
     return expected
 

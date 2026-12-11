@@ -27,13 +27,14 @@ from bt_archive import (RECEIPT, FileHashes, measure, persist_transfer_metrics, 
                         transfer_files, transfer_manifest, verify_transfer)
 from bt_capacity_artifacts import prepare, require_source_lock
 from bt_capacity_review import payment_overload
-from bt_capacity_sequence import next_trial
+from bt_capacity_sequence import next_experiment_b, next_trial
 import bt_job
-from bt_plan import (CAPACITY_ARCHIVE, CAPACITY_VERSION, FAST_RUN_PROFILE, PAYMENT_TIMEOUT_KEY, arrivals,
-                     validate_capacity_trial)
+from bt_plan import (CAPACITY_ARCHIVE, CAPACITY_VERSION, EXPERIMENT_B, EXPERIMENT_B_ARCHIVE, FAST_RUN_PROFILE,
+                     PAYMENT_TIMEOUT_KEY, arrivals, validate_capacity_trial)
 
 ROUND = "round"
 RAW = ROOT / "eval" / CAPACITY_ARCHIVE / "raw"
+EXPERIMENT_B_RAW = ROOT / "eval" / EXPERIMENT_B_ARCHIVE / "raw"
 ORIGIN = "capacity-origin.json"
 PLATFORM = bt_job.JAR.name
 MOCK = bt_job.MOCK.name
@@ -120,6 +121,11 @@ def identity(descriptor):
         raise ValueError("直接摸底的冻结输入与起点或付款预算不符")
     replay = descriptor.get("reviewedReplay")
     review = descriptor.get("reviewedReference", replay)
+    experiment_b = descriptor["trial"]["capacity"]["stage"] == EXPERIMENT_B
+    if experiment_b and (review is not None or "startCoarse" in descriptor
+                         or descriptor.get("mysqlRedoCapacityBytes") != bt_job.DEFAULT_REDO_CAPACITY_BYTES
+                         or not re.fullmatch(r"[a-f0-9]{64}", descriptor.get("arrivalFingerprint", ""))):
+        raise ValueError("健康实验 B 需要独立制品、输入摘要和 256 MiB redo 容量")
     if "mysqlRedoCapacityBytes" in descriptor and (
         replay is not None or not valid_redo_capacity(descriptor["mysqlRedoCapacityBytes"])
     ):
@@ -145,12 +151,16 @@ def identity(descriptor):
                        for key in ("arrivalFingerprint", "sourceReceiptSha256", "sourceReportSha256", "scoreInputHash"))):
             raise ValueError("复测的归档编号、冻结输入或 MySQL redo 容量无效")
         return f"btc-replay-{record:04}-{digest}"
+    if experiment_b:
+        return f"btb-{number:04}-{digest}"
     return f"btc-{series}-{number:04}-{digest}"
 
 
 def archive_for(descriptor):
     replay = descriptor.get("reviewedReplay")
     number = descriptor["trial"]["capacity"]["number"] if replay is None else replay["archiveNumber"]
+    if descriptor["trial"]["capacity"]["stage"] == EXPERIMENT_B:
+        return EXPERIMENT_B_RAW / f"bt-002-{number}"
     return RAW / f"bt-000-{number:03}"
 
 
@@ -207,6 +217,10 @@ def worker(operation, descriptor, wait_seconds=None):
     if replay is not None:
         private = RUNNER / "state" / (CAPACITY_ARCHIVE + "-replay")
         job_scope = f"btc-replay-{replay['archiveNumber']:04}"
+    experiment_b = descriptor["trial"]["capacity"]["stage"] == EXPERIMENT_B
+    if experiment_b:
+        private = RUNNER / "state" / (EXPERIMENT_B_ARCHIVE + "-experiment-b")
+        job_scope = f"btb-{descriptor['trial']['capacity']['number']:04}"
     os.umask(0o077)
 
     def existing():
@@ -248,6 +262,11 @@ def worker(operation, descriptor, wait_seconds=None):
                 raise ValueError("当前 WSL 生成的原号、账号或到达偏移与来源场不符，尚未部署")
             write(out / "replay-input.json", dict(arrivalFingerprint=fingerprint,
                                                   sourceNumber=replay["number"], archiveNumber=replay["archiveNumber"]))
+        if experiment_b:
+            fingerprint = arrival_fingerprint(arrivals(descriptor["trial"]))
+            if fingerprint != descriptor["arrivalFingerprint"]:
+                raise ValueError("健康实验 B 在 WSL 展开的输入与配对原号、账号或时刻不符，尚未部署")
+            write(out / "pair-input.json", dict(arrivalFingerprint=fingerprint))
         with ExitStack() as cleanup:
             review = descriptor.get("reviewedReference", replay)
             phases = {"buildStart": time.time_ns()}
@@ -296,6 +315,7 @@ def worker(operation, descriptor, wait_seconds=None):
                 lock_resources=(32, 32), platform_jar=jar, platform_mysql_max=312, mock_pay_delay=(100, 120),
                 redo_capacity_bytes=descriptor.get("mysqlRedoCapacityBytes"),
                 **({"replay": replay} if replay is not None else {}),
+                **({"pair_environment": series / "pair-environment.json"} if experiment_b else {}),
                 **prepared,
             )
         write(out / "failures.json", [] if error is None else [error])
@@ -518,6 +538,15 @@ def dependencies_match(folder, descriptor, receipt):
                                                 replay["environment"]["images"]["mysql"], runtime.get("project", ""),
                                                 replay["redoCapacityBytes"])):
             problems.append("reviewed-replay-environment-mismatch")
+    if descriptor["trial"]["capacity"]["stage"] == EXPERIMENT_B:
+        fingerprint = descriptor["arrivalFingerprint"]
+        if (available(folder, "pair-input.json", {}).get("arrivalFingerprint") != fingerprint
+                or not (raw / "client/plan.jsonl").is_file()
+                or archived_arrival_fingerprint(raw) != fingerprint):
+            problems.append("experiment-b-input-mismatch")
+        environment = available(raw, "pair-environment.json", None)
+        if not environment or environment != bt_job.experiment_b_environment(runtime):
+            problems.append("experiment-b-environment-mismatch")
     if "mysqlRedoCapacityBytes" in descriptor:
         capacity = descriptor["mysqlRedoCapacityBytes"]
         mysql = runtime.get("containers", {}).get("mysql", {})
@@ -611,7 +640,11 @@ def score_archive(folder, output, receipt, descriptor, hashes):
     if descriptor["trial"].get("runProfile") == FAST_RUN_PROFILE:
         build = folder / "build.json"
         result["preparedArtifacts"] = read(build).get("preparedArtifacts") if build.is_file() else None
-    if ((descriptor.get("reviewedReference") or descriptor.get("startCoarse"))
+    experiment_b = descriptor["trial"]["capacity"]["stage"] == EXPERIMENT_B
+    if experiment_b:
+        # 驱动先写 run.json，再向任一 worker 发布发流起点。无退出码时仍需人工复核。
+        result["released"] = (raw / "client/run.json").is_file() if receipt["exit"] is not None else None
+    if ((descriptor.get("reviewedReference") or descriptor.get("startCoarse") or experiment_b)
             and result["verdict"] == "safety-fail" and not issues
             and summary["measurement"] is True and not summary["provenSafetyIssues"]):
         proof = payment_overload(raw, descriptor["trial"])
@@ -694,6 +727,8 @@ def freeze_replay(folder, number, redo_mib):
 
 
 def index_result(folder, decision):
+    if decision["trial"]["capacity"]["stage"] == EXPERIMENT_B:
+        return  # 配对完成后连同当场结论一次登记。
     path = folder.parent.parent / "README.md"
     txt = path.read_text(encoding="utf-8")
     label = f"[{folder.name}](raw/{folder.name}/{RECEIPT})"
@@ -762,6 +797,12 @@ def local(args):
             info = dict(version=CAPACITY_VERSION, revision=revision(clean=True), series=secrets.token_hex(6),
                         firstNumber=args.first_number, history=[], pending=None, artifacts=None,
                         mysqlRedoCapacityBytes=bt_job.DEFAULT_REDO_CAPACITY_BYTES, runProfile=FAST_RUN_PROFILE)
+            if getattr(args, "experiment_b", False):
+                reserved = range(args.first_number, args.first_number + 2)
+                if (args.state.resolve() == STATE.resolve() or not 37 <= args.first_number <= 9998
+                        or any((EXPERIMENT_B_RAW / f"bt-002-{n}").exists() for n in reserved)):
+                    raise ValueError("健康实验 B 需要独立 --state 目录及两个可用的连续归档号")
+                info["experimentB"] = True
             if args.start_coarse:
                 if args.state.resolve() == STATE.resolve() or (RAW / f"bt-000-{args.first_number:03}").exists():
                     raise ValueError("直接摸底必须指定独立 --state 目录及未占用的首号")
@@ -788,7 +829,14 @@ def local(args):
         options = dict(reviewed_reference=bool(review), start_coarse=start_coarse,
                        async_confirmation=prior is None or PAYMENT_TIMEOUT_KEY in prior["trial"]["load"],
                        run_profile=info.get("runProfile"))
-        proposed = next_trial(info["history"], info["firstNumber"], **options)
+        experiment_b = info.get("experimentB", False)
+
+        def select():
+            if experiment_b:
+                return next_experiment_b(info["history"], info["firstNumber"])
+            return next_trial(info["history"], info["firstNumber"], **options)
+
+        proposed = select()
         if args.command == "next":
             result = dict(proposed, pending=pending, revision=info["revision"], artifacts=info["artifacts"], **redo)
             if review:
@@ -813,6 +861,11 @@ def local(args):
                     pending["reviewedReference"] = review
                 if start_coarse:
                     pending["startCoarse"] = True
+                if experiment_b:
+                    fingerprint = arrival_fingerprint(arrivals(t))
+                    if info.get("arrivalFingerprint", fingerprint) != fingerprint:
+                        raise ValueError("健康实验 B 的配对输入不一致")
+                    info["arrivalFingerprint"] = pending["arrivalFingerprint"] = fingerprint
                 if archive_for(pending).exists():
                     raise ValueError("子批次编号已归档，先核对基线检查点")
                 write(args.state / (identity(pending) + ".json"), pending)
@@ -852,17 +905,26 @@ def local(args):
                     info["artifacts"] = decision["artifacts"]
                 if decision.get("preparedArtifacts"):
                     info["preparedArtifacts"] = decision["preparedArtifacts"]
+            if experiment_b and not decision["evidenceIssues"]:
+                environment = read(folder / ROUND / "pair-environment.json")
+                if info.get("pairEnvironment", environment) != environment:
+                    decision["evidenceIssues"].append("experiment-b-cross-round-environment-mismatch")
+                    decision["verdict"] = verdict(decision["summary"], decision["evidenceIssues"])
+                    write(stage / "decision.json", decision)
+                else:
+                    info["pairEnvironment"] = environment
             write(stage / "collection-metrics.json", metrics)
             if not dest.exists():
                 stage.rename(dest)
             elif read(dest / "decision.json") != decision:
                 raise ValueError("此前回收的判定与本次复算不符")
         index_result(folder, decision)
-        info["history"].append({k: decision[k] for k in ("trial", "source", "job", "exit", "verdict")})
+        fields = ("trial", "source", "job", "exit", "verdict") + (("released",) if experiment_b else ())
+        info["history"].append({k: decision[k] for k in fields})
         info["pending"] = None
         write(state, info)
         return dict(decision=str(dest / "decision.json"), verdict=decision["verdict"],
-                    next=next_trial(info["history"], info["firstNumber"], **options))
+                    next=select())
 
 
 def main():
@@ -874,6 +936,7 @@ def main():
     origin = init.add_mutually_exclusive_group()
     origin.add_argument("--reviewed-reference", type=Path)
     origin.add_argument("--start-coarse", action="store_true", help="从 150/s 恒定新购票独立启动")
+    origin.add_argument("--experiment-b", action="store_true", help="仅运行一对健康固定与 AIMD 对照")
     review = commands.add_parser("review-reference", help="只读复核已归档的参照失败")
     review.add_argument("directory", type=Path)
     for name in ("next", "freeze", "launch", "status", "stop", "collect", "retry-reference"):

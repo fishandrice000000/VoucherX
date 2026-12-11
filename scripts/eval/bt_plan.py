@@ -69,6 +69,28 @@ FAST_RUN_PROFILE = "fast-v1"
 NORMAL_RUN_KINDS = ("formal", "rerun", "prerun")
 GATE_FIXTURE_QUANTITY = 10_000
 CAPACITY_STAGES = ("reference", "calibration", "coarse", "fine", "boundary", "stable", "normal", "overload")
+EXPERIMENT_B = "experiment-b"
+EXPERIMENT_B_ARCHIVE = "bt-002-admission-rate"
+EXPERIMENT_B_SEGMENTS = (
+    (-90, 45, 90, 1, "warmup"), (-45, 45, 135, 1, "warmup"),
+    (0, 30, 130, 1, "formal"), (30, 90, 250, 1, "formal"), (120, 60, 220, 1, "formal"),
+    (180, 60, 70, 1, "valley"),
+)
+LEGACY_ADMISSION_DEFAULTS = {
+    "bethere.admission.initial-rate": 200, "bethere.admission.fixed-rate": 210,
+    "bethere.admission.maximum-rate": 300, "bethere.admission.warning-limit": 90,
+    "bethere.admission.increase-step": 20, "bethere.admission.decrease-factor": 0.7,
+}
+EXPERIMENT_B_ADMISSION = {
+    "bethere.admission.initial-rate": 180, "bethere.admission.fixed-rate": 180,
+    "bethere.admission.minimum-rate": 10, "bethere.admission.maximum-rate": 200,
+    "bethere.admission.warning-limit": 150, "bethere.admission.resume-limit": 60,
+    "bethere.admission.protection-limit": 500, "bethere.admission.resume-rate": 50,
+    "bethere.admission.increase-step": 10, "bethere.admission.decrease-factor": 0.75,
+    "bethere.admission.token-capacity": 100, "bethere.admission.resume-samples": 2,
+    "bethere.admission.growth-samples": 2, "bethere.admission.sample-delay": "PT0.5S",
+    "bethere.admission.sample-validity": "PT5S",
+}
 
 
 @functools.lru_cache(maxsize=4)
@@ -319,13 +341,29 @@ def capacity_trial(stage, rate, number, candidate=None, *, async_confirmation=Tr
     return t
 
 
+def experiment_b_trial(arm, number):
+    """冻结健康 B 的独立试次，策略与归档编号不参与输入身份。"""
+    if arm not in ("fixed", "aimd") or type(number) is not int or not 37 <= number <= 9999:
+        raise ValueError("健康实验 B 的策略或归档编号无效")
+    t = capacity_trial("coarse", 180, number, run_profile=FAST_RUN_PROFILE)
+    t.update(trial=number, arm=arm, fault=dict(kind="none", start=0, duration=0))
+    t["app"] = {"bethere.eval.probes": "true", "bethere.eval.lock-pacing": "false", "bethere.admission.mode": arm}
+    t["capacity"].update(stage=EXPERIMENT_B, rate=220, limit=180 if arm == "fixed" else 200,
+                         purchaseSegments=[list(segment) for segment in EXPERIMENT_B_SEGMENTS])
+    t["load"]["purchasePerSecond"] = 220  # 正式窗的平均需求，逐窗输入见 purchaseSegments。
+    return t
+
+
 def validate_capacity_trial(t):
     """验证现行或历史冻结配置，禁止以新的预算改写旧试次。"""
     try:
         params = t["capacity"]
-        expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"],
-                                  async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"],
-                                  run_profile=active_run_profile(t))
+        if params["stage"] == EXPERIMENT_B:
+            expected = experiment_b_trial(t["arm"], params["number"])
+        else:
+            expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"],
+                                      async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"],
+                                      run_profile=active_run_profile(t))
     except (KeyError, TypeError) as exc:
         raise ValueError("缺少基线冻结参数") from exc
     if json.dumps(t, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
@@ -334,6 +372,8 @@ def validate_capacity_trial(t):
 
 def capacity_account_offset(t):
     c = t["capacity"]
+    if c["stage"] == EXPERIMENT_B:
+        return 37_000_000
     return 0 if c["stage"] == "reference" else c["number"] * 1_000_000
 
 
@@ -371,6 +411,8 @@ def regular(seconds, rate, start=0):
 
 
 def capacity_segments(t):
+    if t["capacity"]["stage"] == EXPERIMENT_B:
+        return t["capacity"]["purchaseSegments"]
     load = t["load"]
     warm, formal, valley, rate = (load[k] for k in ("warmupSeconds", "formalSeconds", "valleySeconds",
                                                     "purchasePerSecond"))

@@ -69,7 +69,7 @@ def config(group, seed, arm, sample=False, calibration=False):
     t["fixtures"].update(quantity=100000, buckets=1 if group == 4 and arm == "A" else 128,
                          omitBuckets=group == 4 and arm == "B")
     if group == 4:
-        t["final"]["socketMode"] = "defer-port"
+        t["final"]["socketMode"] = "kernel-source"
     if group == 5:
         t["app"]["bethere.eval.front-reads"] = arm == "A"
         t["app"]["bethere.eval.mysql-entry-tag"] = True

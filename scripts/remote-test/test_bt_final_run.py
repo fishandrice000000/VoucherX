@@ -95,33 +95,27 @@ class FinalRetryTest(unittest.TestCase):
                 self.assertEqual(runtime["requestedApp"], {key: arm == "B"})
                 self.assertTrue((folder / "pair-environment.json").exists())
 
-    def test_bound_stock_socket_gets_its_port_on_connect(self):
+    def test_kernel_stock_transport_records_the_wire_timestamp(self):
         import asyncio
         from bt_drive_http import Http
 
         async def check():
-            peer = asyncio.Event()
-
-            async def received(reader, writer):
-                peer.set()
+            async def reply(reader, writer):
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                await writer.drain()
                 writer.close()
                 await writer.wait_closed()
 
-            server = await asyncio.start_server(received, "127.0.0.1", 0)
-            client = Http(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}",
-                          source_ip="127.0.0.2", defer_port=True)
+            server = await asyncio.start_server(reply, "127.0.0.1", 0)
+            client = Http(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", kernel_source=True)
             try:
-                await client.prepare_source_sockets(1)
-                prepared, _ = client.sources.prepared[0].result()
-                self.assertEqual(prepared.getsockname(), ("127.0.0.2", 0))
-                _, writer = await client.connect_source_socket()
-                await asyncio.wait_for(peer.wait(), timeout=2)
-                self.assertEqual(writer.get_extra_info("sockname")[0], "127.0.0.2")
-                self.assertGreater(writer.get_extra_info("sockname")[1], 0)
-                writer.close()
-                await writer.wait_closed()
+                stamps = {}
+                status, _, _ = await client.request("GET", "/", {}, None, stamps, None)
+                self.assertEqual(status, 200)
+                self.assertLessEqual(stamps["socketReadyNs"], stamps["sentNs"])
+                self.assertIsNone(client.sources)
             finally:
-                client.sources.close()
                 server.close()
                 await server.wait_closed()
 

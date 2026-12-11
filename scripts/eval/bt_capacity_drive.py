@@ -154,17 +154,18 @@ def run_worker(pipe, cpu, source, url, out, t, rows, session, warm_session, vers
         raise ValueError(f"每个回环源地址的容量连接预算不足 {slots}，临时端口范围 {port_range}")
     nofile = limit_files(reserve + 256)
     evidence = Evidence(out)
-    defer_port = t.get("final", {}).get("socketMode") == "defer-port"
-    client = Client(url, out, capacity_slots=slots, source_ip=source, evidence=evidence,
-                    timeouts=http_timeouts(t), defer_port=defer_port)
+    kernel_source = t.get("final", {}).get("socketMode") == "kernel-source"
+    client = Client(url, out, capacity_slots=slots, source_ip=None if kernel_source else source, evidence=evidence,
+                    timeouts=http_timeouts(t), kernel_source=kernel_source)
     exp = None if deferred else Experiment(
         client, None, t, session, version, out, warm_session=warm_session, evidence=evidence
     )
     info = dict(cpu=cpu, cpus=sorted(os.sched_getaffinity(0)), pid=os.getpid(),
-                sourceAddress=source, openFiles=nofile, ephemeralPortRange=list(port_range), slotLimits=slots,
+                sourceAddress="kernel loopback" if kernel_source else source, openFiles=nofile,
+                ephemeralPortRange=list(port_range), slotLimits=slots,
                 sourceSocketReserve=reserve, httpTimeoutsMs=client.timeouts)
-    if defer_port:
-        info["sourceSocketMode"] = "bind-address-no-port"
+    if kernel_source:
+        info["sourceSocketMode"] = "kernel-connect"
     # 避免单次扫描冻结的主计划以及准备阶段的长期对象。
     gc.collect()
     gc.freeze()
@@ -178,7 +179,8 @@ def run_worker(pipe, cpu, source, url, out, t, rows, session, warm_session, vers
                 mark_readiness(timing, "bindingStarted")
                 pipe.send(("bindingStarted", timing["bindingStarted"]))
             begin = time.monotonic()
-            await client.http.prepare_source_sockets(reserve)
+            if not kernel_source:
+                await client.http.prepare_source_sockets(reserve)
             info["sourceSocketPrepareSeconds"] = time.monotonic() - begin
             if deferred:
                 mark_readiness(timing, "bindingFinished")

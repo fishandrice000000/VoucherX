@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter, defaultdict
+import faulthandler
 import gc
 import json
 import multiprocessing
@@ -11,8 +12,10 @@ import queue
 import resource
 import shutil
 import signal
+import sys
 import threading
 import time
+import traceback
 
 from bt_drive_http import Client, log, until
 from bt_plan import FAST_RUN_PROFILE, arrivals, http_timeouts, issue_observation_seconds, write_json
@@ -128,7 +131,19 @@ async def dispatch(exp, rows, epoch, stop):
         exp.spawn(exp.step(row, when, epoch if row["phase"] == "warmup" else stop))
 
 
-def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version, slots):
+def worker(*args):
+    """保存子进程的回执和真实退出状态，由进程退出统一关闭它独占的 socket。"""
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
+    try:
+        run_worker(*args)
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        os._exit(1)
+    os._exit(0)
+
+
+def run_worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version, slots):
     from bt_drive import Experiment, mark_readiness
 
     deferred = rows is None
@@ -153,42 +168,42 @@ def worker(pipe, cpu, source, url, out, t, rows, session, warm_session, version,
     try:
         async def run():
             nonlocal exp, rows
-            try:
-                # WSL 的源地址绑定可能同步等待。首批预绑只准备本地 socket，不连接平台。
-                timing = {}
-                if deferred:
-                    mark_readiness(timing, "bindingStarted")
-                    pipe.send(("bindingStarted", timing["bindingStarted"]))
-                begin = time.monotonic()
-                await client.http.prepare_source_sockets(reserve)
-                info["sourceSocketPrepareSeconds"] = time.monotonic() - begin
-                if deferred:
-                    mark_readiness(timing, "bindingFinished")
-                    pipe.send(("bindingFinished", timing["bindingFinished"]))
-                    plan, bound_session, bound_warm_session, bound_version = pipe.recv()
-                    index = WORKER_CPUS.index(cpu)
-                    with plan.open() as stream:
-                        parts = partition_rows((json.loads(line) for line in stream), len(WORKER_CPUS))
-                        rows = [row for assigned, row in parts if assigned == index]
-                    exp = Experiment(client, None, t, bound_session, bound_version, out,
-                                     warm_session=bound_warm_session, evidence=evidence)
-                    gc.collect()
-                    gc.freeze()
-                    mark_readiness(timing, "ready")
-                    info["readiness"] = timing
-                pipe.send(("ready", info))
-                epoch, stop = pipe.recv()
-                pipe.close()
-                exp.deadline = stop + 30 * NS
-                await dispatch(exp, rows, epoch, stop)
-                await exp.close_tasks()
-            finally:
-                client.close()
+            # WSL 的源地址绑定可能同步等待。首批预绑只准备本地 socket，不连接平台。
+            timing = {}
+            if deferred:
+                mark_readiness(timing, "bindingStarted")
+                pipe.send(("bindingStarted", timing["bindingStarted"]))
+            begin = time.monotonic()
+            await client.http.prepare_source_sockets(reserve)
+            info["sourceSocketPrepareSeconds"] = time.monotonic() - begin
+            if deferred:
+                mark_readiness(timing, "bindingFinished")
+                pipe.send(("bindingFinished", timing["bindingFinished"]))
+                plan, bound_session, bound_warm_session, bound_version = pipe.recv()
+                index = WORKER_CPUS.index(cpu)
+                with plan.open() as stream:
+                    parts = partition_rows((json.loads(line) for line in stream), len(WORKER_CPUS))
+                    rows = [row for assigned, row in parts if assigned == index]
+                exp = Experiment(client, None, t, bound_session, bound_version, out,
+                                 warm_session=bound_warm_session, evidence=evidence)
+                gc.collect()
+                gc.freeze()
+                mark_readiness(timing, "ready")
+                info["readiness"] = timing
+            pipe.send(("ready", info))
+            epoch, stop = pipe.recv()
+            pipe.close()
+            exp.deadline = stop + 30 * NS
+            await dispatch(exp, rows, epoch, stop)
+            await exp.close_tasks()
+            info["httpFinishedNs"] = time.time_ns()
 
         asyncio.run(run())
     finally:
         pipe.close()
+        # 先等待专用写线程刷新全部原件，再公布进程回执。最后一批空闲及预绑 socket 由内核回收。
         evidence.close()
+        info["evidenceFlushedNs"] = time.time_ns()
         stats = {
             lane: dict(limits=limit, peakInflight=client.peaks[lane], **evidence.counts[lane])
             for lane, limit in slots.items()
@@ -326,6 +341,14 @@ async def workers(out, t, rows, url, session, warm_session, version, slots, star
         deadline = time.monotonic() + warm + formal + valley + 50
         while any(process.exitcode is None for _, _, _, process in running):
             if time.monotonic() > deadline:
+                for cpu, _, _, process in running:
+                    if process.exitcode is None:
+                        print(f"CPU {cpu} 驱动等待退出超时，PID {process.pid}", file=sys.stderr, flush=True)
+                        try:
+                            os.kill(process.pid, signal.SIGUSR1)
+                        except ProcessLookupError:
+                            pass
+                await asyncio.sleep(0.1)
                 raise TimeoutError("容量发压进程未在截止后完成排空")
             await asyncio.sleep(0.10)
         if timing is not None:

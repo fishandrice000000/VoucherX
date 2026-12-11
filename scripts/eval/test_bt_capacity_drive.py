@@ -5,6 +5,8 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -254,6 +256,45 @@ class CapacityDispatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CapacityReadinessTests(unittest.IsolatedAsyncioTestCase):
+    def test_worker_flushes_raw_files_before_exiting_without_joining_socket_threads(self):
+        program = """
+import asyncio, collections, sys, threading, time
+from pathlib import Path
+from unittest.mock import Mock
+import bt_capacity_drive as drive
+from bt_plan import capacity_trial
+
+def client(*args, evidence, timeouts, **kwargs):
+    async def prepare(reserve):
+        threading.Thread(target=threading.Event().wait).start()
+        evidence.write("actions", {"prepared": reserve})
+        if sys.argv[2] == "error":
+            raise ValueError("socket preparation failed")
+
+    return Mock(http=Mock(prepare_source_sockets=prepare, sources=None), timeouts=timeouts,
+                peaks=collections.Counter(), close=threading.Event().wait)
+
+drive.Client = client
+now = time.time_ns()
+pipe = Mock()
+pipe.recv.return_value = (now, now)
+cpu = min(drive.os.sched_getaffinity(0))
+drive.worker(pipe, cpu, "127.0.0.2", "http://127.0.0.1", Path(sys.argv[1]),
+             capacity_trial("coarse", 150, 1), [], 1, 2, 1, {"purchase": 2})
+"""
+        for mode, code in (("ok", 0), ("error", 1)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                run = subprocess.run([sys.executable, "-B", "-c", program, tmp, mode],
+                                     cwd=Path(__file__).parent, capture_output=True, timeout=8, text=True)
+                self.assertEqual(code, run.returncode, run.stderr)
+                result = json.loads((Path(tmp) / "result.json").read_text())
+                self.assertEqual({"prepared": 2}, json.loads((Path(tmp) / "actions.jsonl").read_text()))
+                if code == 0:
+                    self.assertLessEqual(result["httpFinishedNs"], result["evidenceFlushedNs"])
+                else:
+                    self.assertIn("socket preparation failed", run.stderr)
+                    self.assertNotIn("httpFinishedNs", result)
+
     def fake_processes(self, out):
         processes = {}
         pending = deque()

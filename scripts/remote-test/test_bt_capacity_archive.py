@@ -1,4 +1,5 @@
 from argparse import Namespace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,11 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from bt_archive import FileHashes, transfer_files, verify_transfer
 from bt_capacity import (EVAL, MOCK, ORIGIN, PLATFORM, RECEIPT, ROUND, archive_for, arrival_fingerprint,
-                         check_receipt, dependencies_match, identity, local, orphan_manifest, read, recount,
-                         verdict, write, worker)
+                         check_receipt, collect_files, dependencies_match, identity, local, orphan_manifest, read,
+                         recount, verdict, wait_for_exit, write, worker)
 from bt_job import digest, mysql_redo_matches
-from bt_plan import arrivals, capacity_trial
+from bt_plan import FAST_RUN_PROFILE, arrivals, capacity_trial
 
 
 def descriptor(stage="coarse", rate=150):
@@ -87,8 +89,9 @@ class CapacityArchiveTest(unittest.TestCase):
                 self.assertEqual((True, [], None, None),
                                  tuple(info[key] for key in ("startCoarse", "history", "pending", "artifacts")))
                 self.assertEqual(268435456, info["mysqlRedoCapacityBytes"])
+                self.assertEqual(FAST_RUN_PROFILE, info["runProfile"])
                 plan = local(Namespace(state=state, command="freeze"))
-                self.assertEqual(capacity_trial("coarse", 150, 13), plan["trial"])
+                self.assertEqual(capacity_trial("coarse", 150, 13, run_profile=FAST_RUN_PROFILE), plan["trial"])
                 self.assertEqual(268435456, plan["mysqlRedoCapacityBytes"])
                 self.assertEqual(plan, read(state / (identity(plan) + ".json")))
                 self.assertEqual(plan, local(Namespace(state=state, command="freeze")))
@@ -111,6 +114,7 @@ class CapacityArchiveTest(unittest.TestCase):
             write(state / "series.json", info)
             next_plan = local(Namespace(state=state, command="next"))
             self.assertEqual(capacity_trial("calibration", 300, 2, async_confirmation=False), next_plan["trial"])
+            self.assertNotIn("runProfile", next_plan["trial"])
             with patch("bt_capacity.RAW", state / "raw"):
                 self.assertNotIn("mysqlRedoCapacityBytes", local(Namespace(state=state, command="freeze")))
 
@@ -141,7 +145,7 @@ class CapacityArchiveTest(unittest.TestCase):
     def test_direct_recount_only_reclassifies_valid_business_failure_with_payment_proof(self):
         plan = dict(descriptor(), startCoarse=True)
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
+            folder = Path(tmp) / "original"
             client = folder / ROUND / "client"
             client.mkdir(parents=True)
             for file in (client / "run.json", client.parent / "trial.json", folder / RECEIPT):
@@ -167,7 +171,7 @@ class CapacityArchiveTest(unittest.TestCase):
                       patch("bt_capacity.subprocess.run", side_effect=score),
                       patch("bt_capacity.payment_overload", return_value=result) as review):
                     write(folder / RECEIPT, {"job": "offline", "exit": 0})
-                    outcome = recount(folder, folder / f"case-{i}")
+                    outcome = recount(folder, folder.parent / f"case-{i}")
                     self.assertEqual(expected, outcome["verdict"])
                     self.assertEqual(not issues and not summary["provenSafetyIssues"], review.called)
                     self.assertEqual(result if expected == "payment-overload" else None, outcome.get("paymentOverload"))
@@ -287,6 +291,170 @@ class CapacityArchiveTest(unittest.TestCase):
             self.assertEqual(proof["buildTimestamp"], build.call_args.kwargs["build_timestamp"])
             self.assertEqual(proof["revision"], json.loads((work / "build.json").read_text())["artifactSourceRevision"])
             deploy.assert_not_called()
+
+    def test_verified_collection_reuses_stable_hashes_until_a_file_changes(self):
+        plan = descriptor()
+        token = identity(plan)
+        job = token + "-20261211T000000Z-AbCdEf"
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            files = {
+                ORIGIN: json.dumps(dict(job=job, token=token, descriptor=plan)).encode(),
+                "exit.status": b"75\n",
+                "task.log": b"source lock held\n",
+                ROUND + "/sample.json": b"{\"sample\":1}\n",
+            }
+            evidence = ROUND + "/sample.json"
+            files[ROUND + "/sha256.json"] = json.dumps(
+                {"sample.json": hashlib.sha256(files[evidence]).hexdigest()}
+            ).encode()
+            manifest = {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
+
+            def transfer(transferred_job, stage, transfer_metrics):
+                self.assertEqual(job, transferred_job)
+                (stage / ROUND).mkdir(parents=True)
+                for name, content in files.items():
+                    (stage / name).write_bytes(content)
+                transfer_metrics["transfer"] = {"receivedBytes": 320}
+
+            metrics, hashes = {}, FileHashes()
+            with (patch("bt_capacity.RAW", parent / "raw"),
+                  patch("bt_capacity.rpc", return_value={"job": job, "status": "ended", "exit": 75}),
+                  patch("bt_capacity.transfer_manifest", return_value=manifest),
+                  patch("bt_capacity.transfer_files", side_effect=transfer),
+                  patch("bt_archive.hashlib.file_digest", wraps=hashlib.file_digest) as file_digest):
+                archive = collect_files(plan, hashes=hashes, metrics=metrics)
+                self.assertEqual(len(files), file_digest.call_count)
+                decision = recount(archive, parent / "recount", hashes=hashes, metrics=metrics)
+                self.assertEqual(len(files), file_digest.call_count)
+                self.assertEqual("invalid", decision["verdict"])
+                self.assertEqual(75, decision["exit"])
+                self.assertIn("verifyArchive", metrics)
+                self.assertIn("recount", metrics)
+                timing_file = archive.parent / ".collection-metrics" / (archive.name + ".json")
+                self.assertEqual(320, read(timing_file)["transfer"]["receivedBytes"])
+                actual = (archive / evidence).stat()
+                (archive / evidence).write_bytes(b"{\"sample\":2}\n")
+                os.utime(archive / evidence, ns=(actual.st_atime_ns, actual.st_mtime_ns))
+                with self.assertRaisesRegex(ValueError, "sample.json"):
+                    recount(archive, parent / "changed", hashes=hashes)
+                with self.assertRaisesRegex(ValueError, "sample.json"):
+                    recount(archive, parent / "offline")
+                self.assertEqual(manifest, read(archive / RECEIPT)["sha256"])
+                self.assertFalse((archive / "collection-metrics.json").exists())
+
+    def test_round_manifest_conflict_links_and_path_escape_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            job = parent / "job"
+            raw = job / ROUND
+            raw.mkdir(parents=True)
+            expected = "a" * 64
+            (job / "exit.status").write_text("0\n")
+            (job / "task.log").write_text("complete\n")
+            (raw / "data").write_text("valid")
+            write(raw / "sha256.json", {"data": expected})
+            def manifest():
+                return {p.relative_to(job).as_posix(): digest(p) for p in job.rglob("*") if p.is_file()}
+
+            with self.assertRaisesRegex(ValueError, "data"):
+                verify_transfer(job, manifest(), "test-job")
+            write(raw / "sha256.json", {"../task.log": digest(job / "task.log")})
+            with self.assertRaisesRegex(ValueError, "../task.log"):
+                verify_transfer(job, manifest(), "test-job")
+            write(raw / "sha256.json", {"data": digest(raw / "data")})
+            sealed = manifest()
+            (raw / "inside").symlink_to(raw, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "链接"):
+                verify_transfer(job, sealed, "test-job")
+            (raw / "inside").unlink()
+            os.link(raw / "data", parent / "alias")
+            with self.assertRaisesRegex(ValueError, "链接"):
+                verify_transfer(job, sealed, "test-job")
+
+    def test_transfer_negotiates_lossless_compression_and_records_wire_stats(self):
+        stats = ("Client compress: zstd (level 3)\nTotal file size: 12,000 bytes\n"
+                 "Total transferred file size: 12,000 bytes\nTotal bytes sent: 41\nTotal bytes received: 1,703\n")
+        metrics = {}
+        with patch("bt_archive.subprocess.run", return_value=Namespace(stdout=stats)) as run:
+            transfer_files("test-job", Path("/tmp/stage"), metrics)
+        self.assertIn("-az", run.call_args.args[0])
+        self.assertIn("--safe-links", run.call_args.args[0])
+        self.assertEqual("zstd", run.call_args.kwargs["env"]["RSYNC_COMPRESS_LIST"].split()[0])
+        self.assertEqual("zstd (level 3)", metrics["transfer"]["compression"])
+        self.assertEqual(1703, metrics["transfer"]["receivedBytes"])
+        self.assertEqual(12000, metrics["transfer"]["payloadBytes"])
+        self.assertLessEqual(metrics["transfer"]["startedAtNs"], metrics["transfer"]["endedAtNs"])
+
+    def test_fast_worker_uses_the_prepared_series_artifacts_and_hold_checks(self):
+        plan = descriptor()
+        plan["trial"] = capacity_trial("coarse", 150, 1, run_profile=FAST_RUN_PROFILE)
+        token = identity(plan)
+        job = token + "-20261211T000000Z-AbCdEf"
+        with tempfile.TemporaryDirectory() as temp:
+            runner = Path(temp)
+            src = runner / "src"
+            src.mkdir()
+            (runner / ".source-replica").touch()
+            result = runner / "results" / job
+            result.mkdir(parents=True)
+            artifacts = {PLATFORM: "c" * 64, MOCK: "d" * 64}
+            proof = dict(key=dict(buildTimestamp=1796938714, artifactSourceRevision=plan["revision"]),
+                         artifacts=artifacts, mockImage=dict(tag="frozen", id="sha256:" + "e" * 64))
+            platform, mock, classes = runner / PLATFORM, runner / MOCK, runner / "classes"
+            with (patch("bt_capacity.ROOT", src), patch("bt_capacity.RUNNER", runner),
+                  patch("bt_capacity.revision", return_value=plan["revision"]),
+                  patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(result)),
+                  patch("bt_capacity.require_source_lock") as source_lock,
+                  patch("bt_capacity.prepare", return_value=(platform, mock, classes, proof, "reused")) as prepare,
+                  patch("bt_capacity.bt_job.record_round", return_value=None) as deploy):
+                self.assertEqual(0, worker("execute", plan))
+            source_lock.assert_called_once_with(runner / ".source.lock")
+            self.assertEqual(plan, prepare.call_args.args[1])
+            self.assertEqual(classes, deploy.call_args.args[4])
+            self.assertEqual(platform, deploy.call_args.kwargs["platform_jar"])
+            self.assertEqual(mock, deploy.call_args.kwargs["mock_jar"])
+            self.assertEqual(proof["mockImage"], deploy.call_args.kwargs["prebuilt_mock"])
+            phases = deploy.call_args.kwargs["build_phases"]
+            self.assertLessEqual(phases["buildStart"], phases["buildEnd"])
+            self.assertEqual("reused", read(result / "build.json")["buildMode"])
+
+    def test_wait_observes_atomic_real_exit_without_starting_a_second_job(self):
+        plan = descriptor()
+        token = identity(plan)
+        job = token + "-20261211T000000Z-rEcPtA"
+        with tempfile.TemporaryDirectory() as temp:
+            runner = Path(temp)
+            src = runner / "src"
+            src.mkdir()
+            (runner / ".source-replica").touch()
+            result = runner / "results" / job
+            result.mkdir(parents=True)
+            write(result / ORIGIN, dict(job=job, token=token, descriptor=plan))
+
+            def finish(_):
+                staged = result / "exit.status.tmp"
+                staged.write_text("73\n")
+                staged.rename(result / "exit.status")
+
+            with (patch("bt_capacity.ROOT", src), patch("bt_capacity.RUNNER", runner),
+                  patch("bt_capacity.tmux_running", return_value=True),
+                  patch("bt_capacity.time.sleep", side_effect=finish),
+                  patch("bt_capacity.subprocess.check_output") as launch):
+                self.assertEqual(dict(job=job, token=token, status="ended", exit=73), worker("wait", plan, 1))
+                launch.assert_not_called()
+
+    def test_wait_reconnects_to_the_same_frozen_identity_after_ssh_disconnect(self):
+        plan = descriptor()
+        token = identity(plan)
+        job = token + "-20261211T000000Z-rEcPtA"
+        reply = dict(job=job, token=token, status="running")
+        with (patch("bt_capacity.rpc", side_effect=[reply, subprocess.CalledProcessError(255, "ssh"),
+                                                   dict(reply, status="ended", exit=73)]) as rpc,
+              patch("bt_capacity.time.sleep")):
+            self.assertEqual(73, wait_for_exit(plan, 10)["exit"])
+        self.assertEqual(3, rpc.call_count)
+        self.assertTrue(all(call.args == ("wait", plan) for call in rpc.call_args_list))
 
 
 if __name__ == "__main__":

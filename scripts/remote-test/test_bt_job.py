@@ -1,5 +1,6 @@
-"""只用管理命令回执重放冷启动 Broker 的暂态错误。"""
+"""离线检查票务作业的选择、部署和回收。"""
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -64,6 +65,25 @@ class ConsumerProfileSelection(unittest.TestCase):
             self.assertEqual(8, trial.call_args.kwargs["platform_cpus"])
             self.assertEqual(150, trial.call_args.kwargs["fixed_admission_rate"])
             self.assertEqual(312, trial.call_args.kwargs["platform_mysql_max"])
+            self.assertEqual(268435456, trial.call_args.kwargs["redo_capacity_bytes"])
+
+    def test_batch_smoke_keeps_the_image_default_redo_capacity(self):
+        import os
+        import sys
+        import bt_job
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            runner = home / "voucherx-runner"
+            out = runner / "results/example"
+            out.mkdir(parents=True)
+            args = ["bt_job", "--batch", "bt-002", "--trial", "1", "--kind", "smoke"]
+            with (patch.object(Path, "home", return_value=home), patch.object(bt_job, "ROOT", runner / "src"),
+                  patch.dict(os.environ, VOUCHERX_RESULT_DIR=str(out)), patch.object(sys, "argv", args),
+                  patch("bt_job.freeze_build"), patch("bt_job.record_round", return_value=None) as round_,
+                  patch("bt_job.os.umask"), patch("bt_job.signal.signal")):
+                self.assertEqual(0, bt_job.main())
+            self.assertIsNone(round_.call_args.kwargs["redo_capacity_bytes"])
 
     def test_credentials_cover_the_actual_three_quarter_plan(self):
         import json
@@ -118,6 +138,61 @@ class ConsumerProfileSelection(unittest.TestCase):
             with self.subTest(argv=argv), patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
                 bt_job.main()
             self.assertEqual(2, exc.exception.code)
+
+
+class MysqlReadiness(unittest.TestCase):
+    def test_wrong_effective_redo_capacity_stops_before_any_workload_process(self):
+        from bt_job import current_trial, trial
+        from bt_plan import trial_config
+
+        default, explicit = 268435456, 104857600
+        image = "mysql-image"
+        plan = current_trial(trial_config("bt-002", 1))
+        plan["otelRatio"] = 0
+
+        def run(*args, env=None, **_):
+            if "credentials" in args:
+                Path(args[-1]).write_text("test-token\tUSER\t902\n")
+
+        for replay, requested, resized in (
+            (None, default, explicit),
+            (dict(redoCapacityBytes=explicit, environment=dict(images=dict(mysql=image))), explicit, default),
+        ):
+            with self.subTest(requested=requested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                raw, state = root / "raw", root / "state"
+                compose_command = ["--max-connections=151", f"--innodb-redo-log-capacity={requested}"]
+
+                def output(*args, **_):
+                    if args[:3] == ("docker", "network", "inspect"):
+                        return "172.17.0.1"
+                    if args[:2] == ("docker", "inspect"):
+                        project = mocked_run.call_args.args[3]
+                        return json.dumps([dict(Image=image, Config=dict(Cmd=compose_command), Mounts=[dict(
+                            Destination="/var/lib/mysql", Type="volume", Name=project + "_platform-data",
+                        )])])
+                    if args[-1] == "--help":
+                        return (f"innodb-redo-log-capacity {explicit}\n"
+                                "innodb-flush-log-at-trx-commit 1\nsync-binlog 1\n")
+                    if args[-3:] == ("ps", "-q", "mysql"):
+                        return "mysql-container"
+                    if "max_connections" in args[-1]:
+                        return "151"
+                    if "Innodb_redo_log_capacity_resized" in args[-1]:
+                        return f"8.0.46\t{requested}\t1\t1\nInnodb_redo_log_capacity_resized\t{resized}"
+                    self.fail(f"不应执行额外命令 {args}")
+
+                with (patch("bt_job.run", side_effect=run) as mocked_run, patch("bt_job.output", side_effect=output),
+                      patch("bt_job.accounts", return_value=[902]), patch("bt_job.digest", return_value="a" * 64),
+                      patch("bt_job.start") as start, self.assertRaisesRegex(RuntimeError, str(requested))):
+                    trial(raw, state, {}, plan, root, "shared18", redo_capacity_bytes=default, replay=replay)
+                start.assert_not_called()
+                self.assertEqual({"services": {"mysql": {"command": compose_command}}},
+                                 json.loads((state / "mysql-redo.yaml").read_text()))
+                self.assertIn(str(state / "mysql-redo.yaml"), mocked_run.call_args_list[1].args)
+                proof = json.loads((raw / "mysql-redo.json").read_text())
+                self.assertEqual(requested, proof["innodb_redo_log_capacity"])
+                self.assertEqual(resized, proof["innodb_redo_log_capacity_resized"])
 
 
 class TopicReadiness(unittest.TestCase):

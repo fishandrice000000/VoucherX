@@ -104,6 +104,7 @@ scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal 
 | app-samples.jsonl、host.jsonl、clock.jsonl、queue-progress.jsonl、bucket-waits.jsonl | 250 ms 应用/时钟，1 s 资源、分组队列和渠道池计量，250 ms 平台 InnoDB 行锁等待（旧原件只含每秒库存桶样本） |
 | broker.tsv、broker.jsonl、broker-queues.json | 逐队列从零读到冻结末位点，保存业务键、标签、首投/补投和 Broker 存入时间 |
 | broker-config.json | 单 Broker 回读的实际刷盘类型 |
+| mysql-redo.json | 新性能试次隔离平台库的镜像默认值、256 MiB 请求后的实际 redo 容量和提交持久性设置 |
 | snapshot/、final-queues.json、payment-drain.json、otel/ | 两个独立库的只读一致性快照（含订单裁决与异常恢复状态）、时钟误差上下界、两端实效预算、队列收尾与诊断采样 |
 | execution-errors.json、driver.exit、exit.status、sha256.json | 设施异常、真实退出状态和回收文件摘要 |
 

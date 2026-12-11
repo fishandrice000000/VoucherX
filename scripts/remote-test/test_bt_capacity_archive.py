@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from bt_capacity import (EVAL, MOCK, ORIGIN, PLATFORM, RECEIPT, ROUND, archive_for, arrival_fingerprint,
-                         check_receipt, identity, local, orphan_manifest, read, recount, verdict, write, worker)
+                         check_receipt, dependencies_match, identity, local, orphan_manifest, read, recount,
+                         verdict, write, worker)
 from bt_job import digest, mysql_redo_matches
 from bt_plan import arrivals, capacity_trial
 
@@ -69,8 +70,11 @@ class CapacityArchiveTest(unittest.TestCase):
         self.assertEqual(identity(plan), identity(dict(reversed(list(plan.items())))))
         self.assertNotEqual(identity(plan), identity(descriptor("coarse", 180)))
         self.assertNotEqual(identity(plan), identity(dict(plan, revision="c" * 40)))
+        self.assertNotEqual(identity(plan), identity(dict(plan, mysqlRedoCapacityBytes=268435456)))
         with self.assertRaises(ValueError):
             identity(dict(plan, series="../bad"))
+        with self.assertRaises(ValueError):
+            identity(dict(plan, mysqlRedoCapacityBytes=0))
 
     def test_direct_start_requires_current_budget_and_freezes_without_reviewed_build(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,8 +86,10 @@ class CapacityArchiveTest(unittest.TestCase):
                                        start_coarse=True, reviewed_reference=None))
                 self.assertEqual((True, [], None, None),
                                  tuple(info[key] for key in ("startCoarse", "history", "pending", "artifacts")))
+                self.assertEqual(268435456, info["mysqlRedoCapacityBytes"])
                 plan = local(Namespace(state=state, command="freeze"))
                 self.assertEqual(capacity_trial("coarse", 150, 13), plan["trial"])
+                self.assertEqual(268435456, plan["mysqlRedoCapacityBytes"])
                 self.assertEqual(plan, read(state / (identity(plan) + ".json")))
                 self.assertEqual(plan, local(Namespace(state=state, command="freeze")))
         self.assertNotIn("reviewedReference", plan)
@@ -105,6 +111,32 @@ class CapacityArchiveTest(unittest.TestCase):
             write(state / "series.json", info)
             next_plan = local(Namespace(state=state, command="next"))
             self.assertEqual(capacity_trial("calibration", 300, 2, async_confirmation=False), next_plan["trial"])
+            with patch("bt_capacity.RAW", state / "raw"):
+                self.assertNotIn("mysqlRedoCapacityBytes", local(Namespace(state=state, command="freeze")))
+
+    def test_only_new_baseline_descriptors_require_redo_capacity_evidence(self):
+        old_plan = descriptor()
+        capacity = 268435456
+        plan = dict(old_plan, mysqlRedoCapacityBytes=capacity)
+        runtime = dict(project="isolated", containers={"mysql": {"image": "image"}}, mysqlRedoCapacityBytes=capacity)
+        proof = dict(image="image", version="8.0.46", volume="isolated_platform-data",
+                     command=[f"--innodb-redo-log-capacity={capacity}"],
+                     imageDefaults=dict(innodb_redo_log_capacity=104857600, innodb_flush_log_at_trx_commit=1,
+                                        sync_binlog=1),
+                     innodb_redo_log_capacity=capacity, innodb_redo_log_capacity_resized=capacity,
+                     innodb_flush_log_at_trx_commit=1, sync_binlog=1)
+        issue = "mysql-redo-capacity-mismatch"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            raw = folder / ROUND
+            raw.mkdir()
+            write(raw / "runtime.json", runtime)
+            self.assertNotIn(issue, dependencies_match(folder, old_plan, {"exit": 0})[0])
+            self.assertIn(issue, dependencies_match(folder, plan, {"exit": 0})[0])
+            write(raw / "mysql-redo.json", proof)
+            self.assertNotIn(issue, dependencies_match(folder, plan, {"exit": 0})[0])
+            write(raw / "mysql-redo.json", dict(proof, innodb_redo_log_capacity_resized=104857600))
+            self.assertIn(issue, dependencies_match(folder, plan, {"exit": 0})[0])
 
     def test_direct_recount_only_reclassifies_valid_business_failure_with_payment_proof(self):
         plan = dict(descriptor(), startCoarse=True)

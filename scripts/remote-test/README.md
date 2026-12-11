@@ -112,6 +112,8 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 
 [启动试次](run-bt-experiment.sh)在已有 tmux 源码锁下使用[独立 Compose 部署](bt-compose.yaml)。[状态、回收与复算](bt_archive.py)支持单场和整批，冒烟回收至本地 tmp。[十批复测操作手册](../eval/bethere-experiments.md)列出从干净检出展开计划、预跑、正式场、定向场和补跑的命令。
 
+新基线系列和 BeThere 批次的预跑、正式、定向与补跑使用平台 MySQL redo 容量 256 MiB（268435456 字节）。运行器仅在本场生成的独立 Compose 项目中设置 `innodb_redo_log_capacity`。发流前核对声明值、实际扩缩后的容量、独立库卷和提交持久性设置。回执保存为 `mysql-redo.json`，`runtime.json` 记录请求值。回读不符时本场退出。批次的接线冒烟沿用镜像默认值。
+
 新计划按[票务购票流量](../eval/bethere-experiments.md#选批与选场)折半。协调器将购票步长保存在检查点，已有全量试次的目录保留给原版本和离线统计，新负载使用独立目录。
 
 [设施验收](verify-bt-facilities.sh)运行离线矩阵、评分和组件测试。新计划的用户付款客户端预算 5 秒、其他请求 4 秒。启动回执核对平台 5 秒付款预算和 512 个跟随订阅位置，运行回执保存发生器预算。[整套协调器](bt_campaign.py)管理 40 场正式矩阵的执行、暂停、旧检查点转换和编号回收。[整套启动脚本](launch-bt-campaign.sh)组合 [Windows 电源工具](bt_windows.py)和[本场电源请求](bt_windows_guard.ps1)。部署、线端和原件分别由[实验模板](bt-compose.yaml)、[健康吞吐双向直连接线](bt-compose-direct.yaml)、[协议代理](bt_proxy.py)、[运行采样](bt_observe.py)和[独立队列读取](BtTopicEvidence.java)提供。

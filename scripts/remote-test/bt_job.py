@@ -36,6 +36,7 @@ JAR = ROOT / "target/bethere-0.1.0-SNAPSHOT.jar"
 MOCK = ROOT / "mock-channel/target/bethere-mock-channel-0.1.0-SNAPSHOT.jar"
 COMPOSE = HERE / "bt-compose.yaml"
 TOPIC = "BeThere_TicketWork"
+DEFAULT_REDO_CAPACITY_BYTES = 256 * 1024**2
 PAYMENT = {
     "bethere.payment.merge-prepare": True,
     "bethere.payment.executor.enabled": True,
@@ -337,14 +338,16 @@ def replay_environment(runtime):
                 images={key: runtime["containers"][key]["image"] for key in REPLAY_IMAGES})
 
 
-def mysql_redo_evidence(raw, compose, project, source_image, capacity):
-    """在发压前用来源镜像核对默认值，再回读隔离 MySQL 的实际设置。"""
+def mysql_redo_evidence(raw, compose, project, capacity, *, source_image=None):
+    """在发压前核对隔离 MySQL 的镜像默认值、实际容量和持久性设置。"""
     cid = output(*compose, "ps", "-q", "mysql")
     info = json.loads(output("docker", "inspect", cid))[0]
+    image = info["Image"]
     volume, = (item for item in info["Mounts"] if item["Destination"] == "/var/lib/mysql")
-    if (info["Image"] != source_image or volume["Type"] != "volume" or volume["Name"] != project + "_platform-data"):
-        raise RuntimeError("MySQL 镜像或评测隔离数据卷与复测要求不符")
-    defaults = output("docker", "run", "--rm", "--network", "none", "--entrypoint", "mysqld", source_image,
+    if ((source_image is not None and image != source_image)
+            or volume["Type"] != "volume" or volume["Name"] != project + "_platform-data"):
+        raise RuntimeError("MySQL 镜像或评测隔离数据卷与试次要求不符")
+    defaults = output("docker", "run", "--rm", "--network", "none", "--entrypoint", "mysqld", image,
                       "--verbose", "--help", timeout=20)
     keys = ("innodb-redo-log-capacity", "innodb-flush-log-at-trx-commit", "sync-binlog")
     default = {name.replace("-", "_"): int(re.search(rf"^{name}\s+(\d+)\s*$", defaults, re.MULTILINE)[1])
@@ -357,19 +360,19 @@ def mysql_redo_evidence(raw, compose, project, source_image, capacity):
     variables, *status_rows = (row.split("\t") for row in data.splitlines())
     version, declared, flush_commit, sync_binlog = variables
     status = dict(status_rows)
-    result = dict(image=info["Image"], version=version, volume=volume["Name"], command=info["Config"]["Cmd"],
+    result = dict(image=image, version=version, volume=volume["Name"], command=info["Config"]["Cmd"],
                   imageDefaults=default, innodb_redo_log_capacity=int(declared),
                   innodb_redo_log_capacity_resized=int(status["Innodb_redo_log_capacity_resized"]),
                   innodb_redo_log_resize_status=status.get("Innodb_redo_log_resize_status"),
                   innodb_flush_log_at_trx_commit=int(flush_commit), sync_binlog=int(sync_binlog))
     write(raw / "mysql-redo.json", result)
-    if not mysql_redo_matches(result, source_image, project, capacity):
-        raise RuntimeError("MySQL 实际 redo 容量或持久性设置与冻结复测要求不符")
+    if not mysql_redo_matches(result, image, project, capacity):
+        raise RuntimeError(f"MySQL 实际 redo 容量或持久性设置与试次要求不符，预期容量 {capacity} 字节")
 
 
 def mysql_redo_matches(evidence, source_image, project, capacity):
     defaults = evidence.get("imageDefaults", {})
-    return (evidence.get("image") == source_image
+    return (bool(source_image) and bool(project) and evidence.get("image") == source_image
             and evidence.get("volume") == project + "_platform-data"
             and bool(evidence.get("version")) and type(defaults.get("innodb_redo_log_capacity")) is int
             and f"--innodb-redo-log-capacity={capacity}" in evidence.get("command", ())
@@ -380,7 +383,8 @@ def mysql_redo_matches(evidence, source_image, project, capacity):
 
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
           issue_resources=None, lock_resources=None, platform_jar=JAR,
-          fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0), replay=None):
+          fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0),
+          redo_capacity_bytes=None, replay=None):
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, None, issue_resources,
                                          lock_resources=lock_resources)
     settings = {k: v for k, v in settings.items() if not k.startswith(consumers.BASE + "payment-notice.")}
@@ -404,9 +408,11 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     if direct:
         compose_files.append(HERE / "bt-compose-direct.yaml")
     if replay is not None:
+        redo_capacity_bytes = replay["redoCapacityBytes"]
+    if redo_capacity_bytes is not None:
         override = state / "mysql-redo.yaml"
         command = [f"--max-connections={platform_mysql_limit}",
-                   f"--innodb-redo-log-capacity={replay['redoCapacityBytes']}"]
+                   f"--innodb-redo-log-capacity={redo_capacity_bytes}"]
         # JSON 是 YAML 的子集，按独立项目完整替换 mysql 的 command。
         write(override, {"services": {"mysql": {"command": command}}})
         compose_files.append(override)
@@ -552,9 +558,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                                     'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" -BN -e "SELECT @@GLOBAL.max_connections"'))
             if mysql_limit != config["BT_PLATFORM_MYSQL_MAX_CONNECTIONS"]:
                 raise RuntimeError(f"平台 MySQL 实际连接上限与配置不符：{mysql_limit}")
-            if replay is not None:
-                mysql_redo_evidence(raw, compose, project, replay["environment"]["images"]["mysql"],
-                                    replay["redoCapacityBytes"])
+            if redo_capacity_bytes is not None:
+                source_image = replay["environment"]["images"]["mysql"] if replay is not None else None
+                mysql_redo_evidence(raw, compose, project, redo_capacity_bytes, source_image=source_image)
             proxy = start(
                 stack,
                 raw / "proxy.log",
@@ -659,6 +665,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 outcomeStore=outcome_store,
                 brokerFlushDiskType=flush_disk,
             )
+            if redo_capacity_bytes is not None:
+                runtime["mysqlRedoCapacityBytes"] = redo_capacity_bytes
             for k, pid in [("platform", platform.pid), ("proxy", proxy.pid)]:
                 runtime["masks"][k] = mask(pid)
                 runtime["pids"][k] = pid
@@ -753,8 +761,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     "snapshot",
                     "--compose-env",
                     state / ".env",
-                    *([] if replay is not None else ["--compose-file", COMPOSE]),
-                    *(["--compose-override", compose_files[1]] if direct and replay is None else []),
+                    *([] if redo_capacity_bytes is not None else ["--compose-file", COMPOSE]),
+                    *(["--compose-override", compose_files[1]] if direct and redo_capacity_bytes is None else []),
                     "--project",
                     project,
                     "--platform-pid",
@@ -764,7 +772,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     raw / "platform.log",
                     "--output",
                     raw / "snapshot",
-                    env=env if replay is None else dict(env, COMPOSE_FILE=env["BT_COMPOSE_FILE"]),
+                    env=env if redo_capacity_bytes is None else dict(env, COMPOSE_FILE=env["BT_COMPOSE_FILE"]),
                 ),
             )
             def record_final_mock():
@@ -901,6 +909,7 @@ def main():
         platform_jar = freeze_build(classes, args.build_timestamp,
                                     args.platform_jar.resolve(strict=True) if args.platform_jar else None)
         failures = []
+        redo_capacity = None if args.kind == "smoke" else DEFAULT_REDO_CAPACITY_BYTES
         for t in series:
             key = f"{args.batch}-{args.kind}-{t['trial']:02}" + ("-" + args.case if args.case else "")
             error = record_round(out / key, work / key, os.environ, t, classes, args.consumer_profile or "shared18",
@@ -908,7 +917,7 @@ def main():
                                  lock_resources=args.lock_order_resources, issue_resources=args.issue_ticket_resources,
                                  platform_jar=platform_jar, fixed_admission_rate=args.fixed_admission_rate,
                                  platform_mysql_max=args.platform_mysql_max_connections,
-                                 mock_pay_delay=args.mock_pay_delay)
+                                 mock_pay_delay=args.mock_pay_delay, redo_capacity_bytes=redo_capacity)
             if error is not None:
                 failures.append([key, error])
                 break

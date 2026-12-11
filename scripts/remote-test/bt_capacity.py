@@ -96,6 +96,10 @@ def archived_arrival_fingerprint(raw):
         return arrival_fingerprint(map(json.loads, stream))
 
 
+def valid_redo_capacity(capacity):
+    return type(capacity) is int and 8 * 1024**2 <= capacity <= 128 * 1024**3
+
+
 def identity(descriptor):
     validate_capacity_trial(descriptor["trial"])
     series = descriptor["series"]
@@ -111,6 +115,10 @@ def identity(descriptor):
         raise ValueError("直接摸底的冻结输入与起点或付款预算不符")
     replay = descriptor.get("reviewedReplay")
     review = descriptor.get("reviewedReference", replay)
+    if "mysqlRedoCapacityBytes" in descriptor and (
+        replay is not None or not valid_redo_capacity(descriptor["mysqlRedoCapacityBytes"])
+    ):
+        raise ValueError("基线冻结计划的 MySQL redo 容量无效")
     if review is not None:
         if (type(review["buildTimestamp"]) is not int or review["buildTimestamp"] <= 0
                 or type(review["number"]) is not int
@@ -127,7 +135,7 @@ def identity(descriptor):
         if ("reviewedReference" in descriptor or not descriptor.get("startCoarse")
                 or descriptor["trial"]["capacity"]["stage"] != "stable"
                 or type(record) is not int or not 1 <= number == replay["number"] < record <= 9999
-                or type(capacity) is not int or not 8 * 1024**2 <= capacity <= 128 * 1024**3
+                or not valid_redo_capacity(capacity)
                 or any(not re.fullmatch(r"[a-f0-9]{64}", replay[key])
                        for key in ("arrivalFingerprint", "sourceReceiptSha256", "sourceReportSha256", "scoreInputHash"))):
             raise ValueError("复测的归档编号、冻结输入或 MySQL redo 容量无效")
@@ -208,6 +216,7 @@ def worker(operation, descriptor):
                 out / ROUND, work / ROUND, os.environ, descriptor["trial"], classes, "split32",
                 platform_cpus=8, foreground_maxima=(48, 96, 32), issue_resources=(32, 32),
                 lock_resources=(32, 32), platform_jar=jar, platform_mysql_max=312, mock_pay_delay=(100, 120),
+                redo_capacity_bytes=descriptor.get("mysqlRedoCapacityBytes"),
                 **({"replay": replay} if replay is not None else {}),
             )
         write(out / "failures.json", [] if error is None else [error])
@@ -361,6 +370,13 @@ def dependencies_match(folder, descriptor, receipt):
                                                 replay["environment"]["images"]["mysql"], runtime.get("project", ""),
                                                 replay["redoCapacityBytes"])):
             problems.append("reviewed-replay-environment-mismatch")
+    if "mysqlRedoCapacityBytes" in descriptor:
+        capacity = descriptor["mysqlRedoCapacityBytes"]
+        mysql = runtime.get("containers", {}).get("mysql", {})
+        if (runtime.get("mysqlRedoCapacityBytes") != capacity
+                or not bt_job.mysql_redo_matches(available(raw, "mysql-redo.json", {}), mysql.get("image"),
+                                                runtime.get("project"), capacity)):
+            problems.append("mysql-redo-capacity-mismatch")
     for name in ("exit.status", "driver.exit"):
         path = raw / name
         if not path.is_file() or path.read_text().strip() != "0":
@@ -562,7 +578,8 @@ def local(args):
             if state.exists() or not 1 <= args.first_number <= 9999:
                 raise ValueError("已有基线检查点或首个编号无效")
             info = dict(version=CAPACITY_VERSION, revision=revision(clean=True), series=secrets.token_hex(6),
-                        firstNumber=args.first_number, history=[], pending=None, artifacts=None)
+                        firstNumber=args.first_number, history=[], pending=None, artifacts=None,
+                        mysqlRedoCapacityBytes=bt_job.DEFAULT_REDO_CAPACITY_BYTES)
             if args.start_coarse:
                 if args.state.resolve() == STATE.resolve() or (RAW / f"bt-000-{args.first_number:03}").exists():
                     raise ValueError("直接摸底必须指定独立 --state 目录及未占用的首号")
@@ -582,6 +599,7 @@ def local(args):
             raise ValueError("基线检查点版本错误")
         review = info.get("reviewedReference")
         start_coarse = info.get("startCoarse", False)
+        redo = {"mysqlRedoCapacityBytes": info["mysqlRedoCapacityBytes"]} if "mysqlRedoCapacityBytes" in info else {}
         pending = info["pending"]
         # 已冻结或已执行的旧系列沿用当时的客户端和部署预算。
         prior = info["history"][0] if info["history"] else pending
@@ -589,7 +607,7 @@ def local(args):
                        async_confirmation=prior is None or PAYMENT_TIMEOUT_KEY in prior["trial"]["load"])
         proposed = next_trial(info["history"], info["firstNumber"], **options)
         if args.command == "next":
-            result = dict(proposed, pending=pending, revision=info["revision"], artifacts=info["artifacts"])
+            result = dict(proposed, pending=pending, revision=info["revision"], artifacts=info["artifacts"], **redo)
             if review:
                 result["reviewedReference"] = review
             if start_coarse:
@@ -606,7 +624,8 @@ def local(args):
                 t = proposed["trial"]
                 if t is None:
                     raise ValueError(f"当前没有可冻结的试次 {proposed['status']}")
-                pending = dict(trial=t, series=info["series"], revision=info["revision"], version=CAPACITY_VERSION)
+                pending = dict(trial=t, series=info["series"], revision=info["revision"], version=CAPACITY_VERSION,
+                               **redo)
                 if review:
                     pending["reviewedReference"] = review
                 if start_coarse:
@@ -622,7 +641,8 @@ def local(args):
             path = args.state / "reports" / Path(completed["source"]).name / "decision.json"
             return dict(decision=str(path), verdict=completed["verdict"], next=proposed, alreadyArchived=True)
         if (pending is None or pending["trial"] != proposed["trial"]
-                or pending.get("reviewedReference") != review or pending.get("startCoarse", False) != start_coarse):
+                or pending.get("reviewedReference") != review or pending.get("startCoarse", False) != start_coarse
+                or pending.get("mysqlRedoCapacityBytes") != redo.get("mysqlRedoCapacityBytes")):
             raise ValueError("请先冻结当前试次")
         if args.command == "launch":
             if archive_for(pending).exists():

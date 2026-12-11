@@ -95,7 +95,7 @@ scripts/remote-test/run-bt-experiment.sh --batch bt-002 --trial 1 --kind formal 
 
 固定 180/s 在前，AIMD 从 180/s 起步、上限 200/s 在后。两侧直接回读制品默认的准入参数，分别核对 Redis 实际起点与各阶段的速率。旧矩阵和容量试次沿用各自冻结的历史参数。健康 B 在种子 131701 下使用同一逻辑输入，预热前后各 45 秒为 90/s、135/s，正式三个窗口为 130/s × 30 秒、250/s × 90 秒、220/s × 60 秒，共 39,600 笔。低谷 70/s × 60 秒，全程在另一场次验票 10/s。锁票消费全程健康。
 
-两场复用 [容量基线的硬件分配及 fast-v1](bethere-capacity-baseline.md#运行条件)，采用独立数据库、凭据和渠道账本。两场同源核对平台与渠道 JAR、Mock 镜像、Broker 取证类、实际 CPU 分配和基础镜像。每侧使用同一冻结的到达微秒、账号、购票原号、付款尝试及验票请求号。
+两场复用 [容量基线的硬件分配及 fast-v1](bethere-capacity-baseline.md#运行条件)，采用独立数据库、凭据和渠道账本。两场同源核对平台与渠道 JAR、Mock 镜像、Broker 取证类、实际 CPU 分配和基础镜像。Broker 在系列私有标签下构建一次，各场按其内容标识部署。每侧使用同一冻结的到达微秒、账号、购票原号、付款尝试及验票请求号。
 
 ```bash
 state="$HOME/.local/state/bethere-experiment-b"

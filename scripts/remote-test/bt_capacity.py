@@ -25,7 +25,7 @@ STATE = Path.home() / ".local/state/bethere-capacity"
 sys.path.insert(0, str(EVAL))
 from bt_archive import (RECEIPT, FileHashes, measure, persist_transfer_metrics, raw_files, regular_file, remote,
                         transfer_files, transfer_manifest, verify_transfer)
-from bt_capacity_artifacts import prepare, require_source_lock
+from bt_capacity_artifacts import prepare, prepare_broker, require_source_lock
 from bt_capacity_review import payment_overload
 from bt_capacity_sequence import next_experiment_b, next_trial
 import bt_job
@@ -275,6 +275,9 @@ def worker(operation, descriptor, wait_seconds=None):
                 timings = {}
                 try:
                     jar, mock, classes, proof, mode = prepare(series, descriptor, review, write, timings)
+                    if experiment_b:
+                        with measure(timings, "brokerImage"):
+                            broker_image = prepare_broker(series, descriptor, write)
                 except Exception as error:
                     write(out / "build.json", dict(revision=descriptor["revision"], buildMode="failed",
                                                    buildTimings=timings, buildStart=phases["buildStart"],
@@ -282,6 +285,8 @@ def worker(operation, descriptor, wait_seconds=None):
                     raise
                 artifacts = proof["artifacts"]
                 prepared = dict(prebuilt_mock=proof["mockImage"], mock_jar=mock, expected_artifacts=artifacts)
+                if experiment_b:
+                    prepared["prebuilt_broker"] = broker_image
                 for name, interval in timings.items():
                     phases[name + "Start"] = interval["startedAtNs"]
                     phases[name + "End"] = interval["endedAtNs"]
@@ -298,6 +303,8 @@ def worker(operation, descriptor, wait_seconds=None):
                 build.update(buildTimestamp=proof["key"]["buildTimestamp"],
                              artifactSourceRevision=proof["key"]["artifactSourceRevision"],
                              preparedArtifacts=proof, buildMode=mode, buildTimings=timings)
+                if experiment_b:
+                    build["brokerImage"] = broker_image
             write(out / "build.json", build)
             if review and artifacts != review["artifacts"]:
                 raise ValueError("重建的平台或 Mock JAR 摘要与复核参照不同，尚未部署")
@@ -547,6 +554,12 @@ def dependencies_match(folder, descriptor, receipt):
         environment = available(raw, "pair-environment.json", None)
         if not environment or environment != bt_job.experiment_b_environment(runtime):
             problems.append("experiment-b-environment-mismatch")
+        if "brokerImage" in build:
+            broker = build["brokerImage"]
+            prefix = f"bethere-eval-broker:experiment-b-{descriptor['series']}-{descriptor['revision']}"
+            if (broker.get("tag") != prefix or not re.fullmatch(r"sha256:[a-f0-9]{64}", broker.get("id", ""))
+                    or runtime.get("containers", {}).get("rocketmq-broker", {}).get("image") != broker["id"]):
+                problems.append("experiment-b-broker-image-mismatch")
     if "mysqlRedoCapacityBytes" in descriptor:
         capacity = descriptor["mysqlRedoCapacityBytes"]
         mysql = runtime.get("containers", {}).get("mysql", {})

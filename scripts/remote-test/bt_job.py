@@ -398,7 +398,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
           issue_resources=None, lock_resources=None, platform_jar=JAR,
           fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0),
           redo_capacity_bytes=None, replay=None, build_phases=None, mock_jar=MOCK, prebuilt_mock=None,
-          expected_artifacts=None, pair_environment=None):
+          expected_artifacts=None, pair_environment=None, prebuilt_broker=None):
     setup_start = time.time_ns()
     fast = active_run_profile(t) == FAST_RUN_PROFILE
     rest_seconds = rest_after_deploy_seconds(t)
@@ -460,6 +460,12 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
         override = state / "mock-image.yaml"
         image = json.dumps(prebuilt_mock["tag"])
         override.write_text(f"services:\n  mock-channel:\n    build: !reset null\n"
+                            f"    image: {image}\n    pull_policy: never\n")
+        compose_files.append(override)
+    if prebuilt_broker is not None:
+        override = state / "broker-image.yaml"
+        image = json.dumps(prebuilt_broker["tag"])
+        override.write_text(f"services:\n  rocketmq-broker:\n    build: !reset null\n"
                             f"    image: {image}\n    pull_policy: never\n")
         compose_files.append(override)
     compose = ["docker", "compose", "-p", project, "--env-file", str(state / ".env")]
@@ -644,6 +650,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             containers = inspect_services(compose, platform_mask)
             if prebuilt_mock is not None and containers["mock-channel"]["image"] != prebuilt_mock["id"]:
                 raise RuntimeError("实际部署的 Mock 镜像与冻结制品不同")
+            if prebuilt_broker is not None and containers["rocketmq-broker"]["image"] != prebuilt_broker["id"]:
+                raise RuntimeError("实际部署的 Broker 镜像与冻结制品不同")
             initial = until(lambda: bt_mock.request("status", {"runId": project}, env=env))
             if initial["payments"] or initial["attempts"] or containers["mock-channel"]["restarts"]:
                 raise RuntimeError("本场 Mock 首次读取须来自空账且未重启的进程")

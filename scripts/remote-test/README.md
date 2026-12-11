@@ -140,4 +140,4 @@ scripts/remote-test/start-job.sh bt-smoke bash -ec '
 
 [长稳态单场 redo 容量对照](../eval/bethere-capacity-baseline.md#长稳态单场-redo-容量对照)用独立检查点和归档号重放已复核的长稳态输入，并归档 MySQL 容量回读。
 
-[健康实验 B](../eval/bethere-experiments.md#健康实验-b)使用独立的固定 180/s 与 AIMD 配对检查点，发流前从同一冻结制品和两套隔离环境核对默认准入预算。
+[健康实验 B](../eval/bethere-experiments.md#健康实验-b)使用独立的固定 180/s 与 AIMD 配对检查点。发流前从两套隔离环境核对默认准入预算。配对复用同一 Broker 镜像，Compose 项目各自创建独立的 Broker 容器和数据卷。

@@ -40,7 +40,7 @@ def check_artifact_files(folder, platform, mock):
 def image_id(tag):
     value = bt_job.output("docker", "image", "inspect", "--format", "{{.Id}}", tag)
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", value):
-        raise ValueError("容量 Mock 镜像没有有效内容标识")
+        raise ValueError(f"容量镜像没有有效内容标识 {tag}")
     return value
 
 
@@ -58,6 +58,22 @@ def build_mock_image(stage, mock, tag, mock_sha):
     if result.split() != [mock_sha, "/srv/channel.jar"]:
         raise ValueError("容量 Mock 镜像内的 JAR 与冻结制品不同")
     return immutable
+
+
+def prepare_broker(series, descriptor, write):
+    """在 Compose 项目外构建一次 Broker，后续按首场的镜像内容标识部署。"""
+    tag = f"bethere-eval-broker:experiment-b-{descriptor['series']}-{descriptor['revision']}"
+    pin = series / "broker-image.json"
+    if pin.exists() or pin.is_symlink():
+        regular_file(pin.lstat(), pin)
+        proof = dict(tag=tag, id=image_id(tag))
+        if json.loads(pin.read_text()) != proof:
+            raise ValueError("健康实验 B 的 Broker 镜像与首场冻结值不符")
+        return proof
+    bt_job.run("docker", "build", "--tag", tag, bt_job.ROOT / "docker/rocketmq")
+    proof = dict(tag=tag, id=image_id(tag))
+    write(pin, proof)
+    return proof
 
 
 def prepare(series, descriptor, review, write, metrics):

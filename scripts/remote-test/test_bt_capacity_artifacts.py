@@ -5,11 +5,29 @@ import unittest
 from unittest.mock import patch
 
 from bt_capacity import MOCK, PLATFORM, prepared_artifacts_match, write
-from bt_capacity_artifacts import build_mock_image, prepare
+from bt_capacity_artifacts import build_mock_image, prepare, prepare_broker
 from bt_job import digest
 
 
 class CapacityArtifactsTest(unittest.TestCase):
+    def test_broker_uses_one_series_image_and_rejects_a_changed_tag(self):
+        descriptor = dict(series="a" * 12, revision="b" * 40)
+        tag = "bethere-eval-broker:experiment-b-" + "a" * 12 + "-" + "b" * 40
+        image = "sha256:" + "c" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            series = Path(tmp)
+            with (patch("bt_capacity_artifacts.bt_job.run") as build,
+                  patch("bt_capacity_artifacts.image_id", return_value=image) as inspect):
+                expected = dict(tag=tag, id=image)
+                self.assertEqual(expected, prepare_broker(series, descriptor, write))
+                self.assertEqual(expected, json.loads((series / "broker-image.json").read_text()))
+                self.assertEqual(expected, prepare_broker(series, descriptor, write))
+                build.assert_called_once()
+                self.assertEqual(("docker", "build", "--tag", tag), build.call_args.args[:-1])
+                inspect.return_value = "sha256:" + "d" * 64
+                with self.assertRaisesRegex(ValueError, "Broker 镜像与首场冻结值不符"):
+                    prepare_broker(series, descriptor, write)
+
     def test_fresh_cached_and_drifted_artifacts_are_distinguished(self):
         frozen = dict(series="a" * 12, revision="b" * 40)
         image = "sha256:" + "c" * 64

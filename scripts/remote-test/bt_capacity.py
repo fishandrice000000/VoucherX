@@ -27,7 +27,7 @@ from bt_archive import remote, transfer_manifest, verify_transfer
 from bt_capacity_review import payment_overload
 from bt_capacity_sequence import next_trial
 import bt_job
-from bt_plan import CAPACITY_ARCHIVE, CAPACITY_VERSION, PAYMENT_TIMEOUT_KEY, validate_capacity_trial
+from bt_plan import CAPACITY_ARCHIVE, CAPACITY_VERSION, PAYMENT_TIMEOUT_KEY, arrivals, validate_capacity_trial
 
 ROUND = "round"
 RAW = ROOT / "eval" / CAPACITY_ARCHIVE / "raw"
@@ -35,6 +35,7 @@ ORIGIN = "capacity-origin.json"
 RECEIPT = "archive-receipt.json"
 PLATFORM = bt_job.JAR.name
 MOCK = bt_job.MOCK.name
+ARRIVAL_FIELDS = ("actionId", "action", "phase", "offsetUs", "accountId", "requestId", "attemptId", "checkInNo", "target")
 
 
 def read(path):
@@ -82,6 +83,19 @@ def serialized(descriptor):
     return json.dumps(descriptor, sort_keys=True, separators=(",", ":"))
 
 
+def arrival_fingerprint(rows):
+    """包含发流顺序和逻辑身份，夹具现场生成的数据库 ID 和时间不参与。"""
+    digest = sha256()
+    for row in rows:
+        digest.update((serialized([row[key] for key in ARRIVAL_FIELDS]) + "\n").encode())
+    return digest.hexdigest()
+
+
+def archived_arrival_fingerprint(raw):
+    with (raw / "client/plan.jsonl").open(encoding="utf-8") as stream:
+        return arrival_fingerprint(map(json.loads, stream))
+
+
 def identity(descriptor):
     validate_capacity_trial(descriptor["trial"])
     series = descriptor["series"]
@@ -95,20 +109,36 @@ def identity(descriptor):
         or PAYMENT_TIMEOUT_KEY not in descriptor["trial"]["load"]
     ):
         raise ValueError("直接摸底的冻结输入与起点或付款预算不符")
-    if "reviewedReference" in descriptor:
-        review = descriptor["reviewedReference"]
+    replay = descriptor.get("reviewedReplay")
+    review = descriptor.get("reviewedReference", replay)
+    if review is not None:
         if (type(review["buildTimestamp"]) is not int or review["buildTimestamp"] <= 0
-                or type(review["number"]) is not int or not 1 <= review["number"] < number
+                or type(review["number"]) is not int
                 or set(review["artifacts"]) != {PLATFORM, MOCK}
-                or any(not re.fullmatch(r"[a-f0-9]{64}", v) for v in review["artifacts"].values())
-                or descriptor["trial"]["capacity"]["stage"] == "reference"):
+                or any(not re.fullmatch(r"[a-f0-9]{64}", v) for v in review["artifacts"].values())):
             raise ValueError("复核参照的制品、时间或归档编号无效")
+        if replay is None and (not 1 <= review["number"] < number
+                               or descriptor["trial"]["capacity"]["stage"] == "reference"):
+            raise ValueError("复核参照的场型或归档编号无效")
     digest = sha256(serialized(descriptor).encode()).hexdigest()[:16]
+    if replay is not None:
+        record = replay["archiveNumber"]
+        capacity = replay["redoCapacityBytes"]
+        if ("reviewedReference" in descriptor or not descriptor.get("startCoarse")
+                or descriptor["trial"]["capacity"]["stage"] != "stable"
+                or type(record) is not int or not 1 <= number == replay["number"] < record <= 9999
+                or type(capacity) is not int or not 8 * 1024**2 <= capacity <= 128 * 1024**3
+                or any(not re.fullmatch(r"[a-f0-9]{64}", replay[key])
+                       for key in ("arrivalFingerprint", "sourceReceiptSha256", "sourceReportSha256", "scoreInputHash"))):
+            raise ValueError("复测的归档编号、冻结输入或 MySQL redo 容量无效")
+        return f"btc-replay-{record:04}-{digest}"
     return f"btc-{series}-{number:04}-{digest}"
 
 
 def archive_for(descriptor):
-    return RAW / f"bt-000-{descriptor['trial']['capacity']['number']:03}"
+    replay = descriptor.get("reviewedReplay")
+    number = descriptor["trial"]["capacity"]["number"] if replay is None else replay["archiveNumber"]
+    return RAW / f"bt-000-{number:03}"
 
 
 def worker(operation, descriptor):
@@ -118,12 +148,17 @@ def worker(operation, descriptor):
     token = identity(descriptor)
     results = RUNNER / "results"
     private = RUNNER / "state" / CAPACITY_ARCHIVE
+    replay = descriptor.get("reviewedReplay")
+    job_scope = token
+    if replay is not None:
+        private = RUNNER / "state" / (CAPACITY_ARCHIVE + "-replay")
+        job_scope = f"btc-replay-{replay['archiveNumber']:04}"
     os.umask(0o077)
 
     def existing():
-        folders = list(results.glob(token + "-*"))
-        if len(folders) > 1:
-            raise ValueError("一个冻结试次对应多个 WSL 任务")
+        folders = list(results.glob(job_scope + "-*"))
+        if len(folders) > 1 or (folders and not folders[0].name.startswith(token + "-")):
+            raise ValueError("已找到冻结身份不同或重复的 WSL 任务")
         return folders[0] if folders else None
 
     def ensure_origin(folder):
@@ -146,9 +181,15 @@ def worker(operation, descriptor):
         work.mkdir(parents=True, exist_ok=False)
         series = private / descriptor["series"]
         series.mkdir(exist_ok=True)
+        if replay is not None:
+            fingerprint = arrival_fingerprint(arrivals(descriptor["trial"]))
+            if fingerprint != replay["arrivalFingerprint"]:
+                raise ValueError("当前 WSL 生成的原号、账号或到达偏移与来源场不符，尚未部署")
+            write(out / "replay-input.json", dict(arrivalFingerprint=fingerprint,
+                                                  sourceNumber=replay["number"], archiveNumber=replay["archiveNumber"]))
         with TemporaryDirectory(dir=work) as temp:
             classes = Path(temp)
-            review = descriptor.get("reviewedReference")
+            review = descriptor.get("reviewedReference", replay)
             jar = bt_job.freeze_build(classes, build_timestamp=review["buildTimestamp"] if review else None)
             artifacts = {p.name: bt_job.digest(p) for p in (jar, bt_job.MOCK)}
             build = dict(revision=descriptor["revision"], artifacts=artifacts)
@@ -167,6 +208,7 @@ def worker(operation, descriptor):
                 out / ROUND, work / ROUND, os.environ, descriptor["trial"], classes, "split32",
                 platform_cpus=8, foreground_maxima=(48, 96, 32), issue_resources=(32, 32),
                 lock_resources=(32, 32), platform_jar=jar, platform_mysql_max=312, mock_pay_delay=(100, 120),
+                **({"replay": replay} if replay is not None else {}),
             )
         write(out / "failures.json", [] if error is None else [error])
         return int(error is not None)
@@ -303,10 +345,22 @@ def dependencies_match(folder, descriptor, receipt):
             or build.get("revision") != descriptor["revision"] or runtime.get("revision") != descriptor["revision"]
             or runtime.get("artifacts") != artifacts):
         problems.append("build-artifacts-unverified")
-    review = descriptor.get("reviewedReference")
+    replay = descriptor.get("reviewedReplay")
+    review = descriptor.get("reviewedReference", replay)
     if review and (artifacts != review["artifacts"] or build.get("buildTimestamp") != review["buildTimestamp"]
                    or build.get("artifactSourceRevision") != review["revision"]):
         problems.append("reviewed-reference-build-mismatch")
+    if replay is not None:
+        launch_input = available(folder, "replay-input.json", {})
+        if (launch_input.get("arrivalFingerprint") != replay["arrivalFingerprint"]
+                or not (raw / "client/plan.jsonl").is_file()
+                or archived_arrival_fingerprint(raw) != replay["arrivalFingerprint"]):
+            problems.append("reviewed-replay-input-mismatch")
+        if (not runtime or replay_environment_or_empty(runtime) != replay["environment"]
+                or not bt_job.mysql_redo_matches(available(raw, "mysql-redo.json", {}),
+                                                replay["environment"]["images"]["mysql"], runtime.get("project", ""),
+                                                replay["redoCapacityBytes"])):
+            problems.append("reviewed-replay-environment-mismatch")
     for name in ("exit.status", "driver.exit"):
         path = raw / name
         if not path.is_file() or path.read_text().strip() != "0":
@@ -319,6 +373,13 @@ def dependencies_match(folder, descriptor, receipt):
         if set(read(raw / "sha256.json")) != tracked:
             problems.append("incomplete-round-sha256-manifest")
     return problems, artifacts
+
+
+def replay_environment_or_empty(runtime):
+    try:
+        return bt_job.replay_environment(runtime)
+    except KeyError:
+        return {}
 
 
 def verdict(summary, issues):
@@ -351,6 +412,9 @@ def recount(folder, output):
             issues.append("offline-score-failed")
         else:
             summary = read(summary_path)
+            replay = descriptor.get("reviewedReplay")
+            if replay is not None and summary.get("inputHash") != replay["scoreInputHash"]:
+                issues.append("reviewed-replay-score-input-mismatch")
     else:
         issues.append("missing-trial-clock")
     for path in (score, summary_path):
@@ -400,20 +464,100 @@ def review_reference(folder):
                 paymentOverload=proof)
 
 
+def freeze_replay(folder, number, redo_mib):
+    """复核原件并以原试次冻结输入，归档号只用于新作业身份。"""
+    folder = folder.resolve(strict=True)
+    if folder.parent != RAW.resolve() or not re.fullmatch(r"bt-000-[0-9]+", folder.name):
+        raise ValueError("必须选择独立基线原件目录")
+    origin = read(folder / ORIGIN)["descriptor"]
+    trial = origin["trial"]
+    source_number = trial["capacity"]["number"]
+    if (trial["capacity"]["stage"] != "stable" or "reviewedReplay" in origin
+            or folder != archive_for(origin) or not 1 <= source_number < number <= 9999
+            or (RAW / f"bt-000-{number:03}").exists() or not 8 <= redo_mib <= 128 * 1024):
+        raise ValueError("需要原始长稳态场、较大且未占用的归档号及有效的 redo 容量")
+    head = revision(clean=True)
+    with TemporaryDirectory() as temp:
+        reviewed = recount(folder, Path(temp) / "recount")
+    summary = reviewed["summary"]
+    if reviewed["evidenceIssues"] or summary["measurement"] is not True or summary["business"] is not True:
+        raise ValueError("来源场的完整性、计量或账实复核未通过")
+    raw = folder / ROUND
+    build = read(folder / "build.json")
+    artifact_revision = build.get("artifactSourceRevision", build["revision"])
+    commit, timestamp = subprocess.check_output(
+        ["git", "show", "-s", "--format=%H %ct", artifact_revision], cwd=ROOT, text=True,
+    ).split()
+    if commit != artifact_revision or build.get("buildTimestamp", int(timestamp)) != int(timestamp):
+        raise ValueError("来源制品的 Git 对象或构建时间与归档不符")
+    fingerprint = archived_arrival_fingerprint(raw)
+    if fingerprint != arrival_fingerprint(arrivals(trial)):
+        raise ValueError("当前生成的逻辑计划与来源原件不一致")
+    replay = dict(number=source_number, archiveNumber=number, redoCapacityBytes=redo_mib * 1024**2,
+                  revision=commit, buildTimestamp=int(timestamp), artifacts=reviewed["artifacts"],
+                  job=reviewed["job"], sourceVerdict=reviewed["verdict"], scoreInputHash=summary["inputHash"],
+                  sourceReceiptSha256=bt_job.digest(folder / RECEIPT),
+                  sourceReportSha256=bt_job.digest(raw / "report.json"), arrivalFingerprint=fingerprint,
+                  environment=bt_job.replay_environment(read(raw / "runtime.json")))
+    return dict(version=CAPACITY_VERSION, revision=head, series=secrets.token_hex(6), trial=trial,
+                startCoarse=True, reviewedReplay=replay)
+
+
 def index_result(folder, decision):
     path = folder.parent.parent / "README.md"
     txt = path.read_text(encoding="utf-8")
     label = f"[{folder.name}](raw/{folder.name}/{RECEIPT})"
     c = decision["trial"]["capacity"]
+    replay = read(folder / ORIGIN)["descriptor"].get("reviewedReplay")
+    experiment = f"{c['stage']} {c['rate']}/s"
+    if replay is not None:
+        experiment += f" · 复现 {replay['number']:03} · redo {replay['redoCapacityBytes'] // 1024**2} MiB"
     if label not in txt:
         with path.open("a", encoding="utf-8") as f:
-            f.write(f"\n- {label}　{c['stage']} {c['rate']}/s · {decision['verdict']} · `{decision['job']}`\n")
+            f.write(f"\n- {label}　{experiment} · {decision['verdict']} · `{decision['job']}`\n")
+
+
+def local_replay(args):
+    if args.state.resolve() == STATE.resolve() or (args.state / "series.json").exists():
+        raise ValueError("单场复测必须使用独立于基线系列的 --state 目录")
+    checkpoint = args.state / "redo-replay.json"
+    args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock(args.state / ".lock"):
+        if args.command == "replay-freeze":
+            if checkpoint.exists():
+                raise ValueError("该状态目录已冻结单场复测")
+            descriptor = freeze_replay(args.directory, args.archive_number, args.redo_capacity_mib)
+            identity(descriptor)
+            write(checkpoint, descriptor)
+            return descriptor
+        descriptor = read(checkpoint)
+        if "reviewedReplay" not in descriptor:
+            raise ValueError("检查点缺少单场复测的冻结身份")
+        if args.command == "replay-launch":
+            if archive_for(descriptor).exists():
+                raise ValueError("该试次已归档")
+            return rpc("ensure", descriptor)
+        if args.command == "replay-status":
+            return rpc("status", descriptor)
+        folder = collect_files(descriptor)
+        dest = args.state / "recount"
+        with TemporaryDirectory(dir=args.state) as temp:
+            stage = Path(temp) / "recount"
+            decision = recount(folder, stage)
+            if not dest.exists():
+                stage.rename(dest)
+            elif read(dest / "decision.json") != decision:
+                raise ValueError("此前回收的判定与本次复算不符")
+        index_result(folder, decision)
+        return dict(decision=str(dest / "decision.json"), verdict=decision["verdict"])
 
 
 def local(args):
     state = args.state / "series.json"
     args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock(args.state / ".lock"):
+        if (args.state / "redo-replay.json").exists():
+            raise ValueError("单场复测的状态目录不能用于基线系列")
         if args.command == "init":
             if state.exists() or not 1 <= args.first_number <= 9999:
                 raise ValueError("已有基线检查点或首个编号无效")
@@ -524,6 +668,12 @@ def main():
     review.add_argument("directory", type=Path)
     for name in ("next", "freeze", "launch", "status", "stop", "collect", "retry-reference"):
         commands.add_parser(name)
+    replay = commands.add_parser("replay-freeze", help="冻结一场历史长稳态的 MySQL redo 容量对照")
+    replay.add_argument("directory", type=Path)
+    replay.add_argument("--archive-number", type=int, required=True)
+    replay.add_argument("--redo-capacity-mib", type=int, required=True)
+    for name in ("replay-launch", "replay-status", "replay-collect"):
+        commands.add_parser(name)
     check = commands.add_parser("recount")
     check.add_argument("directory", type=Path)
     check.add_argument("--output", type=Path, required=True)
@@ -543,6 +693,8 @@ def main():
         result = recount(args.directory.resolve(strict=True), args.output)
     elif args.command == "review-reference":
         result = review_reference(args.directory)
+    elif args.command.startswith("replay-"):
+        result = local_replay(args)
     else:
         result = local(args)
     print(json.dumps(result, indent=2, ensure_ascii=False))

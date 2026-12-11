@@ -95,6 +95,21 @@ python3 -B scripts/remote-test/bt_capacity.py --state "$capacity_state" next
 
 后续 `freeze`、`launch`、`status`、`stop`、`collect` 继续传入同一个 `--state`。
 
+### 长稳态单场 redo 容量对照
+
+`replay-freeze` 复核来源场的完整回执、原判分、两份 JAR 摘要和逻辑到达指纹。冻结试次仍使用来源编号计算账号、原号及到达偏移。新编号用于独立回收，部署生成新的库卷、会话 ID、签名密钥和渠道账本。WSL 在发压前核对历史制品、基础镜像、生效设置与 redo 实际容量。`mysql-redo.json` 保存镜像默认值、实例实际值、持久性配置及评测隔离卷名。
+
+```bash
+replay_state="$HOME/.local/state/bethere-capacity-redo-020"
+python3 -B scripts/remote-test/bt_capacity.py --state "$replay_state" replay-freeze \
+  eval/bt-000-capacity-baseline/raw/bt-000-018 --archive-number 20 --redo-capacity-mib 256
+python3 -B scripts/remote-test/bt_capacity.py --state "$replay_state" replay-launch
+python3 -B scripts/remote-test/bt_capacity.py --state "$replay_state" replay-status
+python3 -B scripts/remote-test/bt_capacity.py --state "$replay_state" replay-collect
+```
+
+同一归档号只对应一个 WSL 作业。回收验证抵达计划指纹及完整与精简评分，判分沿用来源场的冻结门槛。单场检查点无后续选场。
+
 需停止当前异常场时，使用 `python3 -B scripts/remote-test/bt_capacity.py stop`。它按冻结身份核对属于本场的 WSL 任务进程，发送终止信号由任务清场并写退出码。待状态结束后使用 `collect` 保留原件。
 
 使用新输出目录独立复算。`decision.json` 列出回执、证据缺项、当次评分和业务、计量、性能结论，完整评分在 `report.json`。

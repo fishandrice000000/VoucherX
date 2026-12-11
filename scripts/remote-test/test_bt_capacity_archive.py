@@ -8,10 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from bt_capacity import (EVAL, MOCK, ORIGIN, PLATFORM, RECEIPT, ROUND, check_receipt, identity, local,
-                         orphan_manifest, read, recount, verdict, write)
-from bt_job import digest
-from bt_plan import capacity_trial
+from bt_capacity import (EVAL, MOCK, ORIGIN, PLATFORM, RECEIPT, ROUND, archive_for, arrival_fingerprint,
+                         check_receipt, identity, local, orphan_manifest, read, recount, verdict, write, worker)
+from bt_job import digest, mysql_redo_matches
+from bt_plan import arrivals, capacity_trial
 
 
 def descriptor(stage="coarse", rate=150):
@@ -19,6 +19,51 @@ def descriptor(stage="coarse", rate=150):
 
 
 class CapacityArchiveTest(unittest.TestCase):
+    def test_replay_keeps_original_input_number_and_reserves_independent_archive_number(self):
+        source = capacity_trial("stable", 130, 18)
+        rows = list(arrivals(source))[:2]
+        fingerprint = arrival_fingerprint(rows)
+        source_hashes = dict(sourceReceiptSha256="a" * 64, sourceReportSha256="b" * 64, scoreInputHash="c" * 64)
+        replay = dict(number=18, archiveNumber=20, redoCapacityBytes=256 * 1024**2, buildTimestamp=1796955891,
+                      artifacts={PLATFORM: "c" * 64, MOCK: "d" * 64}, arrivalFingerprint=fingerprint, **source_hashes)
+        plan = dict(descriptor(), trial=source, startCoarse=True, reviewedReplay=replay)
+        self.assertEqual("bt-000-020", archive_for(plan).name)
+        token = identity(plan)
+        self.assertTrue(token.startswith("btc-replay-0020-"))
+        self.assertEqual(fingerprint, arrival_fingerprint([dict(row, expectedSessionId=123) for row in rows]))
+        self.assertNotEqual(fingerprint, arrival_fingerprint(reversed(rows)))
+        self.assertNotEqual(fingerprint, arrival_fingerprint(list(arrivals(capacity_trial("stable", 130, 20)))[:2]))
+        with self.assertRaises(ValueError):
+            identity(dict(plan, trial=capacity_trial("stable", 130, 20)))
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp)
+            src = runner / "src"
+            src.mkdir()
+            (runner / ".source-replica").touch()
+            job = token + "-20261211T000000Z-aBcDeF"
+            result = runner / "results" / job
+            result.mkdir(parents=True)
+            (result / "exit.status").write_text("0\n")
+            with (patch("bt_capacity.ROOT", src), patch("bt_capacity.RUNNER", runner),
+                  patch("bt_capacity.subprocess.check_output") as launch):
+                self.assertEqual(0, worker("ensure", plan)["exit"])
+                with self.assertRaises(ValueError):
+                    worker("ensure", dict(plan, series="e" * 12))
+            launch.assert_not_called()
+
+    def test_redo_evidence_requires_effective_capacity_and_original_durability(self):
+        capacity = 256 * 1024**2
+        defaults = dict(innodb_redo_log_capacity=100 * 1024**2, innodb_flush_log_at_trx_commit=1, sync_binlog=1)
+        proof = dict(image="image", version="8.0.46", volume="isolated_platform-data",
+                     command=[f"--innodb-redo-log-capacity={capacity}"], imageDefaults=defaults,
+                     innodb_redo_log_capacity=capacity, innodb_redo_log_capacity_resized=capacity,
+                     innodb_flush_log_at_trx_commit=1, sync_binlog=1)
+        self.assertTrue(mysql_redo_matches(proof, "image", "isolated", capacity))
+        for drift in (dict(innodb_redo_log_capacity_resized=100 * 1024**2), dict(sync_binlog=0),
+                      dict(volume="old_platform-data"), dict(image="other"), dict(command=[])):
+            with self.subTest(drift=drift):
+                self.assertFalse(mysql_redo_matches(dict(proof, **drift), "image", "isolated", capacity))
+
     def test_identity_is_stable_and_depends_on_frozen_stage_and_version(self):
         plan = descriptor()
         self.assertEqual(identity(plan), identity(dict(reversed(list(plan.items())))))

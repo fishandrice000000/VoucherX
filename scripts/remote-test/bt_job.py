@@ -52,6 +52,13 @@ MASKS = {
     "mock-channel": "20-21",
     "collector": "10-11",
 }
+REPLAY_SETTINGS = (
+    "paymentTransport", "paymentChannelUrl", "callbackUrl", "paymentHttpListeners", "platformCpuCount",
+    "platformMysqlMaxConnections", "consumerProfile", "proxyForwardWorkers", "rowLockIntervalMs",
+    "requestedMockPayDelay", "jvm", "requestedApp", "clientHttpTimeoutsMs", "credentialRoster", "otelRatio",
+    "parentMask", "outcomeStore", "brokerFlushDiskType", "actualOtel", "procStatClockTicks", "topology", "queues",
+)
+REPLAY_IMAGES = ("mysql", "redis", "rocketmq-namesrv", "collector")
 
 
 def run(*args, **kwargs):
@@ -324,9 +331,56 @@ def current_trial(t):
     return outbox_trial(t)
 
 
+def replay_environment(runtime):
+    """提取发压前可回读且应与来源场一致的设置和基础镜像。"""
+    return dict(settings={key: runtime[key] for key in REPLAY_SETTINGS},
+                images={key: runtime["containers"][key]["image"] for key in REPLAY_IMAGES})
+
+
+def mysql_redo_evidence(raw, compose, project, source_image, capacity):
+    """在发压前用来源镜像核对默认值，再回读隔离 MySQL 的实际设置。"""
+    cid = output(*compose, "ps", "-q", "mysql")
+    info = json.loads(output("docker", "inspect", cid))[0]
+    volume, = (item for item in info["Mounts"] if item["Destination"] == "/var/lib/mysql")
+    if (info["Image"] != source_image or volume["Type"] != "volume" or volume["Name"] != project + "_platform-data"):
+        raise RuntimeError("MySQL 镜像或评测隔离数据卷与复测要求不符")
+    defaults = output("docker", "run", "--rm", "--network", "none", "--entrypoint", "mysqld", source_image,
+                      "--verbose", "--help", timeout=20)
+    keys = ("innodb-redo-log-capacity", "innodb-flush-log-at-trx-commit", "sync-binlog")
+    default = {name.replace("-", "_"): int(re.search(rf"^{name}\s+(\d+)\s*$", defaults, re.MULTILINE)[1])
+               for name in keys}
+    sql = ("SELECT VERSION(), @@GLOBAL.innodb_redo_log_capacity, @@GLOBAL.innodb_flush_log_at_trx_commit, "
+           "@@GLOBAL.sync_binlog; SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_capacity_resized'; "
+           "SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_resize_status'")
+    data = output(*compose, "exec", "-T", "mysql", "sh", "-ec",
+                  'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" -BN -e "$1"', "mysql", sql, timeout=10)
+    variables, *status_rows = (row.split("\t") for row in data.splitlines())
+    version, declared, flush_commit, sync_binlog = variables
+    status = dict(status_rows)
+    result = dict(image=info["Image"], version=version, volume=volume["Name"], command=info["Config"]["Cmd"],
+                  imageDefaults=default, innodb_redo_log_capacity=int(declared),
+                  innodb_redo_log_capacity_resized=int(status["Innodb_redo_log_capacity_resized"]),
+                  innodb_redo_log_resize_status=status.get("Innodb_redo_log_resize_status"),
+                  innodb_flush_log_at_trx_commit=int(flush_commit), sync_binlog=int(sync_binlog))
+    write(raw / "mysql-redo.json", result)
+    if not mysql_redo_matches(result, source_image, project, capacity):
+        raise RuntimeError("MySQL 实际 redo 容量或持久性设置与冻结复测要求不符")
+
+
+def mysql_redo_matches(evidence, source_image, project, capacity):
+    defaults = evidence.get("imageDefaults", {})
+    return (evidence.get("image") == source_image
+            and evidence.get("volume") == project + "_platform-data"
+            and bool(evidence.get("version")) and type(defaults.get("innodb_redo_log_capacity")) is int
+            and f"--innodb-redo-log-capacity={capacity}" in evidence.get("command", ())
+            and evidence.get("innodb_redo_log_capacity") == evidence.get("innodb_redo_log_capacity_resized") == capacity
+            and all(evidence.get(key) == defaults.get(key) == 1
+                    for key in ("innodb_flush_log_at_trx_commit", "sync_binlog")))
+
+
 def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, foreground_maxima=None,
           issue_resources=None, lock_resources=None, platform_jar=JAR,
-          fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0)):
+          fixed_admission_rate=None, platform_mysql_max=None, mock_pay_delay=(0, 0), replay=None):
     settings = consumers.profile_settings(consumer_profile, foreground_maxima, None, issue_resources,
                                          lock_resources=lock_resources)
     settings = {k: v for k, v in settings.items() if not k.startswith(consumers.BASE + "payment-notice.")}
@@ -349,6 +403,13 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     compose_files = [COMPOSE]
     if direct:
         compose_files.append(HERE / "bt-compose-direct.yaml")
+    if replay is not None:
+        override = state / "mysql-redo.yaml"
+        command = [f"--max-connections={platform_mysql_limit}",
+                   f"--innodb-redo-log-capacity={replay['redoCapacityBytes']}"]
+        # JSON 是 YAML 的子集，按独立项目完整替换 mysql 的 command。
+        write(override, {"services": {"mysql": {"command": command}}})
+        compose_files.append(override)
     compose = ["docker", "compose", "-p", project, "--env-file", str(state / ".env")]
     for path in compose_files:
         compose.extend(["-f", str(path)])
@@ -491,6 +552,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                                     'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" -BN -e "SELECT @@GLOBAL.max_connections"'))
             if mysql_limit != config["BT_PLATFORM_MYSQL_MAX_CONNECTIONS"]:
                 raise RuntimeError(f"平台 MySQL 实际连接上限与配置不符：{mysql_limit}")
+            if replay is not None:
+                mysql_redo_evidence(raw, compose, project, replay["environment"]["images"]["mysql"],
+                                    replay["redoCapacityBytes"])
             proxy = start(
                 stack,
                 raw / "proxy.log",
@@ -623,6 +687,12 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             runtime["jvmActual"] = output("jcmd", str(platform.pid), "VM.flags")
             runtime["topology"] = output("lscpu", "-e=CPU,CORE,SOCKET,ONLINE")
             write(raw / "runtime.json", runtime)
+            if replay is not None:
+                observed = replay_environment(runtime)
+                if observed != replay["environment"]:
+                    diff = [key for group, entries in observed.items() for key, value in entries.items()
+                            if value != replay["environment"][group].get(key)]
+                    raise RuntimeError(f"评测环境与已复核来源场不符：{diff}")
             observer = start(
                 stack,
                 raw / "observer.log",
@@ -683,9 +753,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     "snapshot",
                     "--compose-env",
                     state / ".env",
-                    "--compose-file",
-                    COMPOSE,
-                    *(["--compose-override", compose_files[1]] if direct else []),
+                    *([] if replay is not None else ["--compose-file", COMPOSE]),
+                    *(["--compose-override", compose_files[1]] if direct and replay is None else []),
                     "--project",
                     project,
                     "--platform-pid",
@@ -695,7 +764,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     raw / "platform.log",
                     "--output",
                     raw / "snapshot",
-                    env=env,
+                    env=env if replay is None else dict(env, COMPOSE_FILE=env["BT_COMPOSE_FILE"]),
                 ),
             )
             def record_final_mock():

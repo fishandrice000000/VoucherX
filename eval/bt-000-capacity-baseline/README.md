@@ -1,5 +1,7 @@
 # bt-000 BeThere 性能基线
 
+[020 redo 容量对照](bt-000-020.md)按 018 的 130/s、300 秒条件单场复跑。256 MiB 下锁票提交空档 ≥500 ms 从 34 次降至 2 次，正式验票 P99 为 329.39 ms，按原门槛通过。后续 BeThere 压测采用 256 MiB，仍按 500 ms 判定验票 P99。报告附 015 的 180 秒 HTTP 实发复算。
+
 [付款改造后 013–019 结果](bt-000-013-019.md)记录从 150/s 恒定输入独立启动的新系列。7 场计量和业务通过。180 秒短窗最高通过 130/s，300 秒长稳态在 130/s、120/s 均触发持续积压且验票超限。该系列到达 `no-stable-floor`，未确认稳定容量及工作点。
 
 [首轮 001–012 结果与停止原因](bt-000-001-012.md)记录突发参照、校准、短窗边界与五分钟长稳态。180 秒通过档最高为 130/s。012 因付款异常进入 `safety-stop`，稳定容量、日常负载和过载验证尚未完成。[基线操作手册](../../scripts/eval/bethere-capacity-baseline.md)
@@ -47,3 +49,5 @@
 - [bt-000-018](raw/bt-000-018/archive-receipt.json)　stable 130/s · performance-fail · `btc-4d7d2b8cd13a-0018-147a4d84d7ca42a4-20261211T034240Z-UPVsYb`
 
 - [bt-000-019](raw/bt-000-019/archive-receipt.json)　stable 120/s · performance-fail · `btc-4d7d2b8cd13a-0019-92a1469628bda790-20261211T040129Z-6wvMQ6`
+
+- [bt-000-020](raw/bt-000-020/archive-receipt.json)　stable 130/s · 复现 018 · redo 256 MiB · pass · `btc-replay-0020-10d74dfbf70e5d2d-20261211T061124Z-G082lO`

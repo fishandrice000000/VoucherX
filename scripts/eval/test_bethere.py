@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 import uuid
 
 from bethere_driver import make_plan, run
-from bethere_ledger import last_settings, stages, verify
+from bethere_ledger import capture, last_settings, stages, verify
 
 
 def fixture():
@@ -44,6 +44,28 @@ def fixture():
 
 
 class TicketEvidenceTest(unittest.TestCase):
+    def test_snapshot_respects_compose_environment_unless_explicitly_overridden(self):
+        selected = "/tmp/isolated-base.yaml:/tmp/isolated-service.yaml"
+        cases = (
+            ({}, None, ["-f", "compose.yaml"]),
+            ({"COMPOSE_FILE": selected}, None, []),
+            ({"COMPOSE_FILE": selected}, Path("explicit.yaml"), ["-f", "explicit.yaml"]),
+        )
+        for environment, explicit, files in cases:
+            with self.subTest(environment=environment, explicit=explicit), tempfile.TemporaryDirectory() as tmp:
+                args = SimpleNamespace(output=Path(tmp) / "snapshot", project="isolated",
+                                       compose_file=explicit, compose_override=None, compose_env=Path(".env"),
+                                       channel_service=None)
+                with patch.dict(os.environ, environment, clear=True), patch(
+                    "bethere_ledger.sample_db_clock", side_effect=RuntimeError("测试仅读部署命令")
+                ) as mysql:
+                    with self.assertRaisesRegex(RuntimeError, "测试仅读部署命令"):
+                        capture(args)
+                self.assertEqual(
+                    ["docker", "compose", "-p", "isolated", "--env-file", ".env", *files, "exec"],
+                    mysql.call_args.args[0][:7 + len(files)],
+                )
+
     def test_order_outcomes_keep_failed_and_pre_acceptance_closed_rows_out_of_inventory_and_payments(self):
         platform, channel = fixture()
         del platform["requests"]

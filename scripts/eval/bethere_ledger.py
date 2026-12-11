@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 import json
 from datetime import datetime
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -112,7 +113,9 @@ def sample_db_clock(run):
 def capture(args):
     dest = args.output
     dest.mkdir(parents=True, exist_ok=False)
-    cmd = ["docker", "compose", "-p", args.project, "-f", str(args.compose_file), "--env-file", str(args.compose_env)]
+    cmd = ["docker", "compose", "-p", args.project, "--env-file", str(args.compose_env)]
+    if args.compose_file or args.compose_override or not os.environ.get("COMPOSE_FILE"):
+        cmd.extend(["-f", str(args.compose_file or Path("compose.yaml"))])
     if args.compose_override:
         cmd.extend(["-f", str(args.compose_override)])
     clocks = {}
@@ -587,7 +590,7 @@ def main():
     snap.add_argument("--payment-outbox", action="store_true")
     snap.add_argument("--compose-env", type=Path, required=True)
     snap.add_argument("--compose-override", type=Path, help="健康吞吐场的附加 Compose 文件")
-    snap.add_argument("--compose-file", type=Path, default=Path("compose.yaml"))
+    snap.add_argument("--compose-file", type=Path, help="显式 Compose 文件，默认采用 COMPOSE_FILE 或 compose.yaml")
     snap.add_argument("--project", default="bethere")
     snap.add_argument("--channel-service", help="仅旧 MySQL 部署采集时指定渠道容器名")
     snap.add_argument("--fault-since", type=datetime.fromisoformat, help="按带时区的 ISO-8601 时刻过滤本场 Mock 故障命中")

@@ -4,7 +4,7 @@
 
 [票务驱动](bethere_driver.py)从冻结的 UUIDv4 发起购票，使用同一个原号查订单、按原尝试号付款，也可继续验票并查原回执。每个客户端原号最多一笔 GET 在途，两次查询相隔至少 250 ms，用户付款 HTTP 时限为 5 s，其他 API 保持 4 s。客户端限时及实际收到的 504 分别记录。测试账号和主办方凭据从环境变量读取。为同场的不同观众分别绑定账号和凭据。
 
-在 WSL 用一笔新购票检查服务接线时，先设置 `BETHERE_AUDIENCE_TOKEN` 和 `BETHERE_ORGANIZER_TOKEN`。输出目录须尚未存在。若已有跨批保存的原单，可向 smoke 传入 `--fixture fixture.json`，内容为含 `sessionId`、`requestId` 以及可选 `orderId`、`attemptId`、`checkInNo` 的对象。首次提交、付款及验票前即保存计划，HTTP 实发、状态、时间和原始正文写入 `http.jsonl`。
+快照与冒烟沿用环境中的 `COMPOSE_FILE`，快照也接受显式的 `--compose-file`。在 WSL 用一笔新购票检查服务接线时，先设置 `BETHERE_AUDIENCE_TOKEN` 和 `BETHERE_ORGANIZER_TOKEN`。输出目录须尚未存在。若已有跨批保存的原单，可向 smoke 传入 `--fixture fixture.json`，内容为含 `sessionId`、`requestId` 以及可选 `orderId`、`attemptId`、`checkInNo` 的对象。首次提交、付款及验票前即保存计划，HTTP 实发、状态、时间和原始正文写入 `http.jsonl`。
 
 ```bash
 python3 scripts/eval/bethere_driver.py smoke --base-url http://127.0.0.1:18089 --output results/client

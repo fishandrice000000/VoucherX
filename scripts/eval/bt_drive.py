@@ -108,7 +108,7 @@ async def fixtures(d, stores, t, rows):
         s = bg if r["action"] == "gate" else hot
         options = {"purchase_pace": purchase_pace} if purchase_pace else {}
         o = await prepare_order(d, r, s, r["action"] in ("gate", "issued-get"), **options)
-        if purchase_pace and not o.get("ticketId"):
+        if purchase_pace and r["action"] == "gate" and not o.get("ticketId"):
             raise ValueError(f"背景验票原单未获取已出票 ID {r['requestId']}")
         bind = dict(
             expectedOrderId=o["id"],

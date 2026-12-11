@@ -132,7 +132,11 @@ python3 -B scripts/remote-test/bt_capacity.py --state "$state" init --experiment
 
 现行 AIMD 首次降速需要连续两个窗口发送确认量大于首次裁决量，且最新未结清预占超过 120。每次乘性降速获 Redis 确认后，下一次降速从该次的触发采样开始重新收集 `growth-samples` 个完整窗口。在 `admission_control` 内用 `growthBaselineTick` 找到上次已确认降速的触发采样，用 `growthWindowCount` 取 `windows` 末尾可供降速判断的窗口。基线为 0 表示尚未确认过乘性降速。`decreaseTargetTick` 随写入记录该目标的降速触发采样，其他调速写入记为 0。同轮重试沿用原目标和触发采样。只有回执确认轮次与速率均匹配时才记录 `appliedDecreaseTick`。该值用于核对下一次判断的基线，重试先确认时也可在同轮判断中生效。
 
-核对现行 AIMD 正常放行中的升速时，取 `policyInputPaused=false` 且 `windows` 末尾满 `resume-samples` 个完整窗口的控制轮，默认为两个。各窗 `pending` 均须不超过 60，至少一窗 `rejected > 0`，且 `accepted` 合计不超过 `completed` 合计。合计持平也满足净流条件。目标速率在原生效速率上加 20/s，最高 200/s，以 Redis 回执确认实际生效。暂停恢复仍逐窗核对 `accepted <= completed` 和低占用，固定模式也遵守这一条件。
+沿用方案 A 核对现行 AIMD 正常放行中的升速。取 `policyInputPaused=false` 且 `windows` 末尾满 `resume-samples` 个完整窗口的控制轮，默认为两个。每窗均须满足 `pending <= 60` 与 `accepted <= completed`，且至少一窗 `rejected > 0`。目标速率在原生效速率上加 20/s，最高 200/s，以 Redis 回执确认实际生效。AIMD 和固定模式均逐窗核对预占和发送确认量来判断暂停恢复。
+
+##### 第 50 场的历史升速规则
+
+第 50 场运行的方案 B 对正常升速要求各完整窗口的 `pending <= 60`，至少一窗 `rejected > 0`，且两窗 `accepted` 合计不超过 `completed` 合计。暂停恢复按逐窗条件判断，乘性降速从上次触发采样后累计新窗口。按该场的冻结制品和逐轮 Redis 回执复核。[第 50 场报告](../../eval/bt-002-admission-rate/bt-002-50.md)
 
 ## 环境、故障与原件
 

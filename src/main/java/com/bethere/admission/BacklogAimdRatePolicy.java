@@ -20,9 +20,9 @@ final class BacklogAimdRatePolicy implements AimdRatePolicy {
     }
 
     /**
-     * 达到保护线立即暂停。暂停解除要求完整窗口逐窗低积压且发送确认量不超过首次裁决量。
-     * 乘性降速使用上次触发后重新累计的增长窗口。正常放行时加性升速要求各窗低积压，
-     * 且合计净流入不为正并出现过载拒绝。
+     * 达到保护线立即暂停。乘性降速使用上次确认降速的触发点之后重新累计的增长窗口。
+     * 暂停恢复和正常放行时的加性升速都要求完整窗口逐窗低积压且发送确认量不超过首次裁决量。
+     * 正常放行时还需至少一窗出现过载拒绝才升速。
      * @param currentRate Redis 当前生效速率
      * @param paused 上一份样本的暂停状态
      * @param consecutiveWindows 从旧到新排列的完整窗口
@@ -39,12 +39,11 @@ final class BacklogAimdRatePolicy implements AimdRatePolicy {
         if (newest.pending() >= properties.protectionLimit()) {
             return new Decision(rate, true);
         }
-        var recent = tail(consecutiveWindows, properties.resumeSamples());
-        boolean lowBacklog = recent.size() == properties.resumeSamples()
-                && recent.stream().allMatch(window -> window.pending() <= properties.resumeLimit());
+        var stable = tail(consecutiveWindows, properties.resumeSamples());
+        boolean recovered = stable.size() == properties.resumeSamples() && stable.stream()
+                .allMatch(window -> window.pending() <= properties.resumeLimit()
+                        && window.accepted() <= window.completed());
         if (paused) {
-            boolean recovered = lowBacklog && recent.stream()
-                    .allMatch(window -> window.accepted() <= window.completed());
             return recovered ? new Decision(properties.resumeRate(), false) : new Decision(rate, true);
         }
         if (newest.pending() > properties.warningLimit() && growthWindowCount >= properties.growthSamples()
@@ -53,8 +52,7 @@ final class BacklogAimdRatePolicy implements AimdRatePolicy {
             long reduced = Math.max(properties.minimumRate(), (long) (rate * properties.decreaseFactor()));
             return new Decision(reduced, false, reduced < rate);
         }
-        if (lowBacklog && recent.stream().anyMatch(window -> window.overloadRejections() > 0)
-                && recent.stream().mapToLong(window -> window.accepted() - window.completed()).sum() <= 0) {
+        if (recovered && stable.stream().anyMatch(window -> window.overloadRejections() > 0)) {
             return new Decision(Math.min(properties.maximumRate(), rate + properties.increaseStep()), false);
         }
         return new Decision(rate, false);

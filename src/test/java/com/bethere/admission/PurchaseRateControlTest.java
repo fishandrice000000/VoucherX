@@ -43,7 +43,7 @@ final class PurchaseRateControlTest {
 
     /**
      * 两个高速增长窗口乘性降速，丢回执后重试同轮，积压超过上限后从保守值重开，
-     * 正常放行时在两窗合计净流持平并出现过载拒绝后升速。
+     * 正常放行时，持续取得两个逐窗稳定的窗口且有过载拒绝后升速。
      * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
      */
     @Test
@@ -71,6 +71,8 @@ final class PurchaseRateControlTest {
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 30));
         fixture.sample(101, 90);
         fixture.metrics.recordPurchase(PurchaseEvent.OVERLOAD_REJECTION);
+        fixture.sample(102, 92);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 30));
         fixture.sample(102, 92);
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(10, 40));
     }
@@ -132,7 +134,7 @@ final class PurchaseRateControlTest {
     }
 
     /**
-     * 两个完整窗口确认量固定为 40 和 45。正常放行按合计净流判断升速，仍逐窗检查占用。
+     * 两个完整窗口确认量固定为 40 和 45。各窗占用和净流均满足条件才可因过载拒绝升速。
      * @param scenario 测试报告中的场景名
      * @param firstCompleted 前窗首次裁决量
      * @param lastCompleted 后窗首次裁决量
@@ -143,15 +145,17 @@ final class PurchaseRateControlTest {
      */
     @ParameterizedTest(name = "{0}")
     @CsvSource({
-            "前窗增长且合计持平, 37, 48, 60, 60, 1, 180",
-            "后窗增长且合计持平, 43, 42, 60, 60, 1, 180",
-            "合计净减一笔, 37, 49, 60, 60, 1, 180",
-            "合计净增一笔, 37, 47, 60, 60, 1, 160",
-            "前窗占用超线, 37, 48, 61, 60, 1, 160",
-            "后窗占用超线, 37, 48, 60, 61, 1, 160",
-            "没有过载拒绝, 37, 48, 60, 60, 0, 160"
+            "两窗持平且占用等于恢复线, 40, 45, 60, 60, 1, 180",
+            "两窗均净减, 41, 46, 60, 59, 1, 180",
+            "前窗增长且合计持平, 37, 48, 60, 60, 1, 160",
+            "后窗增长且合计持平, 43, 42, 60, 60, 1, 160",
+            "前窗增长且合计净减一笔, 37, 49, 60, 60, 1, 160",
+            "后窗增长且合计净减一笔, 44, 42, 60, 60, 1, 160",
+            "前窗占用超线, 40, 45, 61, 60, 1, 160",
+            "后窗占用超线, 40, 45, 60, 61, 1, 160",
+            "没有过载拒绝, 40, 45, 60, 60, 0, 160"
     })
-    void increasesOnlyWithLowBacklogDemandAndNonPositiveCombinedFlow(String scenario, long firstCompleted,
+    void increasesOnlyWithLowBacklogDemandAndNonGrowingWindows(String scenario, long firstCompleted,
             long lastCompleted, long firstPending, long lastPending, long rejections, long expectedRate) {
         var policy = policyWithResumeSamples(2);
         var windows = List.of(new Window(firstPending, 40, firstCompleted, rejections),
@@ -160,17 +164,19 @@ final class PurchaseRateControlTest {
     }
 
     /**
-     * 配置使用三个完整窗口，两个窗口的合计即使满足条件也不升速。最新三个窗口满足条件时，
+     * 配置使用三个完整窗口，两个窗口或只有末尾两窗稳定时都不升速。最新三个窗口均稳定时，
      * 更旧的超线窗口不参与判断，步长受最高速率约束。
      */
     @Test
     void increaseUsesOnlyTheConfiguredNumberOfCompleteWindows() {
         var policy = policyWithResumeSamples(3);
         var windows = List.of(new Window(61, 40, 40, 0),
-                new Window(57, 40, 43, 0),
+                new Window(57, 40, 40, 0),
                 new Window(57, 40, 40, 1),
-                new Window(60, 40, 37, 0));
-        assertThat(policy.decide(195, false, windows.subList(1, 3), 2)).isEqualTo(new Decision(195, false));
+                new Window(55, 40, 42, 0));
+        var growingFirst = List.of(new Window(57, 41, 40, 0), windows.get(2), windows.get(3));
+        assertThat(policy.decide(195, false, windows.subList(2, 4), 2)).isEqualTo(new Decision(195, false));
+        assertThat(policy.decide(195, false, growingFirst, 3)).isEqualTo(new Decision(195, false));
         assertThat(policy.decide(195, false, windows, 4)).isEqualTo(new Decision(200, false));
     }
 

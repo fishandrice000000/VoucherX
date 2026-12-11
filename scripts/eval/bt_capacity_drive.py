@@ -496,8 +496,10 @@ async def run(raw, t, args):
         if t.get("final", {}).get("group") == 6:
             deadline = json.loads((out / "run.json").read_text())["stopNs"] + t["final"]["paymentSettleSeconds"] * NS
             await until(deadline)
-            observation = {"deadlineNs": deadline, "atNs": time.time_ns()}
+            observation = {"deadlineNs": deadline, "observedNs": time.time_ns()}
         else:
+            if "final" in t:
+                await until(json.loads((out / "run.json").read_text())["stopNs"] + 30 * NS)
             observation = await issue_commit_window(stores, last_send, issue_observation_seconds(t))
         write_json(
             out / "drain.json",

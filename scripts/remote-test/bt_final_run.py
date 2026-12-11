@@ -38,7 +38,8 @@ def verify_environment(raw, counterpart, runtime, t):
     expected_change = VARIABLE[t["final"]["group"]]
     observed = dict(settings={key: runtime[key] for key in bt_job.REPLAY_SETTINGS},
                     images={key: info["image"] for key, info in runtime["containers"].items()})
-    observed["settings"]["requestedApp"].pop(expected_change, None)
+    observed["settings"]["requestedApp"] = {key: value for key, value in runtime["requestedApp"].items()
+                                               if key != expected_change}
     if t["final"]["group"] == 6:
         if runtime["requestedApp"][expected_change] != (t["arm"] == "B"):
             raise ValueError("Unexpected payment breaker arm")

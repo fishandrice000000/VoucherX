@@ -74,3 +74,23 @@ class FinalRetryTest(unittest.TestCase):
             state = {"005/prerun-a": [{"valid": False}, {"valid": False}, {"valid": True}, {"valid": False}]}
             self.assertTrue(perform(root, 5, "prerun-a", lambda path: self.fail("extra attempt"), state))
             self.assertEqual(len(state["005/prerun-a"]), MAX_ATTEMPTS)
+
+    def test_payment_pair_checks_the_arm_before_removing_it_from_comparison(self):
+        from bt_final_plan import config
+        from bt_final_run import verify_environment
+        from bt_job import REPLAY_SETTINGS
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            pair = root / "pair.json"
+            key = "bethere.breaker.payment-channel.enabled"
+            for arm in "AB":
+                t = config(6, 131701, arm, sample=True)
+                folder = root / arm
+                folder.mkdir()
+                runtime = dict.fromkeys(REPLAY_SETTINGS, None)
+                runtime.update(requestedApp={key: arm == "B"}, masks={}, artifacts={}, containers={},
+                               brokerFlushDiskType="SYNC_FLUSH", mysqlRedoCapacityBytes=256 * 1024**2)
+                verify_environment(folder, pair, runtime, t)
+                self.assertEqual(runtime["requestedApp"], {key: arm == "B"})
+                self.assertTrue((folder / "pair-environment.json").exists())

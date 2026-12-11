@@ -215,7 +215,7 @@ def main():
     parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS, default=(1, 2, 7, 3, 4, 5, 6))
     parser.add_argument("--resume")
     parser.add_argument("--rehearsal-repair", help="Record a facility-only source correction before formal input")
-    parser.add_argument("--repair-group", type=int, choices=VARIABLE,
+    parser.add_argument("--repair-group", type=int, choices=VARIABLE, action="append", default=[],
                         help="Apply a facility repair to an independently invalid experimental group")
     parser.add_argument("--recheck", action="append", default=[],
                         choices=[f"{group:03d}/prerun-{arm}" for group in VARIABLE for arm in "ab"])
@@ -252,10 +252,10 @@ def main():
         if description["revision"] != revision:
             formal_runs = {slot: history for slot, history in state.items()
                            if slot.split("/")[1][:1].isdigit() and any("path" in row for row in history)}
-            if args.repair_group is None:
+            if not args.repair_group:
                 allowed = not formal_runs
             else:
-                affected = f"{args.repair_group:03d}/"
+                affected = tuple(f"{group:03d}/" for group in args.repair_group)
                 allowed = not any(key.startswith(affected) and any(row.get("valid") for row in history)
                                   for key, history in formal_runs.items())
             if not args.rehearsal_repair or not allowed:

@@ -68,7 +68,7 @@ def config(group, seed, arm, sample=False, calibration=False):
                      pollAfterPayment=False)
     t["fixtures"].update(quantity=100000, buckets=1 if group == 4 and arm == "A" else 128,
                          omitBuckets=group == 4 and arm == "B")
-    if group == 4:
+    if group in (4, 5, 6):
         t["final"]["socketMode"] = "kernel-source"
     if group == 5:
         t["app"]["bethere.eval.front-reads"] = arm == "A"

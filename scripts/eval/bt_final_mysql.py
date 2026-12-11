@@ -23,7 +23,7 @@ WITH boundaries AS (
     FROM performance_schema.events_statements_history_long
 )
 SELECT JSON_OBJECT('digest',h.DIGEST,'sql',h.DIGEST_TEXT,'count',COUNT(*),
-                   'pool',a.ATTR_VALUE,'tagged',h.SQL_TEXT LIKE '%/* bt-final-entry */%',
+                   'pool',a.ATTR_VALUE,'tagged',MAX(h.SQL_TEXT LIKE '%/* bt-final-entry */%'),
                    'firstTimer',MIN(h.TIMER_START),'lastTimer',MAX(h.TIMER_START))
 FROM boundaries b
 JOIN performance_schema.events_statements_history_long h ON h.TIMER_START >= b.started AND h.TIMER_START < b.ended

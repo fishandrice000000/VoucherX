@@ -92,8 +92,9 @@ def component(raw, name):
 def perform(root, group, slot, action, state, collect_before_retry=False, recheck=False):
     key = f"{group:03d}/{slot}"
     history = state.setdefault(key, [])
-    if history and ((history[-1].get("valid") and not recheck) or len(history) >= MAX_ATTEMPTS):
-        return history[-1]["valid"]
+    accepted = any(attempt.get("valid") for attempt in history)
+    if (accepted and not recheck) or len(history) >= MAX_ATTEMPTS:
+        return accepted
     parent = root / identity(group)
     parent.mkdir(exist_ok=True)
     for attempt in range(len(history) + 1, MAX_ATTEMPTS + 1):

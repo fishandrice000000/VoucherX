@@ -67,3 +67,10 @@ class FinalRetryTest(unittest.TestCase):
             rows = list(arrivals(config(group, 131702, "B")))
             self.assertEqual(sum(r["phase"] == "formal" and r["action"] == action for r in rows), expected)
             self.assertEqual(len({r["requestId"] for r in rows}), len(rows))
+
+    def test_an_optional_calibration_recheck_preserves_an_earlier_valid_receipt(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = {"005/prerun-a": [{"valid": False}, {"valid": False}, {"valid": True}, {"valid": False}]}
+            self.assertTrue(perform(root, 5, "prerun-a", lambda path: self.fail("extra attempt"), state))
+            self.assertEqual(len(state["005/prerun-a"]), MAX_ATTEMPTS)

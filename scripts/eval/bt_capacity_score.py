@@ -7,7 +7,8 @@ import math
 
 import bt_consumer_resources as consumers
 import bt_mock
-from bt_plan import EXPERIMENT_B, accounts, capacity_segments, credential_identity, experiment_b_admission
+from bt_plan import (EXPERIMENT_B, accounts, capacity_segments, credential_identity, experiment_b_admission,
+                     experiment_b_long)
 from bt_score import MS, NS, accepted_original, body, db_ns, distribution, in_window
 
 WINDOW = 30
@@ -459,6 +460,115 @@ def experiment_b_rejections(s, submits):
     return reasons, anomalies, counts
 
 
+def audit_admission_control(s, warm, rejects):
+    """按一次控制轮的应用日志核对完整轨迹和 Lua 调速回执。"""
+    config = experiment_b_admission(s.trial["capacity"]["admissionProfile"])
+    max_credit = config["bethere.admission.token-capacity"] * 1000
+    limit = s.trial["capacity"]["limit"]
+    mode = s.trial["arm"]
+    ticks = s.event["admission_control"]
+    faults = []
+    ticks_during_input = 0
+    hard_samples = 0
+    paused_publications = 0
+    peak = 0
+    updates = Counter()
+    prior_tick = 0
+    prior_time = None
+    successful = None
+
+    def measures(row):
+        return (isinstance(row, dict) and set(row) == {"pending", "accepted", "completed", "rejected"}
+                and all(type(value) is int and value >= 0 for value in row.values()))
+
+    for row in ticks:
+        seq, at, detail, publications = (row.get(k) for k in ("tick", "observedNs", "detail", "publications"))
+        if (type(seq) is not int or seq != prior_tick + 1 or type(at) is not int
+                or prior_time is not None and at < prior_time or at > row["atNs"] or row.get("mode") != mode
+                or not isinstance(detail, dict) or not isinstance(publications, list)
+                or type(row.get("paused")) is not bool or type(row.get("recoveryRequired")) is not bool):
+            faults.append(seq)
+            continue
+        prior_tick, prior_time = seq, at
+        during = warm <= at < s.stop
+        ticks_during_input += during
+        status = detail.get("outcome")
+        if status not in ("published", "sample_failed", "sample_expired", "redis_unconfirmed",
+                          "redis_read_expired", "publish_expired", "previous_expired_at_publish"):
+            faults.append(seq)
+        if status != "sample_failed":
+            sample = detail.get("sample")
+            if not measures(sample):
+                faults.append(seq)
+            elif during:
+                peak = max(peak, sample["pending"])
+                hard_samples += detail.get("hardProtection") is True
+        publish_at = at
+        for publication in publications:
+            if (type(publication.get("atNs")) is not int or not publish_at <= publication["atNs"] <= row["atNs"]
+                    or publication.get("validUntilNs") != at + 5 * NS
+                    or type(publication.get("paused")) is not bool):
+                faults.append(seq)
+            else:
+                publish_at = publication["atNs"]
+                paused_publications += warm <= publish_at < s.stop and publication["paused"]
+        if status == "published" and (not publications or publications[-1]["paused"] != row["paused"]):
+            faults.append(seq)
+        if "rate" in detail:
+            rate, round_no = detail["rate"], detail.get("round")
+            windows = detail.get("windows")
+            if (type(rate) is not int or not (limit if mode == "fixed" else 10) <= rate <= limit
+                    or type(round_no) is not int or round_no < 1
+                    or type(detail.get("targetPaused")) is not bool or type(detail.get("policyInputPaused")) is not bool
+                    or type(detail.get("targetRate")) is not int or type(detail.get("policyInputRate")) is not int
+                    or type(detail.get("policyInputRound")) is not int
+                    or not isinstance(windows, list) or not all(measures(window) for window in windows)
+                    or successful is not None and (round_no - successful[0] not in (0, 1)
+                                                   or round_no == successful[0] and rate != successful[1])):
+                faults.append(seq)
+            else:
+                successful = (round_no, rate)
+        target = detail.get("writeTarget")
+        receipt = detail.get("writeReceipt")
+        if receipt is not None:
+            kind = receipt.get("kind")
+            credit, credit_at = receipt.get("creditMilli"), receipt.get("creditAtMs")
+            if (not isinstance(target, dict) or type(target.get("retry")) is not bool
+                    or kind not in ("changed", "initialized", "retained") or type(receipt.get("round")) is not int
+                    or type(receipt.get("rate")) is not int or type(receipt.get("confirmedNs")) is not int
+                    or not at <= receipt["confirmedNs"] <= row["atNs"]
+                    or ("round" in detail and (receipt["round"], receipt["rate"]) != (detail["round"], detail["rate"]))
+                    or (credit is None) != (credit_at is None)
+                    or credit is not None and (type(credit) is not int or not 0 <= credit <= max_credit
+                                               or type(credit_at) is not int or credit_at <= 0)):
+                faults.append(seq)
+            else:
+                updates[kind] += 1
+        elif target is not None and status != "redis_unconfirmed":
+            faults.append(seq)
+    if (not ticks or not ticks_during_input or successful is None or ticks[0].get("observedNs", warm) >= warm
+            or (prior_time or 0) < s.stop or faults):
+        s.problem("experiment-b-controller-evidence", len(ticks), faults[:20])
+
+    # 入口已有独立的快照拒绝原因。交叉匹配 Redis 真正未放行的原号，排除旧占用重放。
+    paused = defaultdict(set)
+    for event in s.event["admission_paused"]:
+        paused[event["requestId"]].add(event["reason"])
+    rejected = Counter()
+    for rid, reason in rejects.items():
+        if reason == "admission":
+            tags = paused[rid]
+            if tags not in ({"stale"}, {"backlog"}):
+                s.problem("experiment-b-admission-pause-reason", rid, sorted(tags))
+            else:
+                rejected.update(tags)
+    s.extra["experimentBController"] = dict(ticks=len(ticks), inputTicks=ticks_during_input,
+                                            hardProtectionSamples=hard_samples, sampledPendingPeak=peak,
+                                            pausedPublications=paused_publications, writes=dict(updates),
+                                            pauseRejections=dict(rejected))
+    return peak
+
+
 def audit(s, rows):
     c = s.trial["capacity"]
     stage, rate = c["stage"], c["rate"]
@@ -481,6 +591,8 @@ def audit(s, rows):
     check_dispatch_schedule(s, submits)
     segments = window_metrics(rows, submits, rejects, s.begin, s.end, s.stop, warmup_start=warm)
     pending = collect_samples(s, segments)
+    if experiment_b_long(s.trial):
+        pending = max(pending, audit_admission_control(s, warm, rejects))
     formal = [w for w in segments if w["phase"] == "formal"]
     cpu_windows(s, formal)
     formal_entry = Counter()
@@ -524,8 +636,11 @@ def audit(s, rows):
 
     # 有效但吞吐不足、准入保护或付款拒绝由性能判定；业务仍按真实受理、实收和最终裁决核对。
     if stage != "calibration":
+        sampled_pauses = sum(w["samples"]["paused"]["peak"] == 1 for w in segments)
+        if experiment_b_long(s.trial):
+            sampled_pauses = max(sampled_pauses, int(s.extra["experimentBController"]["pausedPublications"] > 0))
         s.threshold("capacity-protection-trips", int(pending >= 500) + reason_counts["admission"]
-                    + sum(w["samples"]["paused"]["peak"] == 1 for w in segments), 0)
+                    + sampled_pauses, 0)
         s.threshold("capacity-payment-rejections", len(payment_rejections), 0)
         s.threshold("capacity-unresolved-payment", len(payment_unknown), 0)
         for name in ("entry-all", "entry-accepted", "visible-lock-success", "first-payment-to-issue-ms",

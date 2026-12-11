@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import uuid
 from pathlib import Path
 
@@ -72,6 +73,11 @@ CAPACITY_STAGES = ("reference", "calibration", "coarse", "fine", "boundary", "st
 EXPERIMENT_B = "experiment-b"
 EXPERIMENT_B_ARCHIVE = "bt-002-admission-rate"
 EXPERIMENT_B_AIMD_240 = "aimd-240"
+EXPERIMENT_B_LONG = "long-v1"
+EXPERIMENT_B_LONG_ORDER = (("fixed", 131701), ("aimd", 131701), ("aimd", 131702), ("fixed", 131702))
+EXPERIMENT_B_LONG_STAGES = ((2, (100, 120, 140, 160, 180, 200)),
+                            (4, (120, 150, 160, 200, 210, 240)),
+                            (4, (160, 180, 200, 220, 240, 260)))
 EXPERIMENT_B_SEGMENTS = (
     (-90, 45, 90, 1, "warmup"), (-45, 45, 135, 1, "warmup"),
     (0, 30, 130, 1, "formal"), (30, 90, 250, 1, "formal"), (120, 60, 220, 1, "formal"),
@@ -81,6 +87,7 @@ LEGACY_ADMISSION_DEFAULTS = {
     "bethere.admission.initial-rate": 200, "bethere.admission.fixed-rate": 210,
     "bethere.admission.maximum-rate": 300, "bethere.admission.warning-limit": 90,
     "bethere.admission.increase-step": 20, "bethere.admission.decrease-factor": 0.7,
+    "bethere.admission.token-capacity": 100, "bethere.admission.sample-delay": "PT0.5S",
 }
 EXPERIMENT_B_ADMISSION = {
     "bethere.admission.initial-rate": 180, "bethere.admission.fixed-rate": 180,
@@ -346,6 +353,15 @@ def experiment_b_admission(admission_profile=None):
     """按冻结档位读取准入值，历史配对沿用原配置。"""
     if admission_profile is None:
         return dict(EXPERIMENT_B_ADMISSION)
+    if admission_profile == EXPERIMENT_B_LONG:
+        return {
+            **EXPERIMENT_B_ADMISSION,
+            "bethere.admission.increase-step": 20,
+            "bethere.admission.decrease-factor": 0.80,
+            "bethere.admission.token-capacity": 50,
+            "bethere.admission.sample-delay": "PT0.25S",
+            "bethere.admission.warning-limit": 120,
+        }
     if admission_profile != EXPERIMENT_B_AIMD_240:
         raise ValueError("未知的健康实验 B 准入档位")
     return {
@@ -356,22 +372,49 @@ def experiment_b_admission(admission_profile=None):
     }
 
 
-def experiment_b_trial(arm, number, *, admission_profile=None):
+def experiment_b_long_segments(seed):
+    """冻结两段均匀预热、十组独立洗牌的正式窗和均匀低谷。"""
+    mix = random.Random(f"long-v1/{seed}/blocks")
+    segments = [(-90, 45, 120, 1, "warmup"), (-45, 45, 160, 1, "warmup")]
+    start = 0
+    for cycles, original in EXPERIMENT_B_LONG_STAGES:
+        for _ in range(cycles):
+            rates = list(original)
+            mix.shuffle(rates)
+            segments.extend((start + 5 * i, 5, rate, 1, "formal") for i, rate in enumerate(rates))
+            start += 30
+    return (*segments, (start, 60, 80, 1, "valley"))
+
+
+def experiment_b_long(t):
+    return t.get("capacity", {}).get("admissionProfile") == EXPERIMENT_B_LONG
+
+
+def experiment_b_trial(arm, number, *, admission_profile=None, seed=131701):
     """冻结健康 B 的独立试次，策略与归档编号不参与输入身份。"""
     if arm not in ("fixed", "aimd") or type(number) is not int or not 37 <= number <= 9999:
         raise ValueError("健康实验 B 的策略或归档编号无效")
     admission = experiment_b_admission(admission_profile)
-    if admission_profile is not None and (arm != "aimd" or number < 41):
-        raise ValueError("新默认值只用于 41 号起的单场 AIMD 复测")
+    if admission_profile == EXPERIMENT_B_LONG:
+        if number < 42 or (arm, seed) not in EXPERIMENT_B_LONG_ORDER:
+            raise ValueError("健康长窗仅支持两个冻结种子及 42 号起的试次")
+    elif seed != 131701 or (admission_profile is not None and (arm != "aimd" or number < 41)):
+        raise ValueError("旧健康 B 只使用首个冻结种子，240/s 档为 41 号起的单场 AIMD")
     t = capacity_trial("coarse", 180, number, run_profile=FAST_RUN_PROFILE)
-    t.update(trial=number, arm=arm, fault=dict(kind="none", start=0, duration=0))
+    t.update(trial=number, arm=arm, seed=seed, fault=dict(kind="none", start=0, duration=0))
     t["app"] = {"bethere.eval.probes": "true", "bethere.eval.lock-pacing": "false", "bethere.admission.mode": arm}
     limit = admission["bethere.admission.fixed-rate" if arm == "fixed" else "bethere.admission.maximum-rate"]
-    t["capacity"].update(stage=EXPERIMENT_B, rate=220, limit=limit,
-                         purchaseSegments=[list(segment) for segment in EXPERIMENT_B_SEGMENTS])
+    long_run = admission_profile == EXPERIMENT_B_LONG
+    segments = experiment_b_long_segments(seed) if long_run else EXPERIMENT_B_SEGMENTS
+    rate = 186 if long_run else 220
+    t["capacity"].update(stage=EXPERIMENT_B, rate=rate, limit=limit,
+                         purchaseSegments=[list(segment) for segment in segments])
     if admission_profile is not None:
         t["capacity"]["admissionProfile"] = admission_profile
-    t["load"]["purchasePerSecond"] = 220  # 正式窗的平均需求，逐窗输入见 purchaseSegments。
+    t["load"]["purchasePerSecond"] = rate  # 正式窗的平均需求，逐窗输入见 purchaseSegments。
+    if long_run:
+        t["load"]["formalSeconds"] = 300
+        t["app"]["bethere.eval.admission-decisions"] = "true"
     return t
 
 
@@ -380,7 +423,8 @@ def validate_capacity_trial(t):
     try:
         params = t["capacity"]
         if params["stage"] == EXPERIMENT_B:
-            expected = experiment_b_trial(t["arm"], params["number"], admission_profile=params.get("admissionProfile"))
+            expected = experiment_b_trial(t["arm"], params["number"], admission_profile=params.get("admissionProfile"),
+                                          seed=t["seed"])
         else:
             expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"],
                                       async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"],
@@ -393,6 +437,8 @@ def validate_capacity_trial(t):
 
 def capacity_account_offset(t):
     c = t["capacity"]
+    if experiment_b_long(t):
+        return (42 + t["seed"] - 131701) * 1_000_000
     if c["stage"] == EXPERIMENT_B:
         return 37_000_000
     return 0 if c["stage"] == "reference" else c["number"] * 1_000_000
@@ -452,10 +498,14 @@ def rational_count(seconds, numerator, denominator):
 def capacity_arrivals(t):
     def purchase():
         index = 0
+        micro = random.Random(f"long-v1/{t['seed']}/arrivals") if experiment_b_long(t) else None
         for start, seconds, numerator, denominator, phase in capacity_segments(t):
-            for i in range(rational_count(seconds, numerator, denominator)):
-                offset = start * 1_000_000 + i * denominator * 1_000_000 // numerator
-                yield make_row(t, "purchase", index, offset, phase)
+            count = rational_count(seconds, numerator, denominator)
+            offsets = (sorted(micro.randrange(5_000_000) for _ in range(count))
+                       if micro is not None and phase == "formal"
+                       else (i * denominator * 1_000_000 // numerator for i in range(count)))
+            for offset in offsets:
+                yield make_row(t, "purchase", index, start * 1_000_000 + offset, phase)
                 index += 1
 
     def gate():

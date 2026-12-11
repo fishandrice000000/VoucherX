@@ -13,8 +13,8 @@ from bt_archive import FileHashes, transfer_files, verify_transfer
 from bt_capacity import (EVAL, MOCK, ORIGIN, PLATFORM, RECEIPT, ROUND, archive_for, arrival_fingerprint,
                          check_receipt, collect_files, dependencies_match, identity, local, orphan_manifest, read,
                          recount, verdict, wait_for_exit, write, worker)
-from bt_job import digest, mysql_redo_matches
-from bt_plan import FAST_RUN_PROFILE, arrivals, capacity_trial
+from bt_job import REPLAY_IMAGES, REPLAY_SETTINGS, digest, experiment_b_environment, mysql_redo_matches
+from bt_plan import EXPERIMENT_B_LONG, FAST_RUN_PROFILE, arrivals, capacity_trial
 
 
 def descriptor(stage="coarse", rate=150):
@@ -22,6 +22,45 @@ def descriptor(stage="coarse", rate=150):
 
 
 class CapacityArchiveTest(unittest.TestCase):
+    def test_long_series_keeps_one_frozen_fingerprint_per_seed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            raw = path / "raw"
+            raw.mkdir()
+            state = path / "state"
+            local_args = dict(state=state, first_number=42, start_coarse=False, reviewed_reference=None,
+                              experiment_b_long=True)
+            with patch("bt_capacity.EXPERIMENT_B_RAW", raw), patch("bt_capacity.revision", return_value="b" * 40):
+                local(Namespace(command="init", **local_args))
+                fingerprints = []
+                for mode, seed in (("fixed", 131701), ("aimd", 131701), ("aimd", 131702), ("fixed", 131702)):
+                    frozen = local(Namespace(command="freeze", **local_args))
+                    self.assertEqual((mode, seed), (frozen["trial"]["arm"], frozen["trial"]["seed"]))
+                    fingerprints.append(frozen["arrivalFingerprint"])
+                    data = read(state / "series.json")
+                    data["pending"] = None
+                    data["history"].append(dict(trial=frozen["trial"], verdict="pass", released=True))
+                    write(state / "series.json", data)
+                self.assertEqual("complete", local(Namespace(command="next", **local_args))["status"])
+            self.assertEqual(EXPERIMENT_B_LONG, data["experimentBAdmissionProfile"])
+            self.assertEqual(fingerprints[0], fingerprints[1])
+            self.assertEqual(fingerprints[2], fingerprints[3])
+            self.assertNotEqual(fingerprints[0], fingerprints[2])
+            self.assertEqual(dict(zip(("131701", "131702"), fingerprints[::2])), data["pairArrivalFingerprints"])
+
+    def test_long_series_normalizes_roster_digest_only(self):
+        base = dict.fromkeys(REPLAY_SETTINGS)
+        base.update(requestedApp={"bethere.admission.mode": "fixed"},
+                    masks=dict.fromkeys((*REPLAY_IMAGES, "platform", "proxy"), "4"),
+                    containers={name: {"image": name} for name in REPLAY_IMAGES},
+                    credentialRoster=dict(audienceAccounts=77780, accountIdsSha256="a"))
+        varied = dict(base, credentialRoster=dict(audienceAccounts=77780, accountIdsSha256="b"),
+                      requestedApp={"bethere.admission.mode": "aimd"})
+        self.assertNotEqual(experiment_b_environment(base), experiment_b_environment(varied))
+        frozen = experiment_b_environment(base, multiple_seeds=True)
+        self.assertEqual(frozen, experiment_b_environment(varied, multiple_seeds=True))
+        self.assertNotEqual(frozen, experiment_b_environment(dict(varied, platformCpuCount=4), multiple_seeds=True))
+
     def test_replay_keeps_original_input_number_and_reserves_independent_archive_number(self):
         source = capacity_trial("stable", 130, 18)
         rows = list(arrivals(source))[:2]

@@ -1,16 +1,24 @@
 """从已归档的有效判定选择 BeThere 容量基线的下一场。"""
 
-from bt_plan import CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, capacity_trial, experiment_b_trial, working_rate
+from bt_plan import (CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, EXPERIMENT_B_LONG, EXPERIMENT_B_LONG_ORDER,
+                     capacity_trial, experiment_b_trial, working_rate)
 
 
 def next_experiment_b(history, first_number, *, admission_profile=None):
-    """按冻结档位选择原配对或新单场，确认实发后只接受每侧一次。"""
-    arms = ("fixed", "aimd") if admission_profile is None else ("aimd",)
+    """按冻结档位选择健康场序列，确认实发后只接受每侧一次。"""
+    if admission_profile == EXPERIMENT_B_LONG:
+        order = EXPERIMENT_B_LONG_ORDER
+    else:
+        order = tuple((arm, 131701) for arm in (("fixed", "aimd") if admission_profile is None else ("aimd",)))
+
+    def planned(index, number):
+        arm, seed = order[index]
+        return experiment_b_trial(arm, number, admission_profile=admission_profile, seed=seed)
+
     index = 0
     status = "ready"
     for number, row in enumerate(history, first_number):
-        if status != "ready" or row["trial"] != experiment_b_trial(arms[index], number,
-                                                                   admission_profile=admission_profile):
+        if status != "ready" or row["trial"] != planned(index, number):
             raise ValueError(f"健康实验 B 的检查点顺序不符 {number}")
         verdict = row["verdict"]
         if verdict == "invalid":
@@ -20,12 +28,11 @@ def next_experiment_b(history, first_number, *, admission_profile=None):
             status = "safety-stop"
         elif verdict in ("pass", "performance-fail", "payment-overload"):
             index += 1
-            if index == len(arms):
+            if index == len(order):
                 status = "complete"
         else:
             raise ValueError(f"未知试次判定 {verdict}")
-    trial = (experiment_b_trial(arms[index], first_number + len(history), admission_profile=admission_profile)
-             if status == "ready" else None)
+    trial = planned(index, first_number + len(history)) if status == "ready" else None
     return dict(status=status, trial=trial)
 
 

@@ -26,7 +26,7 @@ ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
-from bt_plan import (BATCHES, COUNTS, EXPERIMENT_B, FAST_RUN_PROFILE,
+from bt_plan import (BATCHES, COUNTS, EXPERIMENT_B, EXPERIMENT_B_LONG, FAST_RUN_PROFILE,
                      LEGACY_ADMISSION_DEFAULTS, MATRIX, NORMAL_RUN_KINDS, PAYMENT_HTTP_TIMEOUT_MS,
                      PAYMENT_TIMEOUT_KEY, accounts, active_run_profile, credential_identity, experiment_b_admission, http_timeouts,
                      outbox_trial, rest_after_deploy_seconds, trial_config)
@@ -100,6 +100,12 @@ def until(fn, child=None, timeout=90):
             err = exc
         time.sleep(0.15)
     raise TimeoutError(f"等待接线就绪超时 {err}")
+
+
+def admission_probe_ready(path):
+    """只读核实隔离平台已开始写逐轮控制证据。"""
+    with path.open(encoding="utf-8") as log:
+        return any('"event":"admission_control"' in line for line in log)
 
 
 def stop(proc):
@@ -340,12 +346,16 @@ def replay_environment(runtime):
                 images={key: runtime["containers"][key]["image"] for key in REPLAY_IMAGES})
 
 
-def experiment_b_environment(runtime):
-    """保留配对共用的实际资源、拓扑和镜像，去除部署身份与准入模式。"""
+def experiment_b_environment(runtime, *, multiple_seeds=False):
+    """保留系列共用的资源、拓扑和镜像。多种子时由逐场评分独立核对账号摘要。"""
     observed = replay_environment(runtime)
     observed["settings"]["requestedApp"] = {
         key: value for key, value in runtime["requestedApp"].items() if key != "bethere.admission.mode"
     }
+    if multiple_seeds:
+        observed["settings"]["credentialRoster"] = {
+            "audienceAccounts": runtime["credentialRoster"]["audienceAccounts"]
+        }
     observed["images"] = {key: item["image"] for key, item in runtime["containers"].items()}
     observed["masks"] = {key: runtime["masks"][key] for key in (*observed["images"], "platform", "proxy")}
     return observed
@@ -541,8 +551,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     admission_profile = t.get("capacity", {}).get("admissionProfile")
     if experiment_b:
         admission = experiment_b_admission(admission_profile)
-        # 原配对重放时沿用其冻结值，新档位直接验证制品的默认值。
-        admission_overrides = admission if admission_profile is None else {}
+        # 历史短窗沿用其冻结值，长窗直接验证制品默认值。
+        admission_overrides = {} if admission_profile == EXPERIMENT_B_LONG else admission
     else:
         admission_overrides = LEGACY_ADMISSION_DEFAULTS
     props = {**admission_overrides, **requested_app}
@@ -743,6 +753,8 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 for key, value in expected_admission.items():
                     if str(platform_settings["settings"].get(key)) != str(value):
                         raise RuntimeError(f"平台准入实际配置与基线冻结值不符 {key}")
+                if admission_profile == EXPERIMENT_B_LONG:
+                    until(lambda: admission_probe_ready(raw / "platform.log"), platform, timeout=5)
                 deployed_mock = output(*compose, "exec", "-T", "mock-channel", "sha256sum",
                                        "/srv/channel.jar", timeout=10).split()[0]
                 if deployed_mock != runtime["artifacts"][mock_jar.name]:
@@ -762,7 +774,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             runtime["topology"] = output("lscpu", "-e=CPU,CORE,SOCKET,ONLINE")
             write(raw / "runtime.json", runtime)
             if experiment_b:
-                observed = experiment_b_environment(runtime)
+                observed = experiment_b_environment(runtime, multiple_seeds=admission_profile == EXPERIMENT_B_LONG)
                 if pair_environment.is_file():
                     if json.loads(pair_environment.read_text()) != observed:
                         raise RuntimeError("健康实验 B 的资源、拓扑或镜像与固定侧不同，尚未发流")

@@ -29,9 +29,9 @@ from bt_capacity_artifacts import prepare, prepare_broker, require_source_lock
 from bt_capacity_review import payment_overload
 from bt_capacity_sequence import next_experiment_b, next_trial
 import bt_job
-from bt_plan import (CAPACITY_ARCHIVE, CAPACITY_VERSION, EXPERIMENT_B, EXPERIMENT_B_AIMD_240,
+from bt_plan import (CAPACITY_ARCHIVE, CAPACITY_VERSION, EXPERIMENT_B, EXPERIMENT_B_AIMD_240, EXPERIMENT_B_LONG,
                      EXPERIMENT_B_ARCHIVE, FAST_RUN_PROFILE,
-                     PAYMENT_TIMEOUT_KEY, arrivals, validate_capacity_trial)
+                     PAYMENT_TIMEOUT_KEY, arrivals, experiment_b_long, validate_capacity_trial)
 
 ROUND = "round"
 RAW = ROOT / "eval" / CAPACITY_ARCHIVE / "raw"
@@ -553,7 +553,9 @@ def dependencies_match(folder, descriptor, receipt):
                 or archived_arrival_fingerprint(raw) != fingerprint):
             problems.append("experiment-b-input-mismatch")
         environment = available(raw, "pair-environment.json", None)
-        if not environment or environment != bt_job.experiment_b_environment(runtime):
+        if not environment or environment != bt_job.experiment_b_environment(
+            runtime, multiple_seeds=experiment_b_long(descriptor["trial"]),
+        ):
             problems.append("experiment-b-environment-mismatch")
         if "brokerImage" in build:
             broker = build["brokerImage"]
@@ -812,14 +814,17 @@ def local(args):
                         firstNumber=args.first_number, history=[], pending=None, artifacts=None,
                         mysqlRedoCapacityBytes=bt_job.DEFAULT_REDO_CAPACITY_BYTES, runProfile=FAST_RUN_PROFILE)
             followup = getattr(args, "experiment_b_aimd_240", False)
-            if getattr(args, "experiment_b", False) or followup:
-                first_allowed, count = (41, 1) if followup else (37, 2)
+            long_run = getattr(args, "experiment_b_long", False)
+            if getattr(args, "experiment_b", False) or followup or long_run:
+                first_allowed, count = (42, 4) if long_run else (41, 1) if followup else (37, 2)
                 reserved = range(args.first_number, args.first_number + count)
                 if (args.state.resolve() == STATE.resolve() or not first_allowed <= args.first_number <= 10000 - count
                         or any((EXPERIMENT_B_RAW / f"bt-002-{n}").exists() for n in reserved)):
                     raise ValueError(f"健康实验 B 需要独立 --state 目录及 {count} 个可用的连续归档号")
                 info["experimentB"] = True
-                if followup:
+                if long_run:
+                    info["experimentBAdmissionProfile"] = EXPERIMENT_B_LONG
+                elif followup:
                     info["experimentBAdmissionProfile"] = EXPERIMENT_B_AIMD_240
             if args.start_coarse:
                 if args.state.resolve() == STATE.resolve() or (RAW / f"bt-000-{args.first_number:03}").exists():
@@ -882,9 +887,14 @@ def local(args):
                     pending["startCoarse"] = True
                 if experiment_b:
                     fingerprint = arrival_fingerprint(arrivals(t))
-                    if info.get("arrivalFingerprint", fingerprint) != fingerprint:
+                    if info.get("experimentBAdmissionProfile") == EXPERIMENT_B_LONG:
+                        fingerprints = info.setdefault("pairArrivalFingerprints", {})
+                        expected = fingerprints.setdefault(str(t["seed"]), fingerprint)
+                    else:
+                        expected = info.setdefault("arrivalFingerprint", fingerprint)
+                    if expected != fingerprint:
                         raise ValueError("健康实验 B 的配对输入不一致")
-                    info["arrivalFingerprint"] = pending["arrivalFingerprint"] = fingerprint
+                    pending["arrivalFingerprint"] = fingerprint
                 if archive_for(pending).exists():
                     raise ValueError("子批次编号已归档，先核对基线检查点")
                 write(args.state / (identity(pending) + ".json"), pending)
@@ -957,6 +967,7 @@ def main():
     origin.add_argument("--start-coarse", action="store_true", help="从 150/s 恒定新购票独立启动")
     origin.add_argument("--experiment-b", action="store_true", help="仅运行一对健康固定与 AIMD 对照")
     origin.add_argument("--experiment-b-aimd-240", action="store_true", help="仅运行一场健康 AIMD 240/s 上限复测")
+    origin.add_argument("--experiment-b-long", action="store_true", help="按两种子正反序运行四场健康长窗")
     review = commands.add_parser("review-reference", help="只读复核已归档的参照失败")
     review.add_argument("directory", type=Path)
     for name in ("next", "freeze", "launch", "status", "stop", "collect", "retry-reference"):

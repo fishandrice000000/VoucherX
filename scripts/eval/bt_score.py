@@ -13,7 +13,7 @@ import sys
 import bt_mock
 from bethere_ledger import (CHANNEL, OUTCOME_PLATFORM, OUTCOME_SETTING, OUTCOME_STORE, PLATFORM, clock_check,
                             outcome_status, payable_orders, verify)
-from bt_plan import FAST_RUN_PROFILE, active_run_profile, issue_observation_seconds, payment_post
+from bt_plan import FAST_RUN_PROFILE, active_run_profile, experiment_b_long, issue_observation_seconds, payment_post
 
 NS = 1_000_000_000
 MS = 1_000_000
@@ -176,6 +176,8 @@ class Round:
                 self.arrived_ns[aid] = e["atNs"]
             elif name != "http_finished":
                 if not self.capacity or name in CAPACITY_EVENTS:
+                    self.event[name].append(e)
+                elif name in ("admission_control", "admission_paused") and experiment_b_long(self.trial):
                     self.event[name].append(e)
                 if not self.capacity or name in CAPACITY_REQUEST_EVENTS:
                     self.event_by_request[str(e.get("requestId", e.get("businessId")))][name].append(e)

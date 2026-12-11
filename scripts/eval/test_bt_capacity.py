@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from bt_capacity_score import audit, check_dispatch_schedule, experiment_b_rejections, growth, window_metrics
 from bt_capacity_sequence import next_experiment_b, next_trial
-from bt_plan import (FAST_RUN_PROFILE, accounts, arrivals, capacity_trial, experiment_b_trial, trial_config,
-                     validate_capacity_trial)
+from bt_plan import (EXPERIMENT_B_AIMD_240, FAST_RUN_PROFILE, accounts, arrivals, capacity_trial, experiment_b_trial,
+                     trial_config, validate_capacity_trial)
 from bt_score import NS
 from bt_score_environment import expected_settings
 from bt_score_sampling import capacity_samples, coverage
@@ -44,6 +44,25 @@ class PlanTest(unittest.TestCase):
         aimd["capacity"]["purchaseSegments"][1][0] += 1
         with self.assertRaises(ValueError):
             validate_capacity_trial(aimd)
+
+    def test_experiment_b_aimd_240_reuses_inputs_and_preserves_old_scoring_configuration(self):
+        old = experiment_b_trial("aimd", 40)
+        followup = experiment_b_trial("aimd", 41, admission_profile=EXPERIMENT_B_AIMD_240)
+        validate_capacity_trial(followup)
+        self.assertEqual(old["app"], followup["app"])
+        self.assertEqual(accounts(old), accounts(followup))
+        for previous, current in zip(arrivals(old), arrivals(followup), strict=True):
+            self.assertEqual(previous, current)
+        before, after = expected_settings(old), expected_settings(followup)
+        self.assertEqual({
+            "bethere.admission.maximum-rate": (200, 240),
+            "bethere.admission.increase-step": (10, 20),
+            "bethere.admission.decrease-factor": (0.75, 0.70),
+        }, {key: (value, after[key]) for key, value in before.items() if value != after[key]})
+        with self.assertRaises(ValueError):
+            validate_capacity_trial(dict(old, capacity=dict(old["capacity"], admissionProfile=EXPERIMENT_B_AIMD_240)))
+        with self.assertRaises(ValueError):
+            experiment_b_trial("fixed", 41, admission_profile=EXPERIMENT_B_AIMD_240)
 
     def test_reference_reuses_all_legacy_arrivals_and_accounts(self):
         baseline = capacity_trial("reference", 150, 1)
@@ -144,6 +163,22 @@ class SequenceTest(unittest.TestCase):
             self.assertEqual({"status": status, "trial": None}, next_experiment_b(history, 37))
         startup = [dict(trial=fixed, verdict="invalid", released=False)]
         self.assertEqual(experiment_b_trial("fixed", 38), next_experiment_b(startup, 37)["trial"])
+
+    def test_experiment_b_aimd_240_runs_one_arm_and_only_retries_before_release(self):
+        def select(history):
+            return next_experiment_b(history, 41, admission_profile=EXPERIMENT_B_AIMD_240)
+
+        aimd = select([])["trial"]
+        self.assertEqual(("aimd", 41), (aimd["arm"], aimd["capacity"]["number"]))
+        for verdict, released, status in (("pass", True, "complete"), ("performance-fail", True, "complete"),
+                                          ("payment-overload", True, "complete"), ("invalid", True, "measurement-stop"),
+                                          ("invalid", None, "measurement-stop"), ("safety-fail", True, "safety-stop")):
+            with self.subTest(verdict=verdict, released=released):
+                self.assertEqual(dict(status=status, trial=None),
+                                 select([dict(trial=aimd, verdict=verdict, released=released)]))
+        startup = select([dict(trial=aimd, verdict="invalid", released=False)])
+        self.assertEqual("ready", startup["status"])
+        self.assertEqual(experiment_b_trial("aimd", 42, admission_profile=EXPERIMENT_B_AIMD_240), startup["trial"])
 
     def test_invalid_round_retries_and_stable_failure_restarts_three_passes(self):
         self.start()

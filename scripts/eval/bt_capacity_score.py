@@ -7,7 +7,7 @@ import math
 
 import bt_consumer_resources as consumers
 import bt_mock
-from bt_plan import EXPERIMENT_B, EXPERIMENT_B_ADMISSION, accounts, capacity_segments, credential_identity
+from bt_plan import EXPERIMENT_B, accounts, capacity_segments, credential_identity, experiment_b_admission
 from bt_score import MS, NS, accepted_original, body, db_ns, distribution, in_window
 
 WINDOW = 30
@@ -321,6 +321,7 @@ def collect_samples(s, segments):
     index = 0
     max_pending = 0
     experiment_b = s.trial["capacity"]["stage"] == EXPERIMENT_B
+    admission = experiment_b_admission(s.trial["capacity"].get("admissionProfile")) if experiment_b else {}
     opening = None
     last_round = None
     for r in s.rows("app-samples.jsonl"):
@@ -359,7 +360,7 @@ def collect_samples(s, segments):
                         for k, v in r.items()}
         arm_max = s.trial["capacity"]["limit"]
         if experiment_b and s.trial["arm"] == "aimd":
-            arm_min = EXPERIMENT_B_ADMISSION["bethere.admission.minimum-rate"]
+            arm_min = admission["bethere.admission.minimum-rate"]
             if not r["rate"] or any(not arm_min <= rate <= arm_max for rate in r["rate"]):
                 s.problem("experiment-b-actual-aimd-rate", w["phase"], w["index"], sorted(set(r["rate"])))
         elif not r["rate"] or any(rate != arm_max for rate in r["rate"]):
@@ -367,7 +368,7 @@ def collect_samples(s, segments):
         if experiment_b:
             w["samples"]["rate"]["observedCounts"] = dict(sorted(Counter(r["rate"]).items()))
     if experiment_b:
-        if not opening or opening["rate"] != EXPERIMENT_B_ADMISSION["bethere.admission.initial-rate"] or opening["round"] != 1:
+        if not opening or opening["rate"] != admission["bethere.admission.initial-rate"] or opening["round"] != 1:
             s.problem("experiment-b-opening-redis-rate", opening)
         s.extra["experimentBAdmissionOpening"] = opening
     return max_pending

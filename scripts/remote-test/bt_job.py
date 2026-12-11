@@ -26,9 +26,9 @@ ROOT = HERE.parents[1]
 EVAL = ROOT / "scripts/eval"
 sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
-from bt_plan import (BATCHES, COUNTS, EXPERIMENT_B, EXPERIMENT_B_ADMISSION, FAST_RUN_PROFILE,
+from bt_plan import (BATCHES, COUNTS, EXPERIMENT_B, FAST_RUN_PROFILE,
                      LEGACY_ADMISSION_DEFAULTS, MATRIX, NORMAL_RUN_KINDS, PAYMENT_HTTP_TIMEOUT_MS,
-                     PAYMENT_TIMEOUT_KEY, accounts, active_run_profile, credential_identity, http_timeouts,
+                     PAYMENT_TIMEOUT_KEY, accounts, active_run_profile, credential_identity, experiment_b_admission, http_timeouts,
                      outbox_trial, rest_after_deploy_seconds, trial_config)
 from bt_observe import api
 import bt_consumer_resources as consumers
@@ -538,8 +538,14 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     use_otel = bool(t["otelRatio"])
     profile = ["--profile", "otel"] if use_otel else []
     experiment_b = t.get("capacity", {}).get("stage") == EXPERIMENT_B
-    # 历史矩阵与容量回放保留原准入配置。健康 B 直接验证新制品的默认值。
-    props = dict(requested_app) if experiment_b else {**LEGACY_ADMISSION_DEFAULTS, **requested_app}
+    admission_profile = t.get("capacity", {}).get("admissionProfile")
+    if experiment_b:
+        admission = experiment_b_admission(admission_profile)
+        # 原配对重放时沿用其冻结值，新档位直接验证制品的默认值。
+        admission_overrides = admission if admission_profile is None else {}
+    else:
+        admission_overrides = LEGACY_ADMISSION_DEFAULTS
+    props = {**admission_overrides, **requested_app}
     props.update(
         {
             "bethere.eval.credentials-file": str(state / "auth.tsv"),
@@ -729,7 +735,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 runtime["pids"][k] = pid
             if "capacity" in t:
                 runtime["procStatClockTicks"] = os.sysconf("SC_CLK_TCK")
-                expected_admission = dict(EXPERIMENT_B_ADMISSION) if experiment_b else {
+                expected_admission = dict(admission) if experiment_b else {
                     "bethere.admission." + name: requested_app["bethere.admission." + name]
                     for name in ("fixed-rate", "token-capacity", "protection-limit")
                 }
@@ -761,7 +767,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                     if json.loads(pair_environment.read_text()) != observed:
                         raise RuntimeError("健康实验 B 的资源、拓扑或镜像与固定侧不同，尚未发流")
                 else:
-                    if t["arm"] != "fixed":
+                    if t["arm"] != "fixed" and admission_profile is None:
                         raise RuntimeError("健康实验 B 缺少固定侧的运行环境回执，尚未发流")
                     frozen_environment = pair_environment.with_suffix(".tmp")
                     write(frozen_environment, observed)

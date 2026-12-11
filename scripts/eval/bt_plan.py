@@ -71,6 +71,7 @@ GATE_FIXTURE_QUANTITY = 10_000
 CAPACITY_STAGES = ("reference", "calibration", "coarse", "fine", "boundary", "stable", "normal", "overload")
 EXPERIMENT_B = "experiment-b"
 EXPERIMENT_B_ARCHIVE = "bt-002-admission-rate"
+EXPERIMENT_B_AIMD_240 = "aimd-240"
 EXPERIMENT_B_SEGMENTS = (
     (-90, 45, 90, 1, "warmup"), (-45, 45, 135, 1, "warmup"),
     (0, 30, 130, 1, "formal"), (30, 90, 250, 1, "formal"), (120, 60, 220, 1, "formal"),
@@ -341,15 +342,35 @@ def capacity_trial(stage, rate, number, candidate=None, *, async_confirmation=Tr
     return t
 
 
-def experiment_b_trial(arm, number):
+def experiment_b_admission(admission_profile=None):
+    """按冻结档位读取准入值，历史配对沿用原配置。"""
+    if admission_profile is None:
+        return dict(EXPERIMENT_B_ADMISSION)
+    if admission_profile != EXPERIMENT_B_AIMD_240:
+        raise ValueError("未知的健康实验 B 准入档位")
+    return {
+        **EXPERIMENT_B_ADMISSION,
+        "bethere.admission.maximum-rate": 240,
+        "bethere.admission.increase-step": 20,
+        "bethere.admission.decrease-factor": 0.70,
+    }
+
+
+def experiment_b_trial(arm, number, *, admission_profile=None):
     """冻结健康 B 的独立试次，策略与归档编号不参与输入身份。"""
     if arm not in ("fixed", "aimd") or type(number) is not int or not 37 <= number <= 9999:
         raise ValueError("健康实验 B 的策略或归档编号无效")
+    admission = experiment_b_admission(admission_profile)
+    if admission_profile is not None and (arm != "aimd" or number < 41):
+        raise ValueError("新默认值只用于 41 号起的单场 AIMD 复测")
     t = capacity_trial("coarse", 180, number, run_profile=FAST_RUN_PROFILE)
     t.update(trial=number, arm=arm, fault=dict(kind="none", start=0, duration=0))
     t["app"] = {"bethere.eval.probes": "true", "bethere.eval.lock-pacing": "false", "bethere.admission.mode": arm}
-    t["capacity"].update(stage=EXPERIMENT_B, rate=220, limit=180 if arm == "fixed" else 200,
+    limit = admission["bethere.admission.fixed-rate" if arm == "fixed" else "bethere.admission.maximum-rate"]
+    t["capacity"].update(stage=EXPERIMENT_B, rate=220, limit=limit,
                          purchaseSegments=[list(segment) for segment in EXPERIMENT_B_SEGMENTS])
+    if admission_profile is not None:
+        t["capacity"]["admissionProfile"] = admission_profile
     t["load"]["purchasePerSecond"] = 220  # 正式窗的平均需求，逐窗输入见 purchaseSegments。
     return t
 
@@ -359,7 +380,7 @@ def validate_capacity_trial(t):
     try:
         params = t["capacity"]
         if params["stage"] == EXPERIMENT_B:
-            expected = experiment_b_trial(t["arm"], params["number"])
+            expected = experiment_b_trial(t["arm"], params["number"], admission_profile=params.get("admissionProfile"))
         else:
             expected = capacity_trial(params["stage"], params["rate"], params["number"], params["candidate"],
                                       async_confirmation=PAYMENT_TIMEOUT_KEY in t["load"],

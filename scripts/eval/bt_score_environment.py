@@ -5,9 +5,9 @@ from bisect import bisect_right
 import bt_mock
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
-from bt_plan import (EXPERIMENT_B, EXPERIMENT_B_ADMISSION, FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY,
+from bt_plan import (EXPERIMENT_B, FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY,
                      LEGACY_ADMISSION_DEFAULTS, LEGACY_MATRIX, NORMAL_RUN_KINDS, PAYMENT_TIMEOUT_KEY,
-                     accounts, credential_identity, fast_gate_fixtures, http_timeouts, payment_post,
+                     accounts, credential_identity, experiment_b_admission, fast_gate_fixtures, http_timeouts, payment_post,
                      rest_after_deploy_seconds)
 from bt_score import MS, NS, body, delta_ms, in_window, distribution
 
@@ -118,7 +118,7 @@ def expected_settings(trial, requested_app=None, *, order_outcomes=False):
         if "bethere.purchase.handoff" in requested_app:
             expected["bethere.purchase.handoff"] = requested_app["bethere.purchase.handoff"]
     if trial.get("capacity", {}).get("stage") == EXPERIMENT_B:
-        expected.update(EXPERIMENT_B_ADMISSION)
+        expected.update(experiment_b_admission(trial["capacity"].get("admissionProfile")))
     expected.update({k: v for k, v in trial["app"].items() if not k.startswith("bethere.eval.")})
     return expected
 

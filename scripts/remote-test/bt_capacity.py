@@ -29,7 +29,8 @@ from bt_capacity_artifacts import prepare, prepare_broker, require_source_lock
 from bt_capacity_review import payment_overload
 from bt_capacity_sequence import next_experiment_b, next_trial
 import bt_job
-from bt_plan import (CAPACITY_ARCHIVE, CAPACITY_VERSION, EXPERIMENT_B, EXPERIMENT_B_ARCHIVE, FAST_RUN_PROFILE,
+from bt_plan import (CAPACITY_ARCHIVE, CAPACITY_VERSION, EXPERIMENT_B, EXPERIMENT_B_AIMD_240,
+                     EXPERIMENT_B_ARCHIVE, FAST_RUN_PROFILE,
                      PAYMENT_TIMEOUT_KEY, arrivals, validate_capacity_trial)
 
 ROUND = "round"
@@ -810,12 +811,16 @@ def local(args):
             info = dict(version=CAPACITY_VERSION, revision=revision(clean=True), series=secrets.token_hex(6),
                         firstNumber=args.first_number, history=[], pending=None, artifacts=None,
                         mysqlRedoCapacityBytes=bt_job.DEFAULT_REDO_CAPACITY_BYTES, runProfile=FAST_RUN_PROFILE)
-            if getattr(args, "experiment_b", False):
-                reserved = range(args.first_number, args.first_number + 2)
-                if (args.state.resolve() == STATE.resolve() or not 37 <= args.first_number <= 9998
+            followup = getattr(args, "experiment_b_aimd_240", False)
+            if getattr(args, "experiment_b", False) or followup:
+                first_allowed, count = (41, 1) if followup else (37, 2)
+                reserved = range(args.first_number, args.first_number + count)
+                if (args.state.resolve() == STATE.resolve() or not first_allowed <= args.first_number <= 10000 - count
                         or any((EXPERIMENT_B_RAW / f"bt-002-{n}").exists() for n in reserved)):
-                    raise ValueError("健康实验 B 需要独立 --state 目录及两个可用的连续归档号")
+                    raise ValueError(f"健康实验 B 需要独立 --state 目录及 {count} 个可用的连续归档号")
                 info["experimentB"] = True
+                if followup:
+                    info["experimentBAdmissionProfile"] = EXPERIMENT_B_AIMD_240
             if args.start_coarse:
                 if args.state.resolve() == STATE.resolve() or (RAW / f"bt-000-{args.first_number:03}").exists():
                     raise ValueError("直接摸底必须指定独立 --state 目录及未占用的首号")
@@ -846,7 +851,8 @@ def local(args):
 
         def select():
             if experiment_b:
-                return next_experiment_b(info["history"], info["firstNumber"])
+                return next_experiment_b(info["history"], info["firstNumber"],
+                                         admission_profile=info.get("experimentBAdmissionProfile"))
             return next_trial(info["history"], info["firstNumber"], **options)
 
         proposed = select()
@@ -950,6 +956,7 @@ def main():
     origin.add_argument("--reviewed-reference", type=Path)
     origin.add_argument("--start-coarse", action="store_true", help="从 150/s 恒定新购票独立启动")
     origin.add_argument("--experiment-b", action="store_true", help="仅运行一对健康固定与 AIMD 对照")
+    origin.add_argument("--experiment-b-aimd-240", action="store_true", help="仅运行一场健康 AIMD 240/s 上限复测")
     review = commands.add_parser("review-reference", help="只读复核已归档的参照失败")
     review.add_argument("directory", type=Path)
     for name in ("next", "freeze", "launch", "status", "stop", "collect", "retry-reference"):

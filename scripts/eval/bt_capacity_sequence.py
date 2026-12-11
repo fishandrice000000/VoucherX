@@ -3,13 +3,14 @@
 from bt_plan import CAPACITY_MAX_RATE, CAPACITY_MIN_RATE, CAPACITY_RATES, capacity_trial, experiment_b_trial, working_rate
 
 
-def next_experiment_b(history, first_number):
-    """固定侧在前，确认实发后只接受每侧一次。"""
-    arms = ("fixed", "aimd")
+def next_experiment_b(history, first_number, *, admission_profile=None):
+    """按冻结档位选择原配对或新单场，确认实发后只接受每侧一次。"""
+    arms = ("fixed", "aimd") if admission_profile is None else ("aimd",)
     index = 0
     status = "ready"
     for number, row in enumerate(history, first_number):
-        if status != "ready" or row["trial"] != experiment_b_trial(arms[index], number):
+        if status != "ready" or row["trial"] != experiment_b_trial(arms[index], number,
+                                                                   admission_profile=admission_profile):
             raise ValueError(f"健康实验 B 的检查点顺序不符 {number}")
         verdict = row["verdict"]
         if verdict == "invalid":
@@ -23,7 +24,8 @@ def next_experiment_b(history, first_number):
                 status = "complete"
         else:
             raise ValueError(f"未知试次判定 {verdict}")
-    trial = experiment_b_trial(arms[index], first_number + len(history)) if status == "ready" else None
+    trial = (experiment_b_trial(arms[index], first_number + len(history), admission_profile=admission_profile)
+             if status == "ready" else None)
     return dict(status=status, trial=trial)
 
 

@@ -13,7 +13,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param warningLimit 考虑乘性降速的积压线
  * @param resumeLimit 恢复线，包含该值
  * @param resumeSamples 恢复及加速所需的连续完整窗口数
- * @param growthSamples 降速所需的连续增长窗口数
+ * @param growthSamples 每次乘性降速所需的连续增长窗口数，已用于上次降速的窗口不能重复使用
  * @param minimumRate AIMD 最低速率
  * @param maximumRate AIMD 最高速率
  * @param resumeRate 从暂停重开时采用的保守速率
@@ -50,7 +50,7 @@ record PurchaseAdmissionProperties(Mode mode, Duration sampleDelay, Duration sam
      * @param warningLimit 降速积压线
      * @param resumeLimit 恢复积压线
      * @param resumeSamples 连续稳定窗口数
-     * @param growthSamples 连续增长窗口数
+     * @param growthSamples 每次乘性降速所需的连续增长窗口数
      * @param minimumRate 最低每秒补充量
      * @param maximumRate 最高每秒补充量
      * @param resumeRate 暂停后的恢复速率

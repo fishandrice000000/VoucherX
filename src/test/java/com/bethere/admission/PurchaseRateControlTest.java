@@ -9,6 +9,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -17,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -70,12 +72,72 @@ final class PurchaseRateControlTest {
     }
 
     /**
-     * 逐轮回执区分第一次降速结果未知和同轮确认，并保留规则实际使用的连续窗口。
-     * @throws ResultUnavailableException 模拟依赖不能按顺序返回采样或调速结果
+     * 首次降速及后续降速都恰好需要配置数量的增长窗口。降速后的首个间隔从触发采样开始。
+     * @param growthSamples 每次降速所需的完整增长窗口数
+     * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
+     */
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2, 3 })
+    void waitsForExactlyTheConfiguredNumberOfNewGrowthWindows(int growthSamples) throws ResultUnavailableException {
+        var fixture = new Fixture(true, growthSamples);
+        fixture.loseFirstDecreaseReceipt = false;
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        assertThat(fixture.paused()).isFalse();
+
+        int accepted = 60;
+        for (int i = 1; i <= growthSamples; i++) {
+            fixture.sample(++accepted, 0);
+            assertThat(fixture.applied.get().tokensPerSecond()).isEqualTo(i < growthSamples ? 100 : 50);
+        }
+        for (int i = 1; i <= growthSamples; i++) {
+            fixture.sample(++accepted, 0);
+            assertThat(fixture.applied.get().tokensPerSecond()).isEqualTo(i < growthSamples ? 50 : 25);
+        }
+        for (int i = 1; i <= growthSamples; i++) {
+            fixture.sample(++accepted, 0);
+            assertThat(fixture.applied.get().tokensPerSecond()).isEqualTo(i < growthSamples ? 25 : 12);
+        }
+        assertThat(fixture.adjustments.get()).isEqualTo(3);
+    }
+
+    /**
+     * 降速后的窗口必须连续净增长。中间持平时，之后要重新取得两段增长。
+     * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
      */
     @Test
-    void recordsDecisionWindowAndBalanceWhenConfirmingAnUnknownWrite() throws ResultUnavailableException {
+    void aNonGrowingWindowInterruptsTheNewGrowthSequence() throws ResultUnavailableException {
         var fixture = new Fixture();
+        fixture.loseFirstDecreaseReceipt = false;
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(50, 0);
+        fixture.sample(60, 0);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(7, 100));
+        fixture.sample(65, 0);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(8, 50));
+
+        fixture.sample(70, 0);
+        fixture.sample(73, 3);
+        fixture.sample(78, 3);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(8, 50));
+        fixture.sample(83, 3);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 25));
+    }
+
+    /**
+     * 首次写入结果未知时，同轮确认沿用最初的降速触发点，原窗口及真实账本余额均可取证。
+     * @param alreadyApplied 首次未知写入是否已在 Redis 生效
+     * @throws ResultUnavailableException 模拟依赖不能按顺序返回采样或调速结果
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void recordsDecisionWindowAndBalanceWhenConfirmingAnUnknownWrite(boolean alreadyApplied)
+            throws ResultUnavailableException {
+        var fixture = new Fixture();
+        fixture.applyBeforeLostReceipt = alreadyApplied;
         var events = new ArrayList<Map<String, Object>>();
         var probe = mock(ExperimentProbe.class, invocation -> {
             Object[] raw = invocation.getRawArguments();
@@ -96,21 +158,93 @@ final class PurchaseRateControlTest {
         fixture.sample(50, 0);
         fixture.sample(85, 0);
         fixture.sample(90, 0);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(8, 50));
+        assertThat(fixture.adjustments.get()).isEqualTo(2);
+        fixture.sample(95, 0);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 25));
 
-        assertThat(events).hasSize(6);
+        assertThat(events).hasSize(7);
         assertThat(events.get(4).get("tick")).isEqualTo(5L);
         var sent = (Map<?, ?>) events.get(4).get("detail");
         assertThat(sent.get("outcome")).isEqualTo("redis_unconfirmed");
+        assertThat(sent.get("growthBaselineTick")).isEqualTo(0L);
+        assertThat(sent.get("growthWindowCount")).isEqualTo(2);
+        assertThat(sent.get("decreaseTargetTick")).isEqualTo(5L);
+        assertThat(sent.get("appliedDecreaseTick")).isNull();
         assertThat(sent.get("writeTarget")).isEqualTo(Map.of("round", 8L, "rate", 50L, "retry", false));
         assertThat(sent.get("writeReceipt")).isNull();
-        assertThat(sent.get("windows")).isEqualTo(java.util.List.of(
+        assertThat(sent.get("windows")).isEqualTo(List.of(
                 Map.of("pending", 50L, "accepted", 50L, "completed", 0L, "rejected", 0L),
                 Map.of("pending", 85L, "accepted", 35L, "completed", 0L, "rejected", 0L)));
         var confirmed = (Map<?, ?>) events.get(5).get("detail");
+        assertThat(confirmed.get("growthBaselineTick")).isEqualTo(5L);
+        assertThat(confirmed.get("growthWindowCount")).isEqualTo(1);
+        assertThat(confirmed.get("appliedDecreaseTick")).isEqualTo(5L);
         assertThat(confirmed.get("writeTarget")).isEqualTo(Map.of("round", 8L, "rate", 50L, "retry", true));
         var receipt = (Map<?, ?>) confirmed.get("writeReceipt");
-        assertThat(receipt.get("kind")).isEqualTo("retained");
+        assertThat(receipt.get("kind")).isEqualTo(alreadyApplied ? "retained" : "changed");
         assertThat(receipt.get("creditMilli")).isEqualTo(2040L);
+        var next = (Map<?, ?>) events.get(6).get("detail");
+        assertThat(next.get("growthBaselineTick")).isEqualTo(5L);
+        assertThat(next.get("growthWindowCount")).isEqualTo(2);
+        assertThat(next.get("appliedDecreaseTick")).isEqualTo(7L);
+    }
+
+    /**
+     * 降速后的增长采样中断时，保留原快照，并在下一份完整读数上重建窗口基线。
+     * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
+     */
+    @Test
+    void failedSampleBreaksTheGrowthSequenceAfterADecrease() throws ResultUnavailableException {
+        var fixture = new Fixture();
+        fixture.loseFirstDecreaseReceipt = false;
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(50, 0);
+        fixture.sample(65, 0);
+        fixture.sample(70, 0);
+
+        AdmissionSnapshot previous = fixture.control.latestSnapshot().orElseThrow();
+        when(fixture.requests.totals()).thenThrow(new QueryTimeoutException("测试中断采样"));
+        fixture.control.sampleAndAdjust();
+        assertThat(fixture.control.latestSnapshot()).contains(previous);
+        fixture.time.updateAndGet(now -> now.plusSeconds(1));
+        fixture.sample(75, 0);
+        fixture.sample(80, 0);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(8, 50));
+        fixture.sample(85, 0);
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 25));
+    }
+
+    /**
+     * 首降后的第一个窗口到达硬保护线时，在等待 Redis 调速账本前暂停新预占。积压稳定后按原条件恢复。
+     * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
+     */
+    @Test
+    void hardProtectionStillPausesImmediatelyAfterADecrease() throws ResultUnavailableException {
+        var fixture = new Fixture();
+        fixture.loseFirstDecreaseReceipt = false;
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(50, 0);
+        fixture.sample(65, 0);
+        assertThat(fixture.paused()).isFalse();
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(8, 50));
+
+        when(fixture.rates.current()).thenAnswer(call -> {
+            assertThat(fixture.paused()).isTrue();
+            return Optional.of(fixture.applied.get());
+        }).thenAnswer(call -> Optional.of(fixture.applied.get()));
+        fixture.sample(100, 0);
+        assertThat(fixture.paused()).isTrue();
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(8, 50));
+        fixture.sample(100, 90);
+        assertThat(fixture.paused()).isTrue();
+        fixture.sample(100, 90);
+        assertThat(fixture.paused()).isFalse();
+        assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(9, 30));
     }
 
     /**
@@ -208,6 +342,10 @@ final class PurchaseRateControlTest {
         private final AtomicInteger adjustments = new AtomicInteger();
         /** 调速写入前只执行一次的测试同步点。 */
         private final AtomicReference<Runnable> beforeApply = new AtomicReference<>();
+        /** 首次降到 50/s 时是否模拟回执未知。 */
+        private boolean loseFirstDecreaseReceipt = true;
+        /** 首次降速回执未知时，是否已实际应用该轮。 */
+        private boolean applyBeforeLostReceipt = true;
         /** 测试里的调速存储。 */
         private final RedisRateLimitStore rates = mock(RedisRateLimitStore.class);
         /** 测试直接触发的调速任务。 */
@@ -227,6 +365,16 @@ final class PurchaseRateControlTest {
          * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
          */
         Fixture(boolean adaptive) throws ResultUnavailableException {
+            this(adaptive, 2);
+        }
+
+        /**
+         * 装配指定调速模式和降速窗口数。
+         * @param adaptive 是否使用 AIMD
+         * @param growthSamples 每次降速所需的完整增长窗口数
+         * @throws ResultUnavailableException 模拟依赖没有按预定顺序给出回答
+         */
+        Fixture(boolean adaptive, int growthSamples) throws ResultUnavailableException {
             var clock = mock(Clock.class);
             when(clock.instant()).thenAnswer(call -> time.get());
             var redis = new RedisPurchaseProperties("redis://fixture", Duration.ofSeconds(1), 100, 10,
@@ -234,7 +382,7 @@ final class PurchaseRateControlTest {
             var config = new PurchaseAdmissionProperties(
                     adaptive ? PurchaseAdmissionProperties.Mode.AIMD : PurchaseAdmissionProperties.Mode.FIXED,
                     Duration.ofSeconds(1), Duration.ofSeconds(4),
-                    100, 60, 20, 2, 2, 10, 200, 30, 10, 0.5);
+                    100, 60, 20, 2, growthSamples, 10, 200, 30, 10, 0.5);
             when(rates.current()).thenAnswer(call -> Optional.of(applied.get()));
             when(rates.apply(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
                 Runnable hook = beforeApply.getAndSet(null);
@@ -245,10 +393,14 @@ final class PurchaseRateControlTest {
                 AppliedRate before = applied.get();
                 adjustments.incrementAndGet();
                 if (target.round() > before.round()) {
-                    applied.set(target);
-                    if (target.round() == 8 && target.tokensPerSecond() == 50) {
+                    if (loseFirstDecreaseReceipt && target.round() == 8 && target.tokensPerSecond() == 50) {
+                        loseFirstDecreaseReceipt = false;
+                        if (applyBeforeLostReceipt) {
+                            applied.set(target);
+                        }
                         throw new ResultUnavailableException(new IllegalStateException("第 8 轮回执丢失"));
                     }
+                    applied.set(target);
                 } else {
                     assertThat(target).isEqualTo(before);
                 }

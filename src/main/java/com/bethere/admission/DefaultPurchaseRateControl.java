@@ -59,8 +59,8 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
     private volatile AdmissionSnapshot current;
     /** 上一份可用于构造完整窗口的采样基线。 */
     private Sample previous;
-    /** 已发出但此前未确认的绝对速率目标。 */
-    private AppliedRate unconfirmed;
+    /** 已发出但此前未确认的绝对速率目标及其降速触发点。 */
+    private RateTarget unconfirmed;
     /** 等待连续恢复样本或确认重开速率时保持暂停。 */
     private boolean paused = true;
     /** 硬保护或过期后用保守速率重开。 */
@@ -73,8 +73,10 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
     /** 仅在冻结试次明确启用时保存每次控制判断。 */
     @Value("${bethere.eval.admission-decisions:false}")
     private boolean recordDecisions;
-    /** 同一进程内的连续取证序号，覆盖提前退出和未知回执。 */
-    private long evidenceSequence;
+    /** 同一进程内的连续采样序号，覆盖提前退出和未知回执。 */
+    private long sampleTick;
+    /** 最近一次确认的乘性降速由哪轮采样触发，尚未降速时为零。 */
+    private long growthBaselineTick;
 
     /**
      * 装配调速依赖并校验 AIMD 初始速率。
@@ -106,7 +108,7 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
         this.metrics = metrics;
     }
 
-    /** 采集完整样本，确认调速目标，并在同一处整体发布入口快照。 */
+    /** 为每次采样编号，确认调速目标，并在同一处整体发布入口快照。 */
     @Scheduled(fixedDelayString = "${bethere.admission.sample-delay}")
     @Override
     public synchronized void sampleAndAdjust() {
@@ -114,11 +116,12 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
             return;
         }
         Instant observed = clock.instant();
+        sampleTick++;
         if (!recordDecisions || experiment == null) {
             decide(observed, null);
             return;
         }
-        var evidence = new DecisionEvidence(++evidenceSequence);
+        var evidence = new DecisionEvidence(sampleTick);
         try {
             decide(observed, evidence);
         } finally {
@@ -130,7 +133,8 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
     }
 
     /**
-     * 采集并执行一次原有调速判断，取证启用时保留进入策略的完整窗口及实际发布。
+     * 采集并执行一次调速判断。降速只使用最近一次已确认降速的触发采样之后形成的窗口。
+     * 取证启用时保留策略输入、降速基线和实际发布。
      * @param observed 本次采样开始时刻
      * @param evidence 本轮取证容器，普通运行时为空
      */
@@ -180,15 +184,20 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
                 expired = true;
             }
             long rate = applied.map(AppliedRate::tokensPerSecond).orElse((long) redis.tokensPerSecond());
+            // 触发采样结束了旧窗口，也为下一个完整窗口提供起点。
+            int growthWindowCount = (int) Math.min(windows.size(), sampleTick - growthBaselineTick);
             if (evidence != null) {
                 evidence.detail.put("policyInputRate", rate);
                 evidence.detail.put("policyInputRound", applied.map(AppliedRate::round).orElse(0L));
                 evidence.detail.put("policyInputPaused", paused);
+                evidence.detail.put("growthBaselineTick", growthBaselineTick);
+                evidence.detail.put("growthWindowCount", growthWindowCount);
                 evidence.detail.put("windows", windows.stream().map(window -> Map.of("pending", window.pending(),
                         "accepted", window.accepted(), "completed", window.completed(), "rejected",
                         window.overloadRejections())).toList());
             }
-            Decision decision = properties.adaptive() ? policy.decide(rate, paused, List.copyOf(windows))
+            Decision decision = properties.adaptive()
+                    ? policy.decide(rate, paused, List.copyOf(windows), growthWindowCount)
                     : fixedDecision(sample);
             if (paused && !recoveryRequired && !decision.paused() && properties.adaptive()) {
                 decision = new Decision(rate, false);
@@ -198,8 +207,9 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
                 evidence.detail.put("targetPaused", decision.paused());
             }
             if (applied.isEmpty() || (!retried && decision.tokensPerSecond() != rate)) {
-                unconfirmed = new AppliedRate(Math.incrementExact(applied.map(AppliedRate::round).orElse(0L)),
+                var target = new AppliedRate(Math.incrementExact(applied.map(AppliedRate::round).orElse(0L)),
                         decision.tokensPerSecond());
+                unconfirmed = new RateTarget(target, decision.multiplicativeDecrease() ? sampleTick : 0L);
                 applied = Optional.of(confirmTarget(evidence, false));
             }
             AppliedRate effective = applied.orElseThrow();
@@ -359,19 +369,26 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
     }
 
     /**
-     * 重试原轮次及原目标，收到确认后释放待确认项。
+     * 提交待确认的绝对速率目标，重试沿用同一轮次。Redis 确认该次乘性降速实际生效后，
+     * 以最初触发写入的采样为新的降速基线。收到可信回执后释放待确认项。
      * @param evidence 当前取证容器，未启用时为空
      * @param retry 本次调用是否尝试确认先前结果未知的写入
      * @return Redis 实际已应用的配置
      * @throws ResultUnavailableException 这次仍未能取得确认
      */
     private AppliedRate confirmTarget(DecisionEvidence evidence, boolean retry) throws ResultUnavailableException {
+        RateTarget target = unconfirmed;
         if (evidence != null) {
-            evidence.detail.put("writeTarget", Map.of("round", unconfirmed.round(), "rate",
-                    unconfirmed.tokensPerSecond(), "retry", retry));
+            evidence.detail.put("writeTarget", Map.of("round", target.rate().round(), "rate",
+                    target.rate().tokensPerSecond(), "retry", retry));
+            evidence.detail.put("decreaseTargetTick", target.decreaseTick());
         }
-        var update = rates.apply(unconfirmed);
+        var update = rates.apply(target.rate());
         unconfirmed = null;
+        if (target.decreaseTick() != 0L && update.effective().equals(target.rate())) {
+            growthBaselineTick = target.decreaseTick();
+            mark(evidence, "appliedDecreaseTick", growthBaselineTick);
+        }
         if (evidence != null) {
             var write = new LinkedHashMap<String, Object>();
             write.put("confirmedNs", nanos(clock.instant()));
@@ -418,6 +435,14 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
             this.tick = tick;
             detail.put("outcome", "interrupted");
         }
+    }
+
+    /**
+     * 保留待确认的 Redis 绝对速率目标和最初触发降速的采样。
+     * @param rate 待应用的轮次和速率
+     * @param decreaseTick 乘性降速触发采样的序号，其他写入为零
+     */
+    private record RateTarget(AppliedRate rate, long decreaseTick) {
     }
 
     /**

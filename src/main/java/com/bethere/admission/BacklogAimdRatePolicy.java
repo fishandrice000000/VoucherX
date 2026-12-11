@@ -20,14 +20,15 @@ final class BacklogAimdRatePolicy implements AimdRatePolicy {
     }
 
     /**
-     * 应用硬保护、滞回、乘性下降和加性增长规则。
+     * 应用硬保护、滞回、乘性下降和加性增长规则。只有降速需要重新收集上次触发点之后的完整窗口。
      * @param currentRate Redis 当前生效速率
      * @param paused 上一份样本的暂停状态
      * @param consecutiveWindows 从旧到新排列的完整窗口
+     * @param growthWindowCount 最近连续窗口中可用于降速的窗口数
      * @return 本窗口的目标速率和暂停状态
      */
     @Override
-    public Decision decide(long currentRate, boolean paused, List<Window> consecutiveWindows) {
+    public Decision decide(long currentRate, boolean paused, List<Window> consecutiveWindows, int growthWindowCount) {
         long rate = Math.clamp(currentRate, properties.minimumRate(), properties.maximumRate());
         if (consecutiveWindows.isEmpty()) {
             return new Decision(rate, paused);
@@ -43,10 +44,11 @@ final class BacklogAimdRatePolicy implements AimdRatePolicy {
         if (paused) {
             return recovered ? new Decision(properties.resumeRate(), false) : new Decision(rate, true);
         }
-        var growing = tail(consecutiveWindows, properties.growthSamples());
-        if (newest.pending() > properties.warningLimit() && growing.size() == properties.growthSamples()
-                && growing.stream().allMatch(window -> window.accepted() > window.completed())) {
-            return new Decision(Math.max(properties.minimumRate(), (long) (rate * properties.decreaseFactor())), false);
+        if (newest.pending() > properties.warningLimit() && growthWindowCount >= properties.growthSamples()
+                && tail(consecutiveWindows, properties.growthSamples()).stream()
+                        .allMatch(window -> window.accepted() > window.completed())) {
+            long reduced = Math.max(properties.minimumRate(), (long) (rate * properties.decreaseFactor()));
+            return new Decision(reduced, false, reduced < rate);
         }
         if (recovered && stable.stream().anyMatch(window -> window.overloadRejections() > 0)) {
             return new Decision(Math.min(properties.maximumRate(), rate + properties.increaseStep()), false);

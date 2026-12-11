@@ -4,6 +4,8 @@
 
 [健康实验 B](bt-002-37-40.md)对照固定 180/s 与 AIMD，AIMD 初始 180/s、上限 200/s。两侧各项性能门槛均通过，AIMD 正式窗少锁票 340 笔、全局未结预占面积减小 29.99%。
 
+[健康 B 新默认值复测](bt-002-41.md)使用 AIMD 初始 180/s、上限 240/s、升速加 20/s、降速乘 0.70，计量、业务和性能均通过。正式起发原号最终出票 31,022 笔，较固定多 24 笔，较旧 AIMD 多 391 笔。
+
 - [bt-002-1](raw/bt-002-1/archive-receipt.json)　prerun，WSL 作业 `btm-a68ec75dee84-009-a1-20261209T035931Z-pwEuCC`。
 
 - [bt-002-2](raw/bt-002-2/archive-receipt.json)　prerun，WSL 作业 `btm-a68ec75dee84-009-a2-20261209T053620Z-NTkexF`。
@@ -83,3 +85,5 @@
 - [bt-002-39](raw/bt-002-39/archive-receipt.json)　健康 B AIMD 首试。Broker 镜像资格检查在驱动启动前退出，零发流。
 
 - [bt-002-40](raw/bt-002-40/archive-receipt.json)　健康 B，AIMD 初始 180/s、上限 200/s。与 38 同制品复测，计量、业务和性能通过。
+
+- [bt-002-41](raw/bt-002-41/archive-receipt.json)　[健康 B 新 AIMD 单场复测](bt-002-41.md)，计量、业务和性能通过。

@@ -55,6 +55,21 @@ def hard_pause_metrics(directory, report):
                                      and any(a <= time < b for a, b in hard) for time, request in rejects)}
 
 
+def inventory_background(directory, report):
+    run = loaded(directory / "client/run.json")
+    start = run["epochNs"]
+    stop = start + report["trial"]["load"]["formalSeconds"] * 1_000_000_000
+    callbacks = []
+    for item in jsonl(directory / "queue-progress.jsonl"):
+        if not start <= item["ns"] < stop or item.get("error"):
+            continue
+        groups = item.get("diagnostics", {}).get("groups", {})
+        group = next((group for group in groups.values() if group["tag"] == "LOCK_ORDER"), None)
+        if group and len(group["queues"]) == 8:
+            callbacks.append(sum(queue["callbacks"] for queue in group["queues"]))
+    return dict(distribution(callbacks), planned=report["trial"]["load"]["formalSeconds"])
+
+
 def paired_rows(raw, group):
     chosen = {}
     for seed, arm in ORDER:
@@ -65,6 +80,8 @@ def paired_rows(raw, group):
                     metrics = report["metrics"]
                     if group == 3:
                         metrics["hardProtection"] = hard_pause_metrics(directory, report)
+                    if group == 4:
+                        metrics["lockCallbacks"] = inventory_background(directory, report)
                     chosen[seed, arm] = (directory.name, report["pairInputHash"], metrics)
                 break
     for seed in sorted({seed for seed, _ in ORDER}):
@@ -106,10 +123,17 @@ def observations(group, m):
                 ("保护暂停次数", len(pauses) if (pauses := m.get("pauses", {}).get("intervals")) is not None else None),
                 ("保护暂停毫秒", m.get("pauses", {}).get("milliseconds")),
                 ("准入暂停拒绝", m.get("pauses", {}).get("admissionRejected")),
-                ("硬阈值暂停次数", m.get("hardProtection", {}).get("count")),
-                ("硬阈值暂停毫秒", m.get("hardProtection", {}).get("milliseconds")),
-                ("硬阈值暂停拒绝", m.get("hardProtection", {}).get("admissionRejected")),
-                ("库存等待采样命中", m.get("bucketWait", {}).get("samplesWithInventoryWait")))
+                *((("硬阈值暂停次数", m.get("hardProtection", {}).get("count")),
+                   ("硬阈值暂停毫秒", m.get("hardProtection", {}).get("milliseconds")),
+                   ("硬阈值暂停拒绝", m.get("hardProtection", {}).get("admissionRejected"))) if group == 3 else (
+                   ("库存等待采样命中", m.get("bucketWait", {}).get("samplesWithInventoryWait")),
+                   ("库存等待有效采样", m.get("bucketWait", {}).get("usableSamples")),
+                   ("库存等待计划采样", m.get("bucketWait", {}).get("plannedSamples")),
+                   ("实际锁票并发峰值", m.get("lockCallbacks", {}).get("max")),
+                   ("实际锁票并发采样", m.get("lockCallbacks", {}).get("n")),
+                   ("实际锁票并发计划采样", m.get("lockCallbacks", {}).get("planned")))),
+                ("HTTP 202", m.get("http", {}).get("202/")),
+                ("HTTP 503 BUSY", m.get("http", {}).get("503/BUSY")))
     if group == 5:
         return (("实发新 POST", m.get("sent")), *(
             (f"{reason} SQL / 万次新 POST", m.get("sql", {}).get(reason, {}).get("per10000"))

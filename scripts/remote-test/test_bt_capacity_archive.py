@@ -373,7 +373,7 @@ class CapacityArchiveTest(unittest.TestCase):
                 verify_transfer(job, sealed, "test-job")
 
     def test_transfer_negotiates_lossless_compression_and_records_wire_stats(self):
-        stats = ("Client compress: zstd (level 3)\nTotal file size: 12,000 bytes\n"
+        stats = ("Client negotiated compress: zstd (level 3)\nTotal file size: 12,000 bytes\n"
                  "Total transferred file size: 12,000 bytes\nTotal bytes sent: 41\nTotal bytes received: 1,703\n")
         metrics = {}
         with patch("bt_archive.subprocess.run", return_value=Namespace(stdout=stats)) as run:

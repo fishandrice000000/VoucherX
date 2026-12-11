@@ -202,7 +202,7 @@ def transfer_files(job, stage, metrics):
             count = re.fullmatch(r"([0-9,]+)(?: bytes)?", value)
             if count:
                 stats[labels[label]] = int(count[1].replace(",", ""))
-        elif label == "Client compress":
+        elif label in ("Client compress", "Client negotiated compress"):
             stats["compression"] = value
     metrics["transfer"].update(stats)
 

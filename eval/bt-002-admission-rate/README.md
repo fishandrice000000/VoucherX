@@ -2,6 +2,8 @@
 
 运行配置、版本及原始证据按子批次保存。按[票务实验说明](../../scripts/eval/bethere-experiments.md)离线复算。
 
+[健康实验 B](bt-002-37-40.md)在固定 180/s 与 AIMD 180–200/s 的一对有效场中，记录到 AIMD 正式窗少锁票 340 笔、全局未结预占面积减小 29.99%，两侧各项性能门槛通过。
+
 - [bt-002-1](raw/bt-002-1/archive-receipt.json)　prerun，WSL 作业 `btm-a68ec75dee84-009-a1-20261209T035931Z-pwEuCC`。
 
 - [bt-002-2](raw/bt-002-2/archive-receipt.json)　prerun，WSL 作业 `btm-a68ec75dee84-009-a2-20261209T053620Z-NTkexF`。
@@ -73,3 +75,11 @@
 - [bt-002-35](raw/bt-002-35/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T182937Z-q8t9PM`。[冻结购票凭据错配](bt-002-35.md)，计量无效。
 
 - [bt-002-36](raw/bt-002-36/archive-receipt.json)　formal，WSL 作业 `bt-experiment-20261210T184400Z-DjdRHl`。[统一收款与 75% 购票负载](bt-002-36.md)，计量、业务通过，验票 P99 未达标。
+
+- [bt-002-37](raw/bt-002-37/archive-receipt.json)　健康 B 固定首试。驱动尾部证据不齐，计量无效，逐号业务核账通过。
+
+- [bt-002-38](raw/bt-002-38/archive-receipt.json)　健康 B 固定 180/s。计量、业务和性能通过。
+
+- [bt-002-39](raw/bt-002-39/archive-receipt.json)　健康 B AIMD 首试。Broker 镜像资格检查在驱动启动前退出，零发流。
+
+- [bt-002-40](raw/bt-002-40/archive-receipt.json)　健康 B AIMD 180–200/s。与 38 同制品复测，计量、业务和性能通过。

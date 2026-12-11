@@ -137,8 +137,15 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
 
     build_start = time.time_ns()
     descriptor = {"series": "final-" + root.name, "revision": bt_job.output("git", "rev-parse", "HEAD")}
-    platform, mock, classes, proof, mode = prepare(work, descriptor, None, bt_job.write, {})
-    broker = prepare_broker(work, descriptor, bt_job.write)
+    payloads = work / descriptor["revision"]
+    if not payloads.exists() and (work / "artifacts.json").exists():
+        previous = json.loads((work / "artifacts.json").read_text()).get("key", {}).get("revision")
+        # 最初的预跑沿用已校验的旧布局。设施修复使用该修订独立封存的制品。
+        if previous == descriptor["revision"]:
+            payloads = work
+    payloads.mkdir(exist_ok=True)
+    platform, mock, classes, proof, mode = prepare(payloads, descriptor, None, bt_job.write, {})
+    broker = prepare_broker(payloads, descriptor, bt_job.write)
     artifacts = proof["artifacts"]
     phases = {"buildStart": build_start, "buildEnd": time.time_ns()}
     atomic(root / "build.json", dict(proof, broker=broker, mode=mode, phases=phases))

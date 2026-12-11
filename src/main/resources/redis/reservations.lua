@@ -189,14 +189,15 @@ if op == 'rate-current' or op == 'rate-apply' then
     end
     local targetRound, targetRate, capacity, configuredRate = ARGV[2], ARGV[3], tonumber(ARGV[4]), tonumber(ARGV[5])
     if round and not older(round, targetRound) then
-        return round .. ':' .. rate
+        return round .. ':' .. rate .. ':retained:' .. (credit or '-') .. ':' .. (previous or '-')
     end
     if credit then
-        local balance, updated = refill(capacity, rate or configuredRate, credit, previous, nowMillis())
-        redis.call('HSET', ledger, 'credit', balance, 'last', updated)
+        credit, previous = refill(capacity, rate or configuredRate, credit, previous, nowMillis())
+        redis.call('HSET', ledger, 'credit', credit, 'last', previous)
     end
     redis.call('HSET', ledger, 'rate-round', targetRound, 'rate', targetRate)
-    return targetRound .. ':' .. targetRate
+    return targetRound .. ':' .. targetRate .. (round and ':changed:' or ':initialized:')
+        .. (credit or '-') .. ':' .. (previous or '-')
 end
 local function requestId(value)
     return #value == 36 and string.match(value,

@@ -90,7 +90,7 @@ final class RedisRateLimitIT {
     }
 
     /**
-     * 旧轮次及确认丢失后重试的同轮均只读状态，继续使用原余额和补充时刻。
+     * 真实变速回读余额，同轮重试及旧轮查询只读原账本，初始化保留尚无余额的状态。
      * @throws Exception 无法执行测试 Redis 客户端操作
      */
     @Test
@@ -110,13 +110,27 @@ final class RedisRateLimitIT {
             assertThat(store.current()).contains(new AppliedRate(1, 10));
             var commands = connection.sync();
             String ledger = "bethere:reservation-ledger:" + server;
+            commands.hdel(ledger, "rate-round", "rate");
+            var initial = store.apply(new AppliedRate(1, 10));
+            assertThat(initial.kind()).isEqualTo("initialized");
+            assertThat(initial.creditMilli()).isNull();
+            assertThat(initial.creditAtMs()).isNull();
+            assertThat(commands.hget(ledger, "credit")).isNull();
             commands.hset(ledger, "credit", "500");
             commands.hset(ledger, "last", Long.toString(now.toEpochMilli()));
-            store.apply(new AppliedRate(4, 3));
+            var change = store.apply(new AppliedRate(4, 3));
             var applied = commands.hgetall(ledger);
             assertThat(Long.parseLong(applied.get("credit"))).isLessThan(100_000);
-            assertThat(store.apply(new AppliedRate(4, 3))).isEqualTo(new AppliedRate(4, 3));
-            assertThat(store.apply(new AppliedRate(3, 9))).isEqualTo(new AppliedRate(4, 3));
+            assertThat(change.kind()).isEqualTo("changed");
+            assertThat(change.creditMilli()).isEqualTo(Long.parseLong(applied.get("credit")));
+            assertThat(change.creditAtMs()).isEqualTo(Long.parseLong(applied.get("last")));
+            for (var target : java.util.List.of(new AppliedRate(4, 3), new AppliedRate(3, 9))) {
+                var repeat = store.apply(target);
+                assertThat(repeat.effective()).isEqualTo(new AppliedRate(4, 3));
+                assertThat(repeat.kind()).isEqualTo("retained");
+                assertThat(repeat.creditMilli()).isEqualTo(change.creditMilli());
+                assertThat(repeat.creditAtMs()).isEqualTo(change.creditAtMs());
+            }
             assertThat(commands.hgetall(ledger)).isEqualTo(applied);
             assertThat(store.current()).contains(new AppliedRate(4, 3));
         } finally {

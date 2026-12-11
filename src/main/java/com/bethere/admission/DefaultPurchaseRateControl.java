@@ -4,12 +4,17 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.dao.DataAccessException;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -18,6 +23,7 @@ import org.springframework.stereotype.Component;
 import com.bethere.admission.AimdRatePolicy.Decision;
 import com.bethere.admission.AimdRatePolicy.Window;
 import com.bethere.admission.RedisRateLimitStore.AppliedRate;
+import com.bethere.eval.ExperimentProbe;
 import com.bethere.observation.PurchaseProcessingMetrics;
 import com.bethere.common.ResultUnavailableException;
 import com.bethere.observation.PurchasePipelineMetrics;
@@ -61,6 +67,14 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
     private boolean recoveryRequired;
     /** 固定组连续满足恢复条件的窗口数。 */
     private int fixedRecovery;
+    /** 只在隔离实验中注册的逐行事件出口。 */
+    @Autowired(required = false)
+    private ExperimentProbe experiment;
+    /** 仅在冻结试次明确启用时保存每次控制判断。 */
+    @Value("${bethere.eval.admission-decisions:false}")
+    private boolean recordDecisions;
+    /** 同一进程内的连续取证序号，覆盖提前退出和未知回执。 */
+    private long evidenceSequence;
 
     /**
      * 装配调速依赖并校验 AIMD 初始速率。
@@ -99,11 +113,37 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
         if (!redis.enabled()) {
             return;
         }
-        AdmissionSnapshot prior = current;
         Instant observed = clock.instant();
+        if (!recordDecisions || experiment == null) {
+            decide(observed, null);
+            return;
+        }
+        var evidence = new DecisionEvidence(++evidenceSequence);
+        try {
+            decide(observed, evidence);
+        } finally {
+            experiment.event("admission_control", "tick", evidence.tick, "observedNs", nanos(observed),
+                    "mode", properties.adaptive() ? "aimd" : "fixed", "detail", evidence.detail,
+                    "publications", evidence.publications, "paused", paused, "recoveryRequired", recoveryRequired,
+                    "snapshotValidUntilNs", current == null ? null : nanos(current.validUntil()));
+        }
+    }
+
+    /**
+     * 采集并执行一次原有调速判断，取证启用时保留进入策略的完整窗口及实际发布。
+     * @param observed 本次采样开始时刻
+     * @param evidence 本轮取证容器，普通运行时为空
+     */
+    private void decide(Instant observed, DecisionEvidence evidence) {
+        AdmissionSnapshot prior = current;
         Sample sample = readSample(observed);
         if (sample == null) {
+            mark(evidence, "outcome", "sample_failed");
             return;
+        }
+        if (evidence != null) {
+            evidence.detail.put("sample", Map.of("pending", sample.pending(), "accepted", sample.accepted(),
+                    "completed", sample.completed(), "rejected", sample.rejected()));
         }
         Instant sampledAt = clock.instant();
         boolean expired = expired(prior, sampledAt);
@@ -112,54 +152,76 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
         }
         if (!sampledAt.isBefore(observed.plus(properties.sampleValidity()))) {
             resetWindows();
+            mark(evidence, "outcome", "sample_expired");
             return;
         }
         boolean protection = sample.pending() >= properties.protectionLimit();
+        mark(evidence, "hardProtection", protection);
         recoveryRequired |= protection;
         paused |= protection;
         recordWindow(sample);
         if (paused) {
             // Hard protection takes effect before waiting on Redis.
-            publish(sample, true);
+            publish(sample, true, evidence);
         }
         try {
             boolean retried = unconfirmed != null;
-            Optional<AppliedRate> applied = retried ? Optional.of(confirmTarget()) : rates.current();
+            Optional<AppliedRate> applied = retried ? Optional.of(confirmTarget(evidence, true)) : rates.current();
             Instant redisReadAt = clock.instant();
             if (!redisReadAt.isBefore(observed.plus(properties.sampleValidity()))) {
                 requireFreshRecovery();
+                mark(evidence, "outcome", "redis_read_expired");
                 return;
             }
             if (!expired && expired(prior, redisReadAt)) {
                 requireFreshRecovery();
                 recordWindow(sample);
-                publish(sample, true);
+                publish(sample, true, evidence);
                 expired = true;
             }
             long rate = applied.map(AppliedRate::tokensPerSecond).orElse((long) redis.tokensPerSecond());
+            if (evidence != null) {
+                evidence.detail.put("policyInputRate", rate);
+                evidence.detail.put("policyInputRound", applied.map(AppliedRate::round).orElse(0L));
+                evidence.detail.put("policyInputPaused", paused);
+                evidence.detail.put("windows", windows.stream().map(window -> Map.of("pending", window.pending(),
+                        "accepted", window.accepted(), "completed", window.completed(), "rejected",
+                        window.overloadRejections())).toList());
+            }
             Decision decision = properties.adaptive() ? policy.decide(rate, paused, List.copyOf(windows))
                     : fixedDecision(sample);
             if (paused && !recoveryRequired && !decision.paused() && properties.adaptive()) {
                 decision = new Decision(rate, false);
             }
+            if (evidence != null) {
+                evidence.detail.put("targetRate", decision.tokensPerSecond());
+                evidence.detail.put("targetPaused", decision.paused());
+            }
             if (applied.isEmpty() || (!retried && decision.tokensPerSecond() != rate)) {
                 unconfirmed = new AppliedRate(Math.incrementExact(applied.map(AppliedRate::round).orElse(0L)),
                         decision.tokensPerSecond());
-                applied = Optional.of(confirmTarget());
+                applied = Optional.of(confirmTarget(evidence, false));
             }
             AppliedRate effective = applied.orElseThrow();
+            if (evidence != null) {
+                evidence.detail.put("round", effective.round());
+                evidence.detail.put("rate", effective.tokensPerSecond());
+            }
             Instant publicationTime = clock.instant();
             if (!publicationTime.isBefore(observed.plus(properties.sampleValidity()))) {
                 requireFreshRecovery();
+                mark(evidence, "outcome", "publish_expired");
             } else if (!expired && expired(prior, publicationTime)) {
                 // 在 Redis 等待期间断开的样本链，只能从本次样本重新建立基线。
                 requireFreshRecovery();
                 recordWindow(sample);
-                publish(sample, true);
+                publish(sample, true, evidence);
+                mark(evidence, "outcome", "previous_expired_at_publish");
             } else {
                 paused = decision.paused() || (paused && decision.tokensPerSecond() != effective.tokensPerSecond());
                 recoveryRequired &= paused;
-                publish(sample, paused);
+                publish(sample, paused, evidence);
+                mark(evidence, "outcome", "published");
             }
             metrics.recordAdmissionRate(effective.round(), effective.tokensPerSecond());
             LOGGER.atDebug().addKeyValue("event", "admission_decision")
@@ -175,11 +237,33 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
                 requireFreshRecovery();
                 if (failedAt.isBefore(observed.plus(properties.sampleValidity()))) {
                     recordWindow(sample);
-                    publish(sample, true);
+                    publish(sample, true, evidence);
                 }
             }
+            mark(evidence, "outcome", "redis_unconfirmed");
             LOGGER.atDebug().setCause(failure).log("Redis 调速确认待核实");
         }
+    }
+
+    /**
+     * 在启用逐轮取证时写入一个字段。
+     * @param evidence 当前取证容器，未启用时为空
+     * @param key 日志字段名
+     * @param value 字段值
+     */
+    private static void mark(DecisionEvidence evidence, String key, Object value) {
+        if (evidence != null) {
+            evidence.detail.put(key, value);
+        }
+    }
+
+    /**
+     * 把与平台使用相同时间源的时刻转换为离线逐笔对照用的 UTC 纳秒。
+     * @param time 待转换时刻
+     * @return 自 Unix 纪元起的纳秒
+     */
+    private static long nanos(Instant time) {
+        return time.getEpochSecond() * 1_000_000_000L + time.getNano();
     }
 
     /**
@@ -203,10 +287,15 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
      * 将同一份入口快照发布给实时请求和指标采集。
      * @param sample 用于发布的完整样本
      * @param pause 当前是否禁止新预占
+     * @param evidence 当前取证容器，未启用时为空
      */
-    private void publish(Sample sample, boolean pause) {
+    private void publish(Sample sample, boolean pause, DecisionEvidence evidence) {
         Instant observed = sample.observed();
         Instant until = observed.plus(properties.sampleValidity());
+        if (evidence != null) {
+            evidence.publications.add(Map.of("atNs", nanos(clock.instant()), "validUntilNs", nanos(until),
+                    "paused", pause));
+        }
         current = new AdmissionSnapshot(observed, until, pause);
         metrics.recordAdmission(sample.pending(), observed, until, pause);
     }
@@ -271,13 +360,29 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
 
     /**
      * 重试原轮次及原目标，收到确认后释放待确认项。
+     * @param evidence 当前取证容器，未启用时为空
+     * @param retry 本次调用是否尝试确认先前结果未知的写入
      * @return Redis 实际已应用的配置
      * @throws ResultUnavailableException 这次仍未能取得确认
      */
-    private AppliedRate confirmTarget() throws ResultUnavailableException {
-        AppliedRate applied = rates.apply(unconfirmed);
+    private AppliedRate confirmTarget(DecisionEvidence evidence, boolean retry) throws ResultUnavailableException {
+        if (evidence != null) {
+            evidence.detail.put("writeTarget", Map.of("round", unconfirmed.round(), "rate",
+                    unconfirmed.tokensPerSecond(), "retry", retry));
+        }
+        var update = rates.apply(unconfirmed);
         unconfirmed = null;
-        return applied;
+        if (evidence != null) {
+            var write = new LinkedHashMap<String, Object>();
+            write.put("confirmedNs", nanos(clock.instant()));
+            write.put("round", update.effective().round());
+            write.put("rate", update.effective().tokensPerSecond());
+            write.put("kind", update.kind());
+            write.put("creditMilli", update.creditMilli());
+            write.put("creditAtMs", update.creditAtMs());
+            evidence.detail.put("writeReceipt", write);
+        }
+        return update.effective();
     }
 
     /** 清空被中断的计数基线及窗口。 */
@@ -294,6 +399,25 @@ final class DefaultPurchaseRateControl implements PurchaseRateControlJob {
     @Override
     public Optional<AdmissionSnapshot> latestSnapshot() {
         return Optional.ofNullable(current);
+    }
+
+    /** 在一个控制轮内收集字段，末尾整体发布一条试次记录。 */
+    private static final class DecisionEvidence {
+        /** 同一进程内连续递增的判断编号。 */
+        private final long tick;
+        /** 本轮采样输入、判断和调速回执。 */
+        private final Map<String, Object> detail = new LinkedHashMap<>();
+        /** 同一轮内按时间记录立即保护和最终发布，供重建暂停时间。 */
+        private final List<Map<String, Object>> publications = new ArrayList<>();
+
+        /**
+         * 分配本轮编号，并预置未正常结束的标记。
+         * @param tick 本轮取证连续序号
+         */
+        private DecisionEvidence(long tick) {
+            this.tick = tick;
+            detail.put("outcome", "interrupted");
+        }
     }
 
     /**

@@ -241,18 +241,29 @@ final class LuaReservationStore implements RedisReservationStore, RedisReservati
     /**
      * 原子应用较新的绝对速率，旧轮及同轮只读现值。
      * @param target 本轮的绝对目标
-     * @return Redis 确认的轮次及速率
+     * @return 经同一次脚本调用确认的轮次、速率和已保存令牌余额
      * @throws IllegalArgumentException 轮次或速率超出有效范围
      * @throws ResultUnavailableException Redis 未确认应用结果或令牌账本检查失败
      */
     @Override
-    public AppliedRate apply(AppliedRate target) throws ResultUnavailableException {
+    public RateUpdate apply(AppliedRate target) throws ResultUnavailableException {
         if (target.round() < 1 || target.tokensPerSecond() < 1 || target.tokensPerSecond() > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("无效的调速目标");
         }
-        return readAppliedRate(
-                call("rate-apply", Long.toString(target.round()), Long.toString(target.tokensPerSecond()),
-                        Integer.toString(properties.tokenCapacity()), Integer.toString(properties.tokensPerSecond())));
+        String answer = call("rate-apply", Long.toString(target.round()), Long.toString(target.tokensPerSecond()),
+                Integer.toString(properties.tokenCapacity()), Integer.toString(properties.tokensPerSecond()));
+        String[] fields = answer.split(":", -1);
+        if (fields.length != 5 || !java.util.Set.of("changed", "initialized", "retained").contains(fields[2])
+                || "-".equals(fields[3]) != "-".equals(fields[4])) {
+            throw untrusted(answer);
+        }
+        try {
+            return new RateUpdate(new AppliedRate(Long.parseLong(fields[0]), Long.parseLong(fields[1])), fields[2],
+                    "-".equals(fields[3]) ? null : Long.valueOf(fields[3]),
+                    "-".equals(fields[4]) ? null : Long.valueOf(fields[4]));
+        } catch (NumberFormatException failure) {
+            throw new ResultUnavailableException(failure);
+        }
     }
 
     /**

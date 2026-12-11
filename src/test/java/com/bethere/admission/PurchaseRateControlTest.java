@@ -7,6 +7,9 @@ import static org.mockito.Mockito.when;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -15,11 +18,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.dao.QueryTimeoutException;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import com.bethere.admission.RedisRateLimitStore.AppliedRate;
+import com.bethere.admission.RedisRateLimitStore.RateUpdate;
 import com.bethere.observation.PurchaseProcessingMetrics;
 import com.bethere.observation.PurchaseProcessingMetrics.Totals;
 import com.bethere.common.ResultUnavailableException;
+import com.bethere.eval.ExperimentProbe;
 import com.bethere.observation.PurchasePipelineMetrics;
 import com.bethere.observation.TicketMetrics.PurchaseEvent;
 import com.bethere.reservation.RedisPurchaseProperties;
@@ -61,6 +67,50 @@ final class PurchaseRateControlTest {
         fixture.metrics.recordPurchase(PurchaseEvent.OVERLOAD_REJECTION);
         fixture.sample(100, 90);
         assertThat(fixture.applied.get()).isEqualTo(new AppliedRate(10, 40));
+    }
+
+    /**
+     * 逐轮回执区分第一次降速结果未知和同轮确认，并保留规则实际使用的连续窗口。
+     * @throws ResultUnavailableException 模拟依赖不能按顺序返回采样或调速结果
+     */
+    @Test
+    void recordsDecisionWindowAndBalanceWhenConfirmingAnUnknownWrite() throws ResultUnavailableException {
+        var fixture = new Fixture();
+        var events = new ArrayList<Map<String, Object>>();
+        var probe = mock(ExperimentProbe.class, invocation -> {
+            Object[] raw = invocation.getRawArguments();
+            assertThat(raw[0]).isEqualTo("admission_control");
+            Object[] fields = (Object[]) raw[1];
+            var event = new LinkedHashMap<String, Object>();
+            for (int i = 0; i < fields.length; i += 2) {
+                event.put((String) fields[i], fields[i + 1]);
+            }
+            events.add(event);
+            return null;
+        });
+        ReflectionTestUtils.setField(fixture.control, "experiment", probe);
+        ReflectionTestUtils.setField(fixture.control, "recordDecisions", true);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(0, 0);
+        fixture.sample(50, 0);
+        fixture.sample(85, 0);
+        fixture.sample(90, 0);
+
+        assertThat(events).hasSize(6);
+        assertThat(events.get(4).get("tick")).isEqualTo(5L);
+        var sent = (Map<?, ?>) events.get(4).get("detail");
+        assertThat(sent.get("outcome")).isEqualTo("redis_unconfirmed");
+        assertThat(sent.get("writeTarget")).isEqualTo(Map.of("round", 8L, "rate", 50L, "retry", false));
+        assertThat(sent.get("writeReceipt")).isNull();
+        assertThat(sent.get("windows")).isEqualTo(java.util.List.of(
+                Map.of("pending", 50L, "accepted", 50L, "completed", 0L, "rejected", 0L),
+                Map.of("pending", 85L, "accepted", 35L, "completed", 0L, "rejected", 0L)));
+        var confirmed = (Map<?, ?>) events.get(5).get("detail");
+        assertThat(confirmed.get("writeTarget")).isEqualTo(Map.of("round", 8L, "rate", 50L, "retry", true));
+        var receipt = (Map<?, ?>) confirmed.get("writeReceipt");
+        assertThat(receipt.get("kind")).isEqualTo("retained");
+        assertThat(receipt.get("creditMilli")).isEqualTo(2040L);
     }
 
     /**
@@ -202,7 +252,8 @@ final class PurchaseRateControlTest {
                 } else {
                     assertThat(target).isEqualTo(before);
                 }
-                return applied.get();
+                return new RateUpdate(applied.get(), target.round() > before.round() ? "changed" : "retained", 2040L,
+                        time.get().toEpochMilli());
             });
             control = new DefaultPurchaseRateControl(requests, clock, redis, config, new BacklogAimdRatePolicy(config),
                     rates, metrics, index);

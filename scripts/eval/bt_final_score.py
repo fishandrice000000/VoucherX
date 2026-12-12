@@ -9,7 +9,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from bethere_ledger import verify
-from bt_final_plan import SUPPLEMENT_VERSION, arrivals, digest_values, fingerprint
+from bt_final_plan import SUPPLEMENT_ORDERS, arrivals, digest_values, fingerprint
 from bt_score import MS, NS, Round, body, delta_ms, distribution, in_window, jsonl
 
 
@@ -201,7 +201,7 @@ def payments(s, events):
     forwarded = {e["attemptId"]: e for e in wire if e["event"] == "forwarded-response" and e["kind"] == "mock-pay"}
     callback_replies = Counter(str(e["status"]) for e in wire if e["event"] == "forwarded-response"
                                and e["kind"] == "mock-callback" and in_window(e["ns"], s.begin, s.end))
-    if s.trial["final"]["version"] == SUPPLEMENT_VERSION:
+    if s.trial["final"]["version"] in SUPPLEMENT_ORDERS:
         if not any(status.startswith("2") for status in callback_replies):
             s.problem("final-no-live-callback-in-fault-window")
     raw_attempts = {r["attempt_id"]: r for r in s.channel["channel_attempts"]}
@@ -245,7 +245,7 @@ def payments(s, events):
         "proxyOperationsAndCallbacks": dict(Counter(e["kind"] for e in wire if e["event"] == "wire"
                                                     and in_window(e["ns"], s.begin, s.end))),
         **({"callbackRepliesInFault": dict(callback_replies)}
-           if s.trial["final"]["version"] == SUPPLEMENT_VERSION else {}),
+           if s.trial["final"]["version"] in SUPPLEMENT_ORDERS else {}),
         "paymentBreakerTransitions": transitions,
         "openIntervalsNs": open_intervals,
         "openMsInFault": sum((end - start) / MS for start, end in open_intervals),
@@ -270,7 +270,7 @@ def score(raw):
     from bt_score import platform_events
     from bt_score_sampling import coverage
 
-    if s.trial["final"]["version"] == SUPPLEMENT_VERSION:
+    if s.trial["final"]["version"] in SUPPLEMENT_ORDERS:
         from bt_score_environment import breaker_settings
 
         expected = breaker_settings(s.trial, dependency_breakers=True)

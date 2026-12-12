@@ -152,6 +152,8 @@ ssh voucherx-runner 'cd ~/voucherx-runner/src && scripts/remote-test/start-job.s
 python3 -B scripts/remote-test/bt_final_collect.py <返回的作业名> --watch --acknowledge-invalid
 ```
 
+`--supplement-replacement` 以独立版本运行 003、004 的八场混合补测。计划在原 AB 位置采用 131706，保留 003 的 131704 BA 与 131705 AB。新预跑使用 `replacement-prerun-*`。通过 `--supplement-replacement --offline` 检查计划指纹，按相同源码锁和回收入口执行。
+
 选择 `--groups 1 2 7` 执行真实组件定向夹具，选择 `--rehearsal-only` 仅运行所选配对组的短预跑。各试次的原件回收后先校验 SHA-256，再原子移入对应的 `eval/bt-final-*/raw/`。本轮资金快照和失效尝试均按创建的独立路径保留。离线逐场复算入口和指标见[最终取证统计](../eval/README.md#bethere-最终取证)。
 
 `--supplement` 运行独立的 14 场补测，默认按 006、003、004 顺序执行。预跑使用 `supplement-prerun-*`，正式种子从 131703 起。执行器在发流前回读三路熔断设置，并核对配对中保持一致的配置。中断后通过新的锁内作业传入 `--supplement --resume <原作业名>` 续跑，回收器同时接收 `<新作业名> --state-job <原作业名>`。

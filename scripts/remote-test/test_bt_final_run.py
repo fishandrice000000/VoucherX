@@ -149,6 +149,27 @@ class FinalRetryTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Unexpected breaker readback"):
                     verify_environment(folder, pair, runtime, t)
 
+    def test_replacement_changes_only_the_unusable_seed(self):
+        from bt_final_plan import (REPLACEMENT_ORDER, REPLACEMENT_VERSION, SUPPLEMENT_ORDER, SUPPLEMENT_VERSION,
+                                   arrivals, config, fingerprint)
+
+        for group in (3, 4):
+            old_order = SUPPLEMENT_ORDER[group]
+            self.assertEqual(REPLACEMENT_ORDER[group], ((131706, "A"), (131706, "B")) + old_order[2:])
+            with self.assertRaises(ValueError):
+                config(group, 131703, "A", version=REPLACEMENT_VERSION)
+            old = config(group, 131703, "A", version=SUPPLEMENT_VERSION)
+            new = config(group, 131706, "A", version=REPLACEMENT_VERSION)
+            self.assertEqual(old["app"], new["app"])
+            self.assertEqual(old["load"], new["load"])
+            formal = [row for row in arrivals(new) if row["phase"] == "formal" and row["action"] == "purchase"]
+            self.assertEqual(len(formal), 55_800)
+            self.assertEqual(300_000_000 - formal[-1]["offsetUs"], 2296)
+        for seed in (131704, 131705):
+            current = config(3, seed, "A", version=SUPPLEMENT_VERSION)
+            replacement = config(3, seed, "A", version=REPLACEMENT_VERSION)
+            self.assertEqual(fingerprint(current), fingerprint(replacement))
+
     def test_kernel_stock_transport_records_the_wire_timestamp(self):
         import asyncio
         from bt_drive_http import Http

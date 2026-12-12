@@ -28,6 +28,11 @@ SUPPLEMENT_VERSION = 2
 SUPPLEMENT_PAIRS = ((131703, "A"), (131703, "B"), (131704, "B"), (131704, "A"),
                     (131705, "A"), (131705, "B"))
 SUPPLEMENT_ORDER = {6: SUPPLEMENT_PAIRS, 3: SUPPLEMENT_PAIRS, 4: SUPPLEMENT_PAIRS[:2]}
+REPLACEMENT_VERSION = 3
+REPLACEMENT_PAIR = ((131706, "A"), (131706, "B"))
+REPLACEMENT_ORDER = {3: REPLACEMENT_PAIR + SUPPLEMENT_PAIRS[2:], 4: REPLACEMENT_PAIR}
+SUPPLEMENT_ORDERS = {SUPPLEMENT_VERSION: SUPPLEMENT_ORDER, REPLACEMENT_VERSION: REPLACEMENT_ORDER}
+REHEARSAL_PREFIX = {1: "prerun", SUPPLEMENT_VERSION: "supplement-prerun", REPLACEMENT_VERSION: "replacement-prerun"}
 LEGACY_PAYMENT_BREAKER_OVERRIDES = {
     f"bethere.breaker.payment-channel.{key}": DEPENDENCY_BREAKER_DEFAULTS[key]
     for key in ("window", "cooldown", "half-open-probes")
@@ -52,8 +57,8 @@ def identity(group):
 def config(group, seed, arm, sample=False, calibration=False, *, version=1):
     if version == 1:
         seeds = SEEDS if group in VARIABLE else ()
-    elif version == SUPPLEMENT_VERSION:
-        pairs = SUPPLEMENT_ORDER.get(group, ())
+    elif version in SUPPLEMENT_ORDERS:
+        pairs = SUPPLEMENT_ORDERS[version].get(group, ())
         seeds = tuple(seed for seed, _ in (pairs[:1] if sample else pairs))
     else:
         raise ValueError("Unknown final plan version")
@@ -85,7 +90,7 @@ def config(group, seed, arm, sample=False, calibration=False, *, version=1):
                          omitBuckets=group == 4 and arm == "B")
     if group in (4, 5, 6):
         t["final"]["socketMode"] = "kernel-source"
-    if version == SUPPLEMENT_VERSION and mixed:
+    if version in SUPPLEMENT_ORDERS and mixed:
         t["app"].update(LEGACY_PAYMENT_BREAKER_OVERRIDES)
     if group == 5:
         t["app"]["bethere.eval.front-reads"] = arm == "A"

@@ -12,8 +12,8 @@ import sys
 import time
 
 import bt_job
-from bt_final_plan import (DIRECTED, GROUPS, ORDER, SEEDS, SUPPLEMENT_ORDER, SUPPLEMENT_VERSION,
-                           VARIABLE, config, fingerprint, identity)
+from bt_final_plan import (DIRECTED, GROUPS, ORDER, REHEARSAL_PREFIX, REPLACEMENT_VERSION,
+                           SUPPLEMENT_ORDERS, SUPPLEMENT_VERSION, VARIABLE, config, fingerprint, identity)
 from bt_score_environment import breaker_settings
 
 
@@ -45,7 +45,7 @@ def verify_environment(raw, counterpart, runtime, t):
     if t["final"]["group"] == 6:
         if runtime["requestedApp"][expected_change] != (t["arm"] == "B"):
             raise ValueError("Unexpected payment breaker arm")
-    if t["final"]["version"] == SUPPLEMENT_VERSION:
+    if t["final"]["version"] in SUPPLEMENT_ORDERS:
         expected_breakers = breaker_settings(t, dependency_breakers=True)
         actual_breakers = runtime["breakerSettings"]
         if actual_breakers != expected_breakers:
@@ -165,9 +165,9 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
     atomic(root / "build.json", dict(proof, broker=broker, mode=mode, phases=phases))
     all_valid = True
     for group in groups:
-        order = SUPPLEMENT_ORDER[group] if version == SUPPLEMENT_VERSION else ORDER
-        prerun_seed = order[0][0] if version == SUPPLEMENT_VERSION else SEEDS[0]
-        prerun_prefix = "supplement-prerun" if version == SUPPLEMENT_VERSION else "prerun"
+        order = SUPPLEMENT_ORDERS[version][group] if version in SUPPLEMENT_ORDERS else ORDER
+        prerun_seed = order[0][0]
+        prerun_prefix = REHEARSAL_PREFIX[version]
 
         def round_for(t, path, *, pair=None):
             error = bt_job.record_round(
@@ -215,7 +215,7 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
 
 def validate_offline(groups, version):
     for group in (group for group in groups if group in VARIABLE):
-        order = SUPPLEMENT_ORDER[group] if version == SUPPLEMENT_VERSION else ORDER
+        order = SUPPLEMENT_ORDERS[version][group] if version in SUPPLEMENT_ORDERS else ORDER
         hashes = {}
         for seed, arm in order:
             t = config(group, seed, arm, version=version)
@@ -230,25 +230,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS)
-    parser.add_argument("--supplement", action="store_true", help="Use the independent 14-arm supplement")
+    supplement = parser.add_mutually_exclusive_group()
+    supplement.add_argument("--supplement", action="store_true", help="Use the independent 14-arm supplement")
+    supplement.add_argument("--supplement-replacement", action="store_true",
+                            help="Use the independent 8-arm mixed supplement with seed 131706")
     parser.add_argument("--resume")
     parser.add_argument("--rehearsal-repair", help="Record a facility-only source correction before formal input")
     parser.add_argument("--repair-group", type=int, choices=VARIABLE, action="append", default=[],
                         help="Apply a facility repair to an independently invalid experimental group")
     parser.add_argument("--recheck", action="append", default=[],
-                        choices=[f"{group:03d}/{prefix}prerun-{arm}" for prefix in ("", "supplement-")
+                        choices=[f"{group:03d}/{prefix}-{arm}" for prefix in REHEARSAL_PREFIX.values()
                                  for group in VARIABLE for arm in "ab"])
     parser.add_argument("--await-collection", action="store_true")
     parser.add_argument("--rehearsal-only", action="store_true")
     args = parser.parse_args()
-    if args.supplement:
-        groups = args.groups or list(SUPPLEMENT_ORDER)
-        if any(group not in SUPPLEMENT_ORDER for group in groups) or len(set(groups)) != len(groups):
-            parser.error("Expected distinct supplement groups from 6, 3, 4")
+    if args.supplement_replacement:
+        version = REPLACEMENT_VERSION
+    elif args.supplement:
         version = SUPPLEMENT_VERSION
     else:
-        groups = args.groups or [1, 2, 7, 3, 4, 5, 6]
         version = 1
+    order = SUPPLEMENT_ORDERS.get(version)
+    if order is not None:
+        groups = args.groups or list(order)
+        if any(group not in order for group in groups) or len(set(groups)) != len(groups):
+            parser.error(f"Expected distinct supplement groups from {', '.join(map(str, order))}")
+    else:
+        groups = args.groups or [1, 2, 7, 3, 4, 5, 6]
     validate_offline(groups, version)
     if args.offline:
         return 0
@@ -272,7 +280,7 @@ def main():
     else:
         root = out
     revision = bt_job.output("git", "rev-parse", "HEAD")
-    if args.supplement and bt_job.output("git", "status", "--porcelain", "--untracked-files=no"):
+    if order is not None and bt_job.output("git", "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("Supplement requires the committed source revision")
     manifest = root / "campaign.json"
     state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {}
@@ -280,7 +288,7 @@ def main():
         description = json.loads(manifest.read_text())
         if description.get("version", 1) != version:
             raise ValueError("Cannot resume a different final campaign version")
-        if args.supplement and description["groups"] != groups:
+        if order is not None and description["groups"] != groups:
             raise ValueError("Cannot change the supplement group order on resume")
         if description["revision"] != revision:
             formal_runs = {slot: history for slot, history in state.items()
@@ -300,11 +308,13 @@ def main():
             atomic(manifest, description)
     else:
         description = dict(revision=revision, maxAttempts=MAX_ATTEMPTS, minDiskBytes=MIN_FREE_BYTES)
-        if args.supplement:
-            description.update(version=version, officialOrder={group: SUPPLEMENT_ORDER[group] for group in groups},
-                               groups=groups)
+        if order is not None:
+            description.update(version=version, officialOrder={group: order[group] for group in groups}, groups=groups)
         else:
             description.update(officialOrder=ORDER, directed=DIRECTED, groups=GROUPS)
+        if version == REPLACEMENT_VERSION:
+            description["replacement"] = dict(originalSeed=131703, replacementSeed=131706,
+                                              reason="Two original attempts dispatched the final planned purchase after the formal window")
         atomic(manifest, description)
     valid = True
     for group in groups:

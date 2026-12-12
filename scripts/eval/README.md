@@ -226,10 +226,10 @@ SPEC 06 固定桶数的场景会检查该轮显式填写的 `[rounds.fixtures].b
 - [逐场复算](bt_final_score.py) 读取单场实际收件、库表、Broker 和独立渠道，输出各组指标及测量和业务问题。执行 `python3 -B scripts/eval/bt_final_score.py <原件目录> <报告路径>`。
 - [入口 SQL 计数](bt_final_mysql.py) 在正式起止边界保存 MySQL 语句摘要及计数。对照 Mapper 探针时保留两次查询自身的取样区间。
 - [首批汇总](bt_final_report.py) 按第一版固定种子生成表格，保留首批预跑和重试，排除补测。
-- [补测配对统计](bt_supplement_stats.py) 从各组原件核对唯一有效尝试、输入和配对环境，输出逐对原值及相对降幅的中位数、最小值与最大值。支付组另查故障窗口、实际出站、半开试探、原号资金和出票。无法确认的试探数保留空值与可证实的下界。新旧支付参数须分开执行。
+- [补测配对统计](bt_supplement_stats.py) 从各组原件核对唯一有效尝试、输入和配对环境，输出逐对原值及相对降幅的中位数、最小值与最大值。支付组另查故障窗口、实际出站、半开试探、原号资金和出票。无法确认的试探数保留空值与可证实的下界。新旧支付参数须分开执行。003 和 004 的 v3 计划顺延使用 131706，保留 v2 中两次越过正式窗口的 003 原件，仅剔除计量无效的尝试。
 
 ```sh
-python3 -B scripts/eval/bt_supplement_stats.py 3 131701 131702
-python3 -B scripts/eval/bt_supplement_stats.py 4 131701 131702
+python3 -B scripts/eval/bt_supplement_stats.py 3 131701 131702 131706 131704 131705
+python3 -B scripts/eval/bt_supplement_stats.py 4 131701 131702 131706
 python3 -B scripts/eval/bt_supplement_stats.py 6 131703 131704 131705
 ```

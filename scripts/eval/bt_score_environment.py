@@ -17,10 +17,10 @@ def breaker_settings(trial, *, dependency_breakers, payment_breaker_defaults_ver
     """按冻结输入与运行器声明的默认版本核对实际配置。"""
     final = trial.get("final")
     if final is not None:
-        from bt_final_plan import SUPPLEMENT_VERSION
+        from bt_final_plan import SUPPLEMENT_ORDERS
 
         payment_breaker_defaults_version = (PAYMENT_BREAKER_DEFAULTS_VERSION
-                                            if final["version"] == SUPPLEMENT_VERSION else None)
+                                            if final["version"] in SUPPLEMENT_ORDERS else None)
     expected = {"bethere.breaker.scope": "dependency-v1"} if dependency_breakers else {}
     for dep in (("redis", "rocketmq", "payment-channel") if dependency_breakers
                 else ("redis-reserve", "mq-send", "new-payment")):

@@ -22,7 +22,10 @@ def display(value):
 
 
 def quantile(d):
-    return f"{display(d.get('p99'))} ms（N={d.get('n', 0)}）" if d else "—"
+    if not d:
+        return "—"
+    p99 = d.get("p99")
+    return f"{display(p99)}{' ms' if p99 is not None else ''}（N={d.get('n', 0)}）"
 
 
 def reduction(a, b):
@@ -70,6 +73,21 @@ def inventory_background(directory, report):
     return dict(distribution(callbacks), planned=report["trial"]["load"]["formalSeconds"])
 
 
+def payment_balance(directory, report):
+    cohort = [row for row in report["metrics"]["transactions"] if row["phase"] == "formal"]
+    orders = {row["id"]: row for row in loaded(directory / "snapshot/platform.json")["orders"]}
+    counts = Counter(orders[row["orderId"]]["status"] for row in cohort)
+    return {
+        "paid": sum((row["paidCents"] or 0) > 0 for row in cohort),
+        "confirmed": sum(row["confirmed"] is not None for row in cohort),
+        "issued": sum(row["ticketId"] is not None for row in cohort),
+        "pending": counts["PAYMENT_VERIFYING"],
+        "awaiting": counts["AWAITING_PAYMENT"],
+        "local503": sum(row["reason"] == "CHANNEL_CIRCUIT_OPEN" for row in cohort),
+        "status504": sum(row["http"] == 504 for row in cohort),
+    }
+
+
 def paired_rows(raw, group):
     chosen = {}
     for seed, arm in ORDER:
@@ -82,6 +100,8 @@ def paired_rows(raw, group):
                         metrics["hardProtection"] = hard_pause_metrics(directory, report)
                     if group == 4:
                         metrics["lockCallbacks"] = inventory_background(directory, report)
+                    if group == 6:
+                        metrics["formalBalance"] = payment_balance(directory, report)
                     chosen[seed, arm] = (directory.name, report["pairInputHash"], metrics)
                 break
     for seed in sorted({seed for seed, _ in ORDER}):
@@ -139,10 +159,23 @@ def observations(group, m):
             (f"{reason} SQL / 万次新 POST", m.get("sql", {}).get(reason, {}).get("per10000"))
             for reason in ("session", "request", "account")),
                 ("202 受理 P99", m.get("acceptedMs")), ("令牌耗尽拒绝 P99", m.get("tokenRejectedMs")))
+    balance = m.get("formalBalance", {})
+    out = m.get("actualChannelStarts")
     return (("故障窗实发付款 POST", m.get("sent")), ("故障窗实际主动扣款调用", m.get("chargeCalls")),
             ("每万次实际付款 POST 对应的主动扣款调用", m.get("chargePer10000")),
             ("延迟命中且渠道见到的尝试", m.get("channelReceivesForInjected")),
+            *(("故障窗主动" + label, out.get(operation, 0) if out is not None else None)
+              for operation, label in (("lookup", "查单"), ("close", "关单"), ("refund", "退款"))),
+            ("故障窗代理收到回调", (ops.get("mock-callback", 0)
+                                     if (ops := m.get("proxyOperationsAndCallbacks")) is not None else None)),
             ("开路区间合计毫秒", m.get("openMsInFault")),
+            ("故障名单开路 503", balance.get("local503")),
+            ("故障名单首次 504", balance.get("status504")),
+            ("故障名单最终渠道实收", balance.get("paid")),
+            ("故障名单最终平台确认", balance.get("confirmed")),
+            ("故障名单最终出票", balance.get("issued")),
+            ("故障名单最终待核实", balance.get("pending")),
+            ("故障名单最终待支付", balance.get("awaiting")),
             ("本地开路拒绝 P99", m.get("openRejectLatencyMs")),
             ("所有阶段渠道实收", m.get("drained", {}).get("channelPaid")),
             ("所有阶段平台确认", m.get("drained", {}).get("confirmed")),

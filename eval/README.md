@@ -89,7 +89,7 @@ VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 
 
 ## BeThere 最终取证
 
-本轮场次和定向夹具使用独立数据。原件按尝试号保存，报告区分无效、业务失败和有效的性能结果。
+本轮场次和定向夹具使用独立数据。原件按尝试号保存，报告区分无效、业务失败和有效的性能结果。五条简历证据与复核入口见[最终汇总](bt-final-summary.md)。
 
 | 归档 | 实验 |
 | --- | --- |
@@ -98,4 +98,5 @@ VoucherX 优惠券版沿用 `001-<name>` 起的编号。BeThere 票务版另从 
 | [bt-final-003](bt-final-003-aimd/README.md) | AIMD 对固定 180/s |
 | [bt-final-004](bt-final-004-stock-buckets/README.md) | 单桶对 128 桶 |
 | [bt-final-005](bt-final-005-entry-reads/README.md) | 前置点查对入口读保护 |
+| [bt-final-006](bt-final-006-payment-breaker/README.md) | 付款渠道熔断 |
 | [bt-final-007](bt-final-007-payment-isolation/README.md) | 付款池耗尽时的真实业务隔离 |

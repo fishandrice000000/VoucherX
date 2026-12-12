@@ -96,7 +96,10 @@ G 由 `bethere.purchase.delivery.consumer-group` 配置。隔离模式在同一�
 
 发件箱提交后立即异步首投，使用独立 8 线程和 256 项队列。单 Broker 必须实际启用同步刷盘，发送需取得 `SEND_OK` 才记录发布时间。默认由一个线程合批更新，最多 32 条或等待 100 ms。首投、写回失败或重启后按稳定事件 ID 恢复。出票消费和待履约巡检复用原单裁决。巡检直接出票或在到达入场截止时原子返桶并登记全额退款。运行参数由 `bethere.payment.outbox.*` 和 `bethere.recovery.issue-ticket.*` 配置，实际值写入启动回执。
 
-每个实例按 Redis、RocketMQ 和付款渠道分别共享熔断状态，配置前缀为 `bethere.breaker.redis.`、`bethere.breaker.rocketmq.`、`bethere.breaker.payment-channel.`。Redis 开路后，已有购票原号可按有界预算回查主库。MQ 开路期间，已有消息仍按本地事务裁决，待补送的死信和支付事件保留原身份。付款渠道默认 300 ms 建连、1 s 完整 HTTP 响应。渠道开路时暂停扣款、主动查关单和退款，仍接收回调，现有订单和资金义务按原号恢复。
+每个实例按 Redis、RocketMQ 和付款渠道分别共享熔断状态，配置前缀为 `bethere.breaker.redis.`、`bethere.breaker.rocketmq.`、`bethere.breaker.payment-channel.`。各依赖默认在统计窗口内至少有 8 次已完成调用且故障占比达到 50% 时开路。
+
+- Redis 和 RocketMQ 的统计窗口为 10 秒，冷却 3 秒后半开试探 2 次。Redis 开路后，已有购票原号可按有界预算回查主库。MQ 开路期间，已有消息仍按本地事务裁决，待补送的死信和支付事件保留原身份。
+- 付款渠道的统计窗口为 2.5 秒，冷却 1 秒后半开试探 3 次。渠道调用默认 300 ms 建连、1 s 完整 HTTP 响应。开路时暂停扣款、主动查关单和退款，仍接收回调，现有订单和资金义务按原号恢复。
 
 独立的 [mock-channel](mock-channel/README.md) 在进程内保存支付、关单、退款和回调事实，重启后账本清空。默认回调平台的 `/api/payment-notifications`。平台完成资金确认、核实一致的已提交实收或持久登记异常证据后返回 204。同号通知冲突保留原文并触发主动查单。变更平台端口时一并修改 `BETHERE_MOCK_CALLBACKURL`。票务部署的 `.env` 可通过 `BETHERE_MOCK_ENV_FILE` 加载独立的 Mock 模拟耗时、故障、回调预算和评测凭据。
 

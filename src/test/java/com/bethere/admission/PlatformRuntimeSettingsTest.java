@@ -71,7 +71,7 @@ class PlatformRuntimeSettingsTest {
                 .isEqualTo(165);
     }
 
-    /** 内部运行覆盖、生效池和未显式设置的默认参数均能进入可解析的单行快照。
+    /** 内部运行覆盖、生效池和三类熔断的默认参数均能进入可解析的单行快照，外部冷却配置优先于打包默认值。
      * @throws IOException 无法读取平台打包的配置
      * @throws SQLException 无法展开测试连接池
      */
@@ -82,7 +82,6 @@ class PlatformRuntimeSettingsTest {
                 .withProperty("bethere.purchase.delivery.consumer-concurrency", "3")
                 .withProperty("bethere.purchase.dead-letter.batch-size", "17")
                 .withProperty("bethere.lookup.pending-cache.max-jitter", "1777ms")
-                .withProperty("bethere.breaker.payment-channel.cooldown", "7s")
                 .withProperty("bethere.redis.uri", "redis://private-key@private-address:6379")
                 .withProperty("bethere.payment.channel-base-url", "https://private-address")
                 .withProperty("spring.datasource.password", "private-db-password")
@@ -135,7 +134,20 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.lookup.pending-cache.base-ttl").asString()).isEqualTo("PT5S");
             assertThat(values.get("bethere.background.concurrency").asInt()).isEqualTo(3);
             assertThat(values.get("bethere.purchase.dead-letter.batch-size").asInt()).isEqualTo(17);
-            assertThat(values.get("bethere.breaker.payment-channel.cooldown").asString()).isEqualTo("PT7S");
+            String paymentBreaker = "bethere.breaker.payment-channel.";
+            assertThat(values.get(paymentBreaker + "enabled").asBoolean()).isTrue();
+            assertThat(values.get(paymentBreaker + "window").asString()).isEqualTo("PT2.5S");
+            assertThat(values.get(paymentBreaker + "cooldown").asString()).isEqualTo("PT1S");
+            assertThat(values.get(paymentBreaker + "minimum-calls").asInt()).isEqualTo(8);
+            assertThat(values.get(paymentBreaker + "failure-percent").asInt()).isEqualTo(50);
+            assertThat(values.get(paymentBreaker + "half-open-probes").asInt()).isEqualTo(3);
+            assertThat(values.get("bethere.payment.http.call-timeout").asString()).isEqualTo("PT1S");
+            for (String dependency : new String[] { "redis", "rocketmq" }) {
+                String prefix = "bethere.breaker." + dependency + ".";
+                assertThat(values.get(prefix + "window").asString()).isEqualTo("PT10S");
+                assertThat(values.get(prefix + "cooldown").asString()).isEqualTo("PT3S");
+                assertThat(values.get(prefix + "half-open-probes").asInt()).isEqualTo(2);
+            }
             assertThat(values.get("bethere.recovery.issue-ticket.first-check-delay").asString()).isEqualTo("PT30S");
             assertThat(values.get("bethere.payment.merge-prepare").asBoolean()).isTrue();
             assertThat(values.get("bethere.payment.confirmation-contract").asString()).isEqualTo("outbox-v1");
@@ -152,6 +164,10 @@ class PlatformRuntimeSettingsTest {
             assertThat(values.get("bethere.purchase.outcome-store").asString()).isEqualTo("ticket_order");
             assertThat(values.get("bethere.purchase.dead-letter.max-rounds").asInt()).isEqualTo(2);
             assertThat(values.get("spring.datasource.hikari.maximum-pool-size").asInt()).isEqualTo(29);
+
+            env.withProperty(paymentBreaker + "cooldown", "7s");
+            var overridden = JsonMapper.builder().build().readTree(PlatformRuntimeSettings.snapshot(app));
+            assertThat(overridden.get("settings").get(paymentBreaker + "cooldown").asString()).isEqualTo("PT7S");
         }
     }
 }

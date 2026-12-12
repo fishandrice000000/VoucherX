@@ -7,7 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from bt_final_plan import GROUPS, ORDER, identity
+from bt_final_plan import GROUPS, ORDER, SEEDS, identity
 from bt_score import distribution, jsonl, platform_events
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -264,7 +264,11 @@ def markdown(group, raw):
     lines = [f"# {title}", "", "本页只汇总本轮新采集并回收的试次。", "",
              "| 原件 | 有效性 | 组件或采集退出 | 业务 | 耗时（秒） |", "| --- | --- | --- | --- | ---: |"]
     originals = []
-    for attempt in sorted(raw.glob("*-a[1-4]")):
+    # 首批和补测共享原件根目录。首批报告的回执、对照与耗时均只取第一版场次。
+    attempts = sorted(path for path in raw.glob("*-a[1-4]")
+                      if group not in (3, 4, 5, 6) or path.name.startswith("prerun-")
+                      or path.name.startswith(tuple(f"{seed}-" for seed in SEEDS)))
+    for attempt in attempts:
         result = loaded(attempt / "decision.json")
         valid = result.get("valid")
         exit_path = attempt / "exit.status"
@@ -290,7 +294,7 @@ def markdown(group, raw):
                   "## 场次分段耗时（秒）", "",
                   "| 场次 | 静置 | 发流窗口 | 停发至驱动结束 | 检查至导出结束 | 本地回收约值 |",
                   "| --- | ---: | ---: | ---: | ---: | ---: |",
-                  *(timing_row(attempt) for attempt in sorted(raw.glob("13*-a[1-4]"))), "",
+                  *(timing_row(attempt) for attempt in attempts if attempt.name[0].isdigit()), "",
                   "发流为冻结的预热、正式和低谷窗口。实际送达及各分路迟发见每场报告。回收约值来自目标文件系统的目录创建秒与原子归档时的元数据时间。"]
     return "\n".join(lines) + "\n"
 

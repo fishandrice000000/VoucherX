@@ -9,7 +9,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from bethere_ledger import verify
-from bt_final_plan import arrivals, digest_values, fingerprint
+from bt_final_plan import SUPPLEMENT_VERSION, arrivals, digest_values, fingerprint
 from bt_score import MS, NS, Round, body, delta_ms, distribution, in_window, jsonl
 
 
@@ -199,6 +199,11 @@ def payments(s, events):
         s.problem("final-no-real-channel-timeout")
     injected = [e for e in wire if e["event"] == "final-delay-injected"]
     forwarded = {e["attemptId"]: e for e in wire if e["event"] == "forwarded-response" and e["kind"] == "mock-pay"}
+    callback_replies = Counter(str(e["status"]) for e in wire if e["event"] == "forwarded-response"
+                               and e["kind"] == "mock-callback" and in_window(e["ns"], s.begin, s.end))
+    if s.trial["final"]["version"] == SUPPLEMENT_VERSION:
+        if not any(status.startswith("2") for status in callback_replies):
+            s.problem("final-no-live-callback-in-fault-window")
     raw_attempts = {r["attempt_id"]: r for r in s.channel["channel_attempts"]}
     planned = {r["actionId"]: r for r in s.plan if r["action"] == "payment"}
     transactions = []
@@ -239,6 +244,8 @@ def payments(s, events):
         "channelReceivesForInjected": sum(e["attemptId"] in raw_attempts for e in injected),
         "proxyOperationsAndCallbacks": dict(Counter(e["kind"] for e in wire if e["event"] == "wire"
                                                     and in_window(e["ns"], s.begin, s.end))),
+        **({"callbackRepliesInFault": dict(callback_replies)}
+           if s.trial["final"]["version"] == SUPPLEMENT_VERSION else {}),
         "paymentBreakerTransitions": transitions,
         "openIntervalsNs": open_intervals,
         "openMsInFault": sum((end - start) / MS for start, end in open_intervals),
@@ -262,6 +269,16 @@ def score(raw):
         events[name] = s.event[name]
     from bt_score import platform_events
     from bt_score_sampling import coverage
+
+    if s.trial["final"]["version"] == SUPPLEMENT_VERSION:
+        from bt_score_environment import breaker_settings
+
+        expected = breaker_settings(s.trial, dependency_breakers=True)
+        startup = s.file("runtime.json", {}).get("breakerSettings", {})
+        snapshot = s.file("snapshot/deployment.json", {}).get("settings", {}).get("platform", {}).get("settings", {})
+        for key, value in expected.items():
+            if startup.get(key) != value or snapshot.get(key) != value:
+                s.problem("final-actual-breaker-setting", key, value, startup.get(key), snapshot.get(key))
 
     for event in platform_events(raw / "platform.log", {"versions": [], "exportErrorLines": []}):
         if event["event"] in ("entry_sql", "channel_call_start", "channel_call_end", "breaker_rejected", "breaker_permit"):

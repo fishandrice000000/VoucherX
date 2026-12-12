@@ -5,14 +5,35 @@ from bisect import bisect_right
 import bt_mock
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE
 import bt_consumer_resources as consumers
-from bt_plan import (EXPERIMENT_B, FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY,
+from bt_plan import (DEPENDENCY_BREAKER_DEFAULTS, EXPERIMENT_B, FAST_RUN_PROFILE, GATE_FIXTURE_QUANTITY,
                      LEGACY_ADMISSION_DEFAULTS, LEGACY_MATRIX, NORMAL_RUN_KINDS, PAYMENT_TIMEOUT_KEY,
+                     PAYMENT_BREAKER_DEFAULTS, PAYMENT_BREAKER_DEFAULTS_VERSION,
                      accounts, credential_identity, experiment_b_admission, fast_gate_fixtures, http_timeouts, payment_post,
                      rest_after_deploy_seconds)
 from bt_score import MS, NS, body, delta_ms, in_window, distribution
 
 
-def expected_settings(trial, requested_app=None, *, order_outcomes=False, dependency_breakers=False):
+def breaker_settings(trial, *, dependency_breakers, payment_breaker_defaults_version=None):
+    """按冻结输入与运行器声明的默认版本核对实际配置。"""
+    final = trial.get("final")
+    if final is not None:
+        from bt_final_plan import SUPPLEMENT_VERSION
+
+        payment_breaker_defaults_version = (PAYMENT_BREAKER_DEFAULTS_VERSION
+                                            if final["version"] == SUPPLEMENT_VERSION else None)
+    expected = {"bethere.breaker.scope": "dependency-v1"} if dependency_breakers else {}
+    for dep in (("redis", "rocketmq", "payment-channel") if dependency_breakers
+                else ("redis-reserve", "mq-send", "new-payment")):
+        short_payment_window = (dep == "payment-channel"
+                                and payment_breaker_defaults_version == PAYMENT_BREAKER_DEFAULTS_VERSION)
+        defaults = PAYMENT_BREAKER_DEFAULTS if short_payment_window else DEPENDENCY_BREAKER_DEFAULTS
+        expected.update({f"bethere.breaker.{dep}.{tag}": value for tag, value in defaults.items()})
+    expected.update({key: trial["app"][key] for key in expected if key in trial["app"]})
+    return expected
+
+
+def expected_settings(trial, requested_app=None, *, order_outcomes=False, dependency_breakers=False,
+                      payment_breaker_defaults_version=None):
     # 旧归档未单列平台资源预算，按当时的 18 个消费者、40 个普通连接复算。
     requested_app = requested_app or {}
     expected = {
@@ -91,19 +112,8 @@ def expected_settings(trial, requested_app=None, *, order_outcomes=False, depend
             "bethere.recovery.issue-ticket.retry-interval": "PT30S",
             "bethere.recovery.issue-ticket.deadline-lead": "PT10S",
         })
-    if dependency_breakers:
-        expected["bethere.breaker.scope"] = "dependency-v1"
-    for dep in (("redis", "rocketmq", "payment-channel") if dependency_breakers
-                else ("redis-reserve", "mq-send", "new-payment")):
-        for tag, v in (
-            ("enabled", True),
-            ("window", "PT10S"),
-            ("minimum-calls", 8),
-            ("failure-percent", 50),
-            ("cooldown", "PT3S"),
-            ("half-open-probes", 2),
-        ):
-            expected[f"bethere.breaker.{dep}.{tag}"] = v
+    expected.update(breaker_settings(trial, dependency_breakers=dependency_breakers,
+                                    payment_breaker_defaults_version=payment_breaker_defaults_version))
     expected.update({k: v for k, v in requested_app.items() if k.startswith((consumers.BASE, consumers.ORDINARY, consumers.SPLIT))})
     if order_outcomes:
         expected.update({
@@ -133,7 +143,8 @@ def params(s, deployment, runtime):
     order_outcomes = getattr(s, "order_outcomes", False)
     dependency_breakers = platform.get("bethere.breaker.scope") == "dependency-v1"
     for k, v in expected_settings(s.trial, runtime.get("requestedApp"), order_outcomes=order_outcomes,
-                                  dependency_breakers=dependency_breakers).items():
+                                  dependency_breakers=dependency_breakers,
+                                  payment_breaker_defaults_version=runtime.get("paymentBreakerDefaultsVersion")).items():
         want = str(v).lower()
         if k.endswith("delay") and want.endswith("s") and not want.startswith("pt"):
             want = "pt" + want

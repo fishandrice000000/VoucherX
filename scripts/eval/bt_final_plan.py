@@ -4,8 +4,8 @@ import hashlib
 import heapq
 import json
 
-from bt_plan import (EXPERIMENT_B_ADMISSION, FAST_RUN_PROFILE, capacity_trial, experiment_b_long_segments,
-                     make_row, regular)
+from bt_plan import (DEPENDENCY_BREAKER_DEFAULTS, EXPERIMENT_B_ADMISSION, FAST_RUN_PROFILE,
+                     capacity_trial, experiment_b_long_segments, make_row, regular)
 
 GROUPS = {
     1: "business-consistency", 2: "mq-recovery", 3: "aimd", 4: "stock-buckets",
@@ -24,6 +24,14 @@ VARIABLE = {
     6: "bethere.breaker.payment-channel.enabled",
 }
 ORDER = ((131701, "A"), (131701, "B"), (131702, "B"), (131702, "A"))
+SUPPLEMENT_VERSION = 2
+SUPPLEMENT_PAIRS = ((131703, "A"), (131703, "B"), (131704, "B"), (131704, "A"),
+                    (131705, "A"), (131705, "B"))
+SUPPLEMENT_ORDER = {6: SUPPLEMENT_PAIRS, 3: SUPPLEMENT_PAIRS, 4: SUPPLEMENT_PAIRS[:2]}
+LEGACY_PAYMENT_BREAKER_OVERRIDES = {
+    f"bethere.breaker.payment-channel.{key}": DEPENDENCY_BREAKER_DEFAULTS[key]
+    for key in ("window", "cooldown", "half-open-probes")
+}
 APP = {
     **EXPERIMENT_B_ADMISSION,
     "bethere.admission.token-capacity": 50,
@@ -41,8 +49,15 @@ def identity(group):
     return f"bt-final-{group:03d}-{GROUPS[group]}"
 
 
-def config(group, seed, arm, sample=False, calibration=False):
-    if group not in VARIABLE or seed not in SEEDS or arm not in ("A", "B"):
+def config(group, seed, arm, sample=False, calibration=False, *, version=1):
+    if version == 1:
+        seeds = SEEDS if group in VARIABLE else ()
+    elif version == SUPPLEMENT_VERSION:
+        pairs = SUPPLEMENT_ORDER.get(group, ())
+        seeds = tuple(seed for seed, _ in (pairs[:1] if sample else pairs))
+    else:
+        raise ValueError("Unknown final plan version")
+    if seed not in seeds or arm not in ("A", "B"):
         raise ValueError("Invalid final group, seed or arm")
     if calibration and not sample:
         raise ValueError("Calibration requires a rehearsal")
@@ -56,7 +71,7 @@ def config(group, seed, arm, sample=False, calibration=False):
     t.update(
         batch={3: "bt-002", 4: "bt-003", 5: "bt-004", 6: "bt-009"}[group], seed=seed, arm=arm,
         kind="prerun" if sample else "formal",
-        final=dict(version=1, group=group, sample=sample, calibration=calibration, variable=VARIABLE[group],
+        final=dict(version=version, group=group, sample=sample, calibration=calibration, variable=VARIABLE[group],
                    dispatchP99Ms=20, paymentSettleSeconds=120 if group == 6 else 30),
         app={**APP, "bethere.admission.mode": "aimd" if group == 3 and arm == "B" else "fixed"},
         otelRatio=.05 if mixed else 0,
@@ -70,6 +85,8 @@ def config(group, seed, arm, sample=False, calibration=False):
                          omitBuckets=group == 4 and arm == "B")
     if group in (4, 5, 6):
         t["final"]["socketMode"] = "kernel-source"
+    if version == SUPPLEMENT_VERSION and mixed:
+        t["app"].update(LEGACY_PAYMENT_BREAKER_OVERRIDES)
     if group == 5:
         t["app"]["bethere.eval.front-reads"] = arm == "A"
         t["app"]["bethere.eval.mysql-entry-tag"] = True
@@ -118,7 +135,7 @@ def arrivals(t):
 
 def validate(t):
     f = t["final"]
-    if t != config(f["group"], t["seed"], t["arm"], f["sample"], f["calibration"]):
+    if t != config(f["group"], t["seed"], t["arm"], f["sample"], f["calibration"], version=f["version"]):
         raise ValueError("Final trial differs from the current frozen contract")
 
 

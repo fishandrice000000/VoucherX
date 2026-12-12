@@ -12,7 +12,9 @@ import sys
 import time
 
 import bt_job
-from bt_final_plan import DIRECTED, GROUPS, ORDER, VARIABLE, config, fingerprint, identity
+from bt_final_plan import (DIRECTED, GROUPS, ORDER, SEEDS, SUPPLEMENT_ORDER, SUPPLEMENT_VERSION,
+                           VARIABLE, config, fingerprint, identity)
+from bt_score_environment import breaker_settings
 
 
 MAX_ATTEMPTS = 4
@@ -43,6 +45,15 @@ def verify_environment(raw, counterpart, runtime, t):
     if t["final"]["group"] == 6:
         if runtime["requestedApp"][expected_change] != (t["arm"] == "B"):
             raise ValueError("Unexpected payment breaker arm")
+    if t["final"]["version"] == SUPPLEMENT_VERSION:
+        expected_breakers = breaker_settings(t, dependency_breakers=True)
+        actual_breakers = runtime["breakerSettings"]
+        if actual_breakers != expected_breakers:
+            changed = sorted(key for key in expected_breakers.keys() | actual_breakers.keys()
+                             if actual_breakers.get(key) != expected_breakers.get(key))
+            raise ValueError(f"Unexpected breaker readback before traffic: {changed}")
+        observed["breakerSettings"] = {key: value for key, value in actual_breakers.items()
+                                       if key != expected_change}
     observed.update(
         masks={key: mask for key, mask in runtime["masks"].items()},
         artifacts=runtime["artifacts"],
@@ -116,7 +127,7 @@ def perform(root, group, slot, action, state, collect_before_retry=False, rechec
         else:
             result = {"valid": False, "executionError": "interrupted-before-receipt"}
             atomic(path / "decision.json", result)
-        compact = {key: result[key] for key in ("valid", "componentExit", "businessPass", "executionError",
+        compact = {key: result[key] for key in ("valid", "componentExit", "executionExit", "businessPass", "executionError",
                                                 "measurementIssueCount", "startedNs", "finishedNs") if key in result}
         history.append(dict(compact, path=str(path.relative_to(root)), attempt=attempt))
         atomic(root / "state.json", state)
@@ -134,7 +145,7 @@ def perform(root, group, slot, action, state, collect_before_retry=False, rechec
     return False
 
 
-def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry=False, recheck=()):
+def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry=False, recheck=(), *, version=1):
     work.mkdir(exist_ok=True, parents=True)
     from bt_capacity_artifacts import prepare, prepare_broker
 
@@ -154,6 +165,10 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
     atomic(root / "build.json", dict(proof, broker=broker, mode=mode, phases=phases))
     all_valid = True
     for group in groups:
+        order = SUPPLEMENT_ORDER[group] if version == SUPPLEMENT_VERSION else ORDER
+        prerun_seed = order[0][0] if version == SUPPLEMENT_VERSION else SEEDS[0]
+        prerun_prefix = "supplement-prerun" if version == SUPPLEMENT_VERSION else "prerun"
+
         def round_for(t, path, *, pair=None):
             error = bt_job.record_round(
                 path, work / f"{group}-{path.name}", os.environ, t, classes, "split32",
@@ -166,21 +181,22 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
             report_path = path / "report.json"
             report = json.loads(report_path.read_text()) if report_path.exists() else {}
             return dict(valid=not error and report.get("valid") is True, executionError=error,
+                        executionExit=int((path / "exit.status").read_text()),
                         businessPass=not report.get("businessIssues") if report else None,
                         measurementIssueCount=len(report.get("measurementIssues", [])))
 
         rehearsal_outcomes = []
         for arm in ("A", "B"):
-            t = config(group, 131701, arm, sample=True)
-            slot = f"prerun-{arm.lower()}"
+            t = config(group, prerun_seed, arm, sample=True, version=version)
+            slot = f"{prerun_prefix}-{arm.lower()}"
             valid = perform(root, group, slot, lambda path: round_for(t, path), state, collect_before_retry,
                             f"{group:03d}/{slot}" in recheck)
             rehearsal_outcomes.append(valid)
         # 渠道超时注入在两臂相同，任何一侧实际命中和对账均可校准接线。
-        rehearsed = any(rehearsal_outcomes) if group == 6 else all(rehearsal_outcomes)
+        rehearsed = any(rehearsal_outcomes) if group == 6 and version == 1 else all(rehearsal_outcomes)
         if not rehearsed:
             all_valid = False
-            for seed, arm in ORDER:
+            for seed, arm in order:
                 slot = f"{seed}-{arm.lower()}"
                 key = f"{group:03d}/{slot}"
                 state.setdefault(key, [dict(valid=False, skipped="prerun-exhausted")])
@@ -188,8 +204,8 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
             continue
         if rehearsal_only:
             continue
-        for seed, arm in ORDER:
-            t = config(group, seed, arm)
+        for seed, arm in order:
+            t = config(group, seed, arm, version=version)
             counterpart = payloads / f"{group}-{seed}.json"
             valid = perform(root, group, f"{seed}-{arm.lower()}",
                             lambda path: round_for(t, path, pair=counterpart), state, collect_before_retry)
@@ -197,12 +213,13 @@ def paired(root, work, groups, state, rehearsal_only=False, collect_before_retry
     return all_valid
 
 
-def validate_offline():
-    for group in VARIABLE:
+def validate_offline(groups, version):
+    for group in (group for group in groups if group in VARIABLE):
+        order = SUPPLEMENT_ORDER[group] if version == SUPPLEMENT_VERSION else ORDER
         hashes = {}
-        for seed, arm in ORDER:
-            t = config(group, seed, arm)
-            other = config(group, seed, "B" if arm == "A" else "A")
+        for seed, arm in order:
+            t = config(group, seed, arm, version=version)
+            other = config(group, seed, "B" if arm == "A" else "A", version=version)
             assert fingerprint(t) == fingerprint(other)
             hashes[seed] = fingerprint(t)
         assert len(set(hashes.values())) == len(hashes)
@@ -212,17 +229,27 @@ def validate_offline():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
-    parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS, default=(1, 2, 7, 3, 4, 5, 6))
+    parser.add_argument("--groups", nargs="+", type=int, choices=GROUPS)
+    parser.add_argument("--supplement", action="store_true", help="Use the independent 14-arm supplement")
     parser.add_argument("--resume")
     parser.add_argument("--rehearsal-repair", help="Record a facility-only source correction before formal input")
     parser.add_argument("--repair-group", type=int, choices=VARIABLE, action="append", default=[],
                         help="Apply a facility repair to an independently invalid experimental group")
     parser.add_argument("--recheck", action="append", default=[],
-                        choices=[f"{group:03d}/prerun-{arm}" for group in VARIABLE for arm in "ab"])
+                        choices=[f"{group:03d}/{prefix}prerun-{arm}" for prefix in ("", "supplement-")
+                                 for group in VARIABLE for arm in "ab"])
     parser.add_argument("--await-collection", action="store_true")
     parser.add_argument("--rehearsal-only", action="store_true")
     args = parser.parse_args()
-    validate_offline()
+    if args.supplement:
+        groups = args.groups or list(SUPPLEMENT_ORDER)
+        if any(group not in SUPPLEMENT_ORDER for group in groups) or len(set(groups)) != len(groups):
+            parser.error("Expected distinct supplement groups from 6, 3, 4")
+        version = SUPPLEMENT_VERSION
+    else:
+        groups = args.groups or [1, 2, 7, 3, 4, 5, 6]
+        version = 1
+    validate_offline(groups, version)
     if args.offline:
         return 0
     if args.recheck and not args.rehearsal_repair:
@@ -245,10 +272,16 @@ def main():
     else:
         root = out
     revision = bt_job.output("git", "rev-parse", "HEAD")
+    if args.supplement and bt_job.output("git", "status", "--porcelain", "--untracked-files=no"):
+        raise ValueError("Supplement requires the committed source revision")
     manifest = root / "campaign.json"
     state = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {}
     if manifest.exists():
         description = json.loads(manifest.read_text())
+        if description.get("version", 1) != version:
+            raise ValueError("Cannot resume a different final campaign version")
+        if args.supplement and description["groups"] != groups:
+            raise ValueError("Cannot change the supplement group order on resume")
         if description["revision"] != revision:
             formal_runs = {slot: history for slot, history in state.items()
                            if slot.split("/")[1][:1].isdigit() and any("path" in row for row in history)}
@@ -266,15 +299,21 @@ def main():
             description["revision"] = revision
             atomic(manifest, description)
     else:
-        atomic(manifest, dict(revision=revision, maxAttempts=MAX_ATTEMPTS, officialOrder=ORDER,
-                              directed=DIRECTED, groups=GROUPS, minDiskBytes=MIN_FREE_BYTES))
+        description = dict(revision=revision, maxAttempts=MAX_ATTEMPTS, minDiskBytes=MIN_FREE_BYTES)
+        if args.supplement:
+            description.update(version=version, officialOrder={group: SUPPLEMENT_ORDER[group] for group in groups},
+                               groups=groups)
+        else:
+            description.update(officialOrder=ORDER, directed=DIRECTED, groups=GROUPS)
+        atomic(manifest, description)
     valid = True
-    for group in args.groups:
+    for group in groups:
         for scenario in DIRECTED.get(group, ()):
             valid &= perform(root, group, scenario, lambda path: component(path, scenario), state, args.await_collection)
-    groups = [n for n in args.groups if n in VARIABLE]
+    groups = [n for n in groups if n in VARIABLE]
     if groups:
-        valid &= paired(root, runner / "state" / "bt-final" / root.name, groups, state, args.rehearsal_only, args.await_collection, args.recheck)
+        valid &= paired(root, runner / "state" / "bt-final" / root.name, groups, state, args.rehearsal_only,
+                        args.await_collection, args.recheck, version=version)
     return int(not valid)
 
 

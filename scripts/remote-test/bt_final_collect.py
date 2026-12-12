@@ -29,6 +29,8 @@ def ssh(command):
 def verify_checksums(path):
     checks = path / "sha256.json"
     if not checks.is_file():
+        if json.loads((path / "decision.json").read_text())["valid"]:
+            raise OSError(f"Valid attempt is missing its checksum list: {path}")
         return  # A killed job can keep only partial originals and its decision.
     for name, expected in json.loads(checks.read_text()).items():
         file = path / name
@@ -58,6 +60,7 @@ def collect(job, path, acknowledge_invalid):
         old = (dest / "decision.json").read_text()
         if ssh(f"cat ~/voucherx-runner/results/{job}/{path}/decision.json") != old:
             raise FileExistsError(f"The attempt already exists with another receipt: {dest}")
+        verify_checksums(dest)
         if acknowledge_invalid:
             acknowledge(job, path, dest)
         return
@@ -94,11 +97,18 @@ def update(job, state_job, acknowledge_invalid, seen):
         if first_group:
             target = ROOT / "eval" / first_group / "raw" / job
             if not target.exists():
-                target.mkdir()
-                subprocess.run(["rsync", "-a", "--safe-links", "--include=/task.log", "--include=/campaign.json",
-                                "--include=/state.json", "--include=/build.json", "--include=/exit.status",
-                                "--include=/boot.id", "--exclude=*", "-e", "ssh -o BatchMode=yes", "--",
-                                f"{SSH}:voucherx-runner/results/{job}/", str(target) + "/"], check=True)
+                stage = Path(tempfile.mkdtemp(prefix=".collect-", dir=target.parent))
+                try:
+                    subprocess.run(["rsync", "-a", "--safe-links", "--include=/task.log", "--include=/campaign.json",
+                                    "--include=/state.json", "--include=/build.json", "--include=/exit.status",
+                                    "--include=/boot.id", "--exclude=*", "-e", "ssh -o BatchMode=yes", "--",
+                                    f"{SSH}:voucherx-runner/results/{job}/", str(stage) + "/"], check=True)
+                    if (stage / "exit.status").read_text().strip() != status.strip():
+                        raise OSError(f"Job exit receipt changed while collecting: {job}")
+                    stage.rename(target)
+                finally:
+                    if stage.exists():
+                        shutil.rmtree(stage)
         return int(status)
     return None
 

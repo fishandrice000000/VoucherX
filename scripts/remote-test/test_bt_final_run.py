@@ -95,6 +95,60 @@ class FinalRetryTest(unittest.TestCase):
                 self.assertEqual(runtime["requestedApp"], {key: arm == "B"})
                 self.assertTrue((folder / "pair-environment.json").exists())
 
+    def test_supplement_freezes_the_seed_order_and_preserves_legacy_inputs(self):
+        from bt_final_plan import ORDER, SUPPLEMENT_ORDER, SUPPLEMENT_VERSION, config
+        from bt_score_environment import breaker_settings
+
+        self.assertEqual([len(SUPPLEMENT_ORDER[group]) for group in (6, 3, 4)], [6, 6, 2])
+        self.assertEqual(SUPPLEMENT_ORDER[3], ((131703, "A"), (131703, "B"), (131704, "B"),
+                                               (131704, "A"), (131705, "A"), (131705, "B")))
+        self.assertTrue(set(ORDER).isdisjoint(SUPPLEMENT_ORDER[3]))
+        with self.assertRaises(ValueError):
+            config(4, 131704, "A", version=SUPPLEMENT_VERSION)
+
+        prefix = "bethere.breaker.payment-channel."
+        legacy = config(6, 131701, "B")
+        self.assertEqual(breaker_settings(legacy, dependency_breakers=True)[prefix + "window"], "PT10S")
+        for group in (3, 4, 6):
+            for arm in "AB":
+                t = config(group, 131703, arm, version=SUPPLEMENT_VERSION)
+                readback = breaker_settings(t, dependency_breakers=True)
+                actual = tuple(readback[prefix + key] for key in ("window", "cooldown", "half-open-probes"))
+                if group == 6:
+                    self.assertEqual(actual, ("PT2.5S", "PT1S", 3))
+                    self.assertEqual(readback[prefix + "enabled"], arm == "B")
+                    self.assertNotIn(prefix + "window", t["app"])
+                else:
+                    self.assertEqual(actual, ("PT10S", "PT3S", 2))
+                    self.assertEqual(tuple(t["app"][prefix + key] for key in ("window", "cooldown", "half-open-probes")),
+                                     actual)
+                    self.assertTrue(readback[prefix + "enabled"])
+
+    def test_supplement_payment_actual_config_is_checked_before_pair_comparison(self):
+        from bt_final_plan import SUPPLEMENT_VERSION, config
+        from bt_final_run import verify_environment
+        from bt_job import REPLAY_SETTINGS
+        from bt_score_environment import breaker_settings
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            pair = root / "pair.json"
+            arm_key = "bethere.breaker.payment-channel.enabled"
+            window_key = "bethere.breaker.payment-channel.window"
+            for arm in "AB":
+                t = config(6, 131703, arm, sample=True, version=SUPPLEMENT_VERSION)
+                folder = root / arm
+                folder.mkdir()
+                runtime = dict.fromkeys(REPLAY_SETTINGS, None)
+                runtime.update(requestedApp=t["app"], masks={}, artifacts={}, containers={},
+                               brokerFlushDiskType="SYNC_FLUSH", mysqlRedoCapacityBytes=256 * 1024**2,
+                               breakerSettings=breaker_settings(t, dependency_breakers=True))
+                verify_environment(folder, pair, runtime, t)
+                self.assertEqual(runtime["breakerSettings"][arm_key], arm == "B")
+                runtime["breakerSettings"][window_key] = "PT10S"
+                with self.assertRaisesRegex(ValueError, "Unexpected breaker readback"):
+                    verify_environment(folder, pair, runtime, t)
+
     def test_kernel_stock_transport_records_the_wire_timestamp(self):
         import asyncio
         from bt_drive_http import Http

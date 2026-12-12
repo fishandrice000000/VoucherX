@@ -66,6 +66,21 @@ CAPACITY_MAX_RATE = 300
 HTTP_TIMEOUT_MS = 4000
 PAYMENT_HTTP_TIMEOUT_MS = 5000
 PAYMENT_TIMEOUT_KEY = "paymentHttpTimeoutMs"
+DEPENDENCY_BREAKER_DEFAULTS = {
+    "enabled": True,
+    "window": "PT10S",
+    "minimum-calls": 8,
+    "failure-percent": 50,
+    "cooldown": "PT3S",
+    "half-open-probes": 2,
+}
+PAYMENT_BREAKER_DEFAULTS_VERSION = 2
+PAYMENT_BREAKER_DEFAULTS = {
+    **DEPENDENCY_BREAKER_DEFAULTS,
+    "window": "PT2.5S",
+    "cooldown": "PT1S",
+    "half-open-probes": 3,
+}
 FAST_RUN_PROFILE = "fast-v1"
 NORMAL_RUN_KINDS = ("formal", "rerun", "prerun")
 GATE_FIXTURE_QUANTITY = 10_000

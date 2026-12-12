@@ -28,7 +28,8 @@ sys.path.insert(0, str(EVAL))
 from bethere_ledger import OUTCOME_SETTING, OUTCOME_STORE, last_settings
 from bt_plan import (BATCHES, COUNTS, EXPERIMENT_B, EXPERIMENT_B_LONG, FAST_RUN_PROFILE,
                      LEGACY_ADMISSION_DEFAULTS, MATRIX, NORMAL_RUN_KINDS, PAYMENT_HTTP_TIMEOUT_MS,
-                     PAYMENT_TIMEOUT_KEY, accounts, active_run_profile, credential_identity, experiment_b_admission, http_timeouts,
+                     PAYMENT_BREAKER_DEFAULTS_VERSION, PAYMENT_TIMEOUT_KEY, accounts, active_run_profile,
+                     credential_identity, experiment_b_admission, http_timeouts,
                      outbox_trial, rest_after_deploy_seconds, trial_config)
 from bt_observe import api
 import bt_consumer_resources as consumers
@@ -554,14 +555,16 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
     experiment_b = t.get("capacity", {}).get("stage") == EXPERIMENT_B
     admission_profile = t.get("capacity", {}).get("admissionProfile")
     if "final" in t:
-        admission_overrides = {}
+        from bt_final_plan import LEGACY_PAYMENT_BREAKER_OVERRIDES
+
+        deployment_overrides = LEGACY_PAYMENT_BREAKER_OVERRIDES if t["final"]["version"] == 1 else {}
     elif experiment_b:
         admission = experiment_b_admission(admission_profile)
         # 历史短窗沿用其冻结值，长窗直接验证制品默认值。
-        admission_overrides = {} if admission_profile == EXPERIMENT_B_LONG else admission
+        deployment_overrides = {} if admission_profile == EXPERIMENT_B_LONG else admission
     else:
-        admission_overrides = LEGACY_ADMISSION_DEFAULTS
-    props = {**admission_overrides, **requested_app}
+        deployment_overrides = LEGACY_ADMISSION_DEFAULTS
+    props = {**deployment_overrides, **requested_app}
     props.update(
         {
             "bethere.eval.credentials-file": str(state / "auth.tsv"),
@@ -741,6 +744,7 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
                 queues=queues,
                 jvm=jvm,
                 requestedApp=requested_app,
+                paymentBreakerDefaultsVersion=PAYMENT_BREAKER_DEFAULTS_VERSION,
                 clientHttpTimeoutsMs=http_timeouts(t),
                 credentialRoster=credential_roster,
                 artifacts={p.name: digest(p) for p in (platform_jar, mock_jar)},
@@ -754,6 +758,9 @@ def trial(raw, state, env, t, classes, consumer_profile, *, platform_cpus=4, for
             )
             if expected_artifacts is not None and runtime["artifacts"] != expected_artifacts:
                 raise RuntimeError("平台或 Mock JAR 的实际摘要与本场冻结制品不符")
+            if "final" in t:
+                runtime["breakerSettings"] = {key: value for key, value in platform_settings["settings"].items()
+                                              if key.startswith("bethere.breaker.")}
             if fast:
                 runtime.update(runProfile=t["runProfile"], restAfterDeploySeconds=rest_seconds)
             if redo_capacity_bytes is not None:
